@@ -23,6 +23,7 @@ const queues = new Map<string, QueueEntry[]>();
 /** 条目对象 → 当前编辑令牌；被替换的对象不再是编辑目标。 */
 const editLocks = new WeakMap<QueueEntry, MessageEditToken>();
 let nextMessageId = 0;
+const locallyEditedQueues = new Set<string>();
 const running = new Set<string>();
 const stopRequested = new Set<string>();
 /** 正在执行「立即发送」抢占的会话：防止重复点击重复中止当前轮次。 */
@@ -43,6 +44,7 @@ function syncStore(sid: string): void {
 }
 
 function persist(sid: string): void {
+  locallyEditedQueues.add(sid);
   const messages = snapshot(sid).map(({ text, attachments }) =>
     attachments?.length ? { text, attachments } : { text });
   void window.owncoder.setQueuedMessages(messages, sid).catch(() => undefined);
@@ -59,6 +61,11 @@ export function clearQueueRunner(owner: symbol): void {
   if (runnerOwner !== owner) return;
   runner = null;
   runnerOwner = null;
+}
+
+/** 本地修改过的队列（即使已经为空）优先于后端恢复快照。 */
+export function hasLocalQueueChanges(sid: string): boolean {
+  return locallyEditedQueues.has(sid);
 }
 
 export function isQueueRunning(sid: string): boolean {
@@ -291,6 +298,7 @@ export function removeMessageById(sid: string, itemId: string): boolean {
 /** Forget a session's queue (session deleted). */
 export function dropQueue(sid: string): void {
   queues.delete(sid);
+  locallyEditedQueues.delete(sid);
   running.delete(sid);
   stopRequested.delete(sid);
   preempting.delete(sid);

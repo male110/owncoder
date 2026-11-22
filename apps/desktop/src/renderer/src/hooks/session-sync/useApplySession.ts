@@ -18,7 +18,8 @@ import { useSessionStore } from "../../store/session-store";
 import { useChatStore } from "../../store/chat-store";
 import { getFocusSessionId, syncFocusSession } from "../../store/focus-session";
 import { extractHistoryError } from "../../components/ErrorBanner";
-import { hydrateQueue, resumeQueue } from "../queue-controller";
+import { hasLocalQueueChanges, hydrateQueue, resumeQueue } from "../queue-controller";
+import { isSessionBusy, watchIdleSession } from "./session-snapshot";
 import { setLocalePref } from "../../i18n";
 import { t, type LocalePref } from "../../../../shared/i18n/core";
 import type { ChatTurnDto } from "../../../../preload/index";
@@ -41,17 +42,29 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
     async (
       targetWorkspace?: import("@owncoder/shared").WorkspaceInfo,
       navigationVersion?: number,
+      onFocusReady?: (sid: string) => void,
     ): Promise<import("../../../../preload/index").SessionStateDto | null> => {
-      const modeSelectionAtStart = useSessionStore.getState().lastModeSelection;
+      const {
+        lastModeSelection: modeSelectionAtStart,
+        sessionTitle: titleAtStart,
+        activePlanPathBySession,
+      } = useSessionStore.getState();
+      const runtimesAtStart = useChatStore.getState().bySession;
       const state = await window.owncoder.getSessionState();
       if (navigationVersion !== undefined && !isNavigationCurrent(navigationVersion)) return null;
       const ws = targetWorkspace ?? state.workspace;
       workspaceRef.current = ws;
       session.setWorkspace(ws);
+      const stateSid = state.activeSessionId;
+      const canApplyPlanPath = stateSid && !isSessionBusy(stateSid) &&
+        useChatStore.getState().bySession[stateSid] === runtimesAtStart[stateSid] &&
+        useSessionStore.getState().activePlanPathBySession[stateSid] === activePlanPathBySession[stateSid];
       // 用户刚切到 B1 时，后端 getSessionState 可能仍报告 A1。
       // renderer 已有明确焦点时，禁止用后端旧 id 把 UI/读写路径拽回去。
       // pending-new / suppressReapply 窗口里同样只对齐 renderer 当前焦点。
       const rendererFocus = getFocusSessionId();
+      const targetSid = rendererFocus ?? stateSid;
+      const targetUnchanged = targetSid && useChatStore.getState().bySession[targetSid] === runtimesAtStart[targetSid];
       if (pendingNewSessionRef.current || suppressReapplyRef.current) {
         if (rendererFocus) syncFocusSession(rendererFocus);
       } else if (rendererFocus) {
@@ -60,6 +73,7 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         syncFocusSession(state.activeSessionId);
       }
       const focusAfterSync = getFocusSessionId();
+      if (targetUnchanged && focusAfterSync === targetSid) onFocusReady?.(targetSid);
       const latestSelection = useSessionStore.getState().lastModeSelection;
       if (!pendingNewSessionRef.current && !suppressReapplyRef.current &&
           focusAfterSync === state.activeSessionId &&
@@ -67,12 +81,12 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         session.setMode(state.mode);
       }
       // 后端焦点仍停在 A1 时，不要把 A1 的标题/计划写到已经展示 B1 的界面上。
-      if (!focusAfterSync || focusAfterSync === state.activeSessionId) {
+      if ((!focusAfterSync || focusAfterSync === stateSid) &&
+          useSessionStore.getState().sessionTitle === titleAtStart) {
         session.setSessionTitle(state.sessionTitle);
       }
-      // 计划路径按后端会话写入缓存；非焦点会话不会盖住当前会话的卡片。
-      if (state.activeSessionId) {
-        session.setActivePlanPath(state.activePlanPath, state.activeSessionId);
+      if (canApplyPlanPath && focusAfterSync === stateSid) {
+        session.setActivePlanPath(state.activePlanPath, stateSid);
       }
 
       // 历史重载持久化：后端 getSessionState 返回 lastPlanPath（最近一次保存的计划文件）。
@@ -127,19 +141,25 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
 
       // 用 renderer 当前焦点，而不是后端可能过期的 activeSessionId。
       const sid = getFocusSessionId();
+      const isCurrent = () => getFocusSessionId() === sid &&
+        (navigationVersion === undefined || isNavigationCurrent(navigationVersion));
+      const canClearPlan = !ws && (sid ? watchIdleSession(sid, isCurrent) : isCurrent);
       await refreshChanges(sid ?? undefined);
       if (navigationVersion !== undefined && !isNavigationCurrent(navigationVersion)) return null;
       if (ws) {
         // 显式传入 sessionId 避免竞态条件
+        const canApplyPlan = sid ? watchIdleSession(sid, isCurrent) : isCurrent;
         await Promise.all([
           refreshPlans(sid ?? undefined),
           refreshSpecs(sid ?? undefined),
-          refreshActivePlan(sid ?? undefined),
+          refreshActivePlan(sid ?? undefined, canApplyPlan),
           refreshGit(ws.root),
         ]);
       } else {
-        session.setPlans([]);
-        session.setActivePlanMeta(null);
+        if (canClearPlan && canClearPlan()) {
+          session.setPlans([]);
+          session.setActivePlanMeta(null);
+        }
         session.setGitStatus(null);
       }
       await refreshProjects();
@@ -167,68 +187,57 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
       if (suppressReapplyRef.current || pendingNewSessionRef.current) return;
 
       try {
-        const state = await applySessionState(targetWorkspace, navigationVersion);
-        if (!state) return;
-        if (!isNavigationCurrent(navigationVersion)) return;
-        const sid = getFocusSessionId() ?? undefined;
-
-        // When switching projects, a background session may still be sending
-        // (its IPC sendChat is in-flight). Don't overwrite its in-memory
-        // history with potentially stale backend data — the IPC result will
-        // update bySession[sid] via applyChatResult when it completes.
-        const existingRt = sid ? useChatStore.getState().bySession[sid] : undefined;
-        const hasExistingHistory = existingRt?.history && existingRt.history.length > 0;
-        const isActiveSession = existingRt?.sending || (existingRt?.liveEvents?.length ?? 0) > 0;
-
-        if (!isActiveSession) {
-          const historyPage = sid ? await window.owncoder.getChatHistoryPage(sid, undefined, 10) : null;
-          if (!isNavigationCurrent(navigationVersion)) return;
-          const initialHistory = historyPage?.turns ?? [];
-
-          // 防御：如果前端有历史但后端返回空，不要覆盖（可能是竞态条件或后端异常）
-          // 只有在以下情况才更新历史：
-          // 1. 后端有历史数据（正常情况）
-          // 2. 前端也没有历史（初次加载或确实是空会话）
-          // 3. 明确要求清理状态（sanitize=true，应用启动时）
-          const shouldUpdate = initialHistory.length > 0 || !hasExistingHistory || opts?.sanitize;
-          const shouldWarn = hasExistingHistory && initialHistory.length === 0 && !opts?.sanitize;
-
-          if (shouldWarn) {
-            console.warn("[applyOpened] 前端有历史但后端返回空，保留前端历史以防止数据丢失");
-          } else if (shouldUpdate) {
-            applyHistory(initialHistory, sid);
-            if (historyPage) {
-              ctx.chat.setHistoryPageState(
-                { historyBeforeSeq: historyPage.beforeSeq, historyHasMore: historyPage.hasMore, historyLoading: false },
-                sid,
-              );
-            }
-            ctx.chat.setTerminal(await window.owncoder.getTerminalLog(sid), sid);
-            ctx.chat.resetTurnState(sid);
-            ctx.chat.setErrorAlert(null, sid);
+        // 启动清理必须在异步恢复前完成，不能清掉等待 IPC 时新启动的轮次。
+        if (opts?.sanitize) ctx.chat.sanitizeAllSessionStatuses();
+        const focusAtStart = getFocusSessionId();
+        const navigationIsCurrent = () => isNavigationCurrent(navigationVersion);
+        const restoreGuard: { canApply?: () => boolean } = {};
+        const state = await applySessionState(targetWorkspace, navigationVersion, (sid) => {
+          if (!focusAtStart || focusAtStart === sid) {
+            restoreGuard.canApply = watchIdleSession(sid, navigationIsCurrent);
           }
+        });
+        const sid = getFocusSessionId();
+        if (!state || !sid || !restoreGuard.canApply?.()) return;
+
+        const isCurrent = () => navigationIsCurrent() && getFocusSessionId() === sid;
+        const canApplyPage = watchIdleSession(sid, isCurrent);
+        if (!canApplyPage()) return;
+        const page = await window.owncoder.getChatHistoryPage(sid, undefined, 10);
+        if (!canApplyPage()) return;
+        const runtime = useChatStore.getState().bySession[sid];
+        if (page.turns.length || !runtime?.history.length) {
+          applyHistory(page.turns, sid);
+          ctx.chat.setHistoryPageState(
+            { historyBeforeSeq: page.beforeSeq, historyHasMore: page.hasMore, historyLoading: false },
+            sid,
+          );
         }
 
-        // sanitizeAllSessionStatuses clears stale running/needs_confirmation
-        // flags from a previous app run. Only call it on true startup/restore,
-        // NOT during live project switches — those may have genuinely in-flight
-        // sessions whose sending flag must be preserved.
-        if (opts?.sanitize) {
-          ctx.chat.sanitizeAllSessionStatuses();
+        const canApplyTerminal = watchIdleSession(sid, isCurrent);
+        const terminalAtStart = useChatStore.getState().bySession[sid]?.terminal;
+        const terminal = await window.owncoder.getTerminalLog(sid);
+        if (!canApplyTerminal()) return;
+        if (useChatStore.getState().bySession[sid]?.terminal === terminalAtStart) {
+          ctx.chat.setTerminal(terminal, sid);
         }
 
-        // Restore persisted pending messages ("待执行条目") and continue running
-        // them when the LLM is ready; otherwise they stay visible until the user
-        // sends the next message (which drains the queue).
-        if (sid) {
-          hydrateQueue(sid, state?.queuedMessages ?? []);
-          if (useSessionStore.getState().llmConfigured && workspaceRef.current) {
-            resumeQueue(sid);
-          }
+        // 后端焦点可能尚未切换；已在本地消费完的队列也不能用旧快照回填。
+        if (state.activeSessionId === sid && !hasLocalQueueChanges(sid)) {
+          hydrateQueue(sid, state.queuedMessages ?? []);
+        }
+        if (useSessionStore.getState().llmConfigured && workspaceRef.current && !isSessionBusy(sid)) {
+          resumeQueue(sid);
         }
 
+        const canApplyPlan = watchIdleSession(sid, isCurrent);
+        const planState = useSessionStore.getState();
+        const previousPlan = planState.activePlanMetaBySession[sid];
+        const previousPath = planState.activePlanPathBySession[sid];
         const meta = await window.owncoder.getActivePlan(sid);
-        if (!isNavigationCurrent(navigationVersion)) return;
+        const latestPlanState = useSessionStore.getState();
+        if (!canApplyPlan() || latestPlanState.activePlanMetaBySession[sid] !== previousPlan ||
+            latestPlanState.activePlanPathBySession[sid] !== previousPath) return;
         if (meta && meta.tasks.length > 0) {
           const done = meta.tasks.filter(
             (t) => t.status === "completed" || t.status === "skipped",

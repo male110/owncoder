@@ -488,15 +488,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       });
     }
 
-    // Pause after delivering one Spec document so the user can review it.
-    if (ctx.documentDelivered) {
-      // The assistant tool-call message already lists every call. Record a
-      // non-side-effect result for calls skipped after the document write.
-      let ti = nextTi;
-      while (ti < calls.length) {
-        recordSkippedCall(ctx, calls[ti]!, openaiCalls[ti]!.id);
-        ti++;
-      }
+    // 当前工具批次执行完毕后交付 Spec 文档，等待用户评审。
+    if (ctx.documentDelivered && !ctx.specTaskReport) {
       const links = formatGeneratedFileLinks(ctx.generatedFiles);
       const stage = ctx.documentWorkflowUpdate?.stage;
       const deliveredSummary = appendGeneratedFileLinks(

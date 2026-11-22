@@ -94,20 +94,24 @@ export function useSyncRefreshers(ctx: SessionSyncContext) {
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
   const refreshActivePlan = useCallback(
-    async (sessionId?: string) => {
+    async (sessionId?: string, canApply: () => boolean = () => true) => {
       const sid = sessionId ?? getFocusSessionId();
+      const previous = sid ? useSessionStore.getState().activePlanMetaBySession[sid] : null;
+      const shouldApply = () => canApply() &&
+        (!sid || useSessionStore.getState().activePlanMetaBySession[sid] === previous);
       try {
         if (!sid) {
-          session.setActivePlanMeta(null);
+          if (shouldApply()) session.setActivePlanMeta(null);
           return null;
         }
         const meta = await window.owncoder.getActivePlan(sid);
-        // 写到目标会话自己的缓存。切焦点后才回来的响应，不会污染当前会话。
-        session.setActivePlanMetaBySession(sid, meta);
+        if (shouldApply()) session.setActivePlanMetaBySession(sid, meta);
         return meta;
       } catch {
-        if (sid) session.setActivePlanMetaBySession(sid, null);
-        else session.setActivePlanMeta(null);
+        if (shouldApply()) {
+          if (sid) session.setActivePlanMetaBySession(sid, null);
+          else session.setActivePlanMeta(null);
+        }
         return null;
       }
     },

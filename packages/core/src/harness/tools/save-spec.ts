@@ -1,5 +1,5 @@
 import { readFeatureState, saveSpec, stageForPhase, writeFeatureState } from "../../specs.ts";
-import { matchesSpecSnapshot, readSpecRequirementsSnapshot } from "../loop/spec-design-intent.ts";
+
 import type { ToolContext, ToolResult } from "./types.ts";
 import { cap, fail } from "./shared.ts";
 import { inferFeatureFromContent, okMutation } from "./fs-shared.ts";
@@ -9,10 +9,7 @@ export async function toolSaveSpec(
   feature: string,
   content: string,
 ): Promise<ToolResult> {
-  if (ctx.mode === "spec" && !ctx.workflow.modes.spec.allowSpecFiles) {
-    return fail("Spec mode: spec file writes disabled in settings");
-  }
-  if (!content.trim()) return fail("save_spec requires non-empty content");
+
   // Reuse the session's active feature before inferring a new name from the
   // document heading: a re-save that names the feature differently would
   // otherwise create a second `docs/<feature>-requirement.md` file for the
@@ -22,14 +19,7 @@ export async function toolSaveSpec(
   const sid = ctx.sessionId;
   if (!sid) return fail("save_spec requires a session");
   const state = await readFeatureState(ctx.workspaceRoot, feat, sid);
-  const revision = ctx.specRequirementsRevision;
-  if (ctx.specDesignFollowup) return fail("Do not rewrite requirements during the design review.");
-  if (revision?.sessionId === sid) {
-    const current = await readSpecRequirementsSnapshot(ctx.workspaceRoot, feat, sid);
-    if (!matchesSpecSnapshot(current, revision)) {
-      return fail("The Spec requirements or stage changed. Ask the user to review the current requirements before revising them.");
-    }
-  }
+
   if (ctx.signal?.aborted) return fail("操作已停止");
   const target = state?.feature ?? feat;
   const rel = await saveSpec(ctx.workspaceRoot, target, content, sid);

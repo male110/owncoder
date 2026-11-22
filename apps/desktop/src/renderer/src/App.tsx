@@ -214,7 +214,7 @@ export function App() {
   useEffect(() => { void applyOpened(undefined, { sanitize: true }); }, [applyOpened]);
 
   useEffect(
-    () => window.owncoder.onWorkspaceRestored(() => { void applyOpened(undefined, { sanitize: true }); }),
+    () => window.owncoder.onWorkspaceRestored(() => { void applyOpened(); }),
     [applyOpened],
   );
 

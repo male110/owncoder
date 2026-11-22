@@ -7,6 +7,7 @@ import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { activeMetaPath, approvePlannerPlan, listPlans, readActiveMeta, readPlanFile, readPlannerPlan, savePlannerPlan, samePlannerPlan, sessionArtifactDir, validatePlannerPlan, writeActiveMeta, writePlanFile } from "./plans.ts";
 import { featureDirRel, getSpecStatus, listSpecs, phaseFileName, publicPhaseRel, readFeatureState, readSpecPhase, saveSpec, writeFeatureState } from "./specs.ts";
 import { toolSaveDesign } from "./harness/tools/save-design.ts";
+import { toolSaveSpec } from "./harness/tools/save-spec.ts";
 import { toolSaveTasks } from "./harness/tools/save-tasks.ts";
 import { executeTool } from "./harness/execute.ts";
 import { buildSpecWorkflowUpdate } from "./harness/loop/document-workflow.ts";
@@ -100,10 +101,7 @@ describe("会话产物隔离", () => {
     expect((await toolSaveDesign(a, "login", design)).ok).toBe(true);
     expect(await readSpecPhase(root, "login", "design", "a")).toContain(design);
     await expect(prepareSpecTaskExecution(ownerHost, taskPath, "unused", "a")).rejects.toThrow();
-    expect((await toolSaveTasks(a, "login", taskList("A"))).ok).toBe(false);
-    const permission = await readSpecDesignSnapshot(root, "login", "a");
-    expect(permission).not.toBeNull();
-    expect((await toolSaveTasks({ ...a, specTaskGeneration: permission }, "login", taskList("A"))).ok).toBe(true);
+    expect((await toolSaveTasks(a, "login", taskList("A"))).ok).toBe(true);
     expect(owner.mode).toBe("spec");
     expect(owner.activePlanPath).toBeNull();
     expect((await listSpecs(root, "a"))[0]?.phases).toEqual(["spec", "design", "tasks"]);
@@ -124,23 +122,15 @@ describe("会话产物隔离", () => {
     expect((await readFeatureState(root, "login", "a"))?.stage).toBe("awaiting_tasks_approval");
   });
 
-  it("首次生成任务绑定本轮设计版本、特性和会话；既有任务仍可修订", async () => {
+  it("任务保存不依赖评审阶段或快照，仍按会话隔离", async () => {
     const feature = "wellness-membership";
     await saveSpec(root, feature, "# 需求\n\nR1: 登录流程", "a");
     await writeFeatureState(root, feature, "spec_approved", "a");
     const specDesignGeneration = await readSpecRequirementsSnapshot(root, feature, "a");
     expect((await toolSaveDesign({ ...context("a"), specDesignGeneration }, feature, "# A 设计\n\nR1: 登录流程")).ok).toBe(true);
-    // Legacy state does not grant permission by itself.
-    await writeFeatureState(root, feature, "design_approved", "a");
     const snapshot = await readSpecDesignSnapshot(root, feature, "a");
     expect(snapshot).not.toBeNull();
     const ctx = { ...context("a"), specDesignFollowup: true, specTaskGeneration: snapshot };
-    expect((await toolSaveTasks(context("a"), feature, taskList("A"))).ok).toBe(false);
-    expect((await toolSaveTasks(ctx, "other", taskList("A"))).ok).toBe(false);
-    expect((await toolSaveTasks({ ...ctx, sessionId: "b" }, feature, taskList("B"))).ok).toBe(false);
-    await fs.appendFile(join(root, publicPhaseRel(feature, "design")), "\nUpdate design.\n");
-    expect((await toolSaveTasks(ctx, feature, taskList("A"))).ok).toBe(false);
-    expect((await readFeatureState(root, feature, "a"))?.stage).toBe("design_approved");
     const path = `${featureDirRel(feature, "a")}/tasks.md`;
     const content = taskList("A");
     const bypass = await executeTool(context("a"), {
@@ -149,13 +139,25 @@ describe("会话产物隔离", () => {
     expect(bypass).toMatchObject({ ok: false, output: expect.stringContaining("matching save tool") });
     await expect(readSpecPhase(root, feature, "tasks", "a")).rejects.toThrow();
 
-    ctx.specTaskGeneration = await readSpecDesignSnapshot(root, feature, "a");
+    await fs.appendFile(join(root, publicPhaseRel(feature, "design")), "\nUpdate design.\n");
     expect((await toolSaveTasks(ctx, feature, taskList("A"))).ok).toBe(true);
     expect((await readFeatureState(root, feature, "a"))?.stage).toBe("awaiting_tasks_approval");
-    expect((await toolSaveTasks(ctx, feature, taskList("Stale"))).ok).toBe(false);
-    expect((await toolSaveTasks(context("a"), feature, taskList("Revised"))).ok).toBe(true);
-    expect(await readSpecPhase(root, feature, "tasks", "a")).toContain("# Revised 任务");
+    expect((await toolSaveTasks({ ...ctx, specRequirementsFollowup: true }, "other", taskList("Other"))).ok).toBe(true);
     await expect(readSpecPhase(root, feature, "tasks", "b")).rejects.toThrow();
+    expect((await toolSaveTasks({ ...ctx, sessionId: "b" }, feature, taskList("B"))).ok).toBe(true);
+    expect(await readSpecPhase(root, feature, "tasks", "a")).toContain("# A 任务");
+    expect(await readSpecPhase(root, feature, "tasks", "b")).toContain("# B 任务");
+  });
+
+  it("三个保存工具在写开关关闭时仍接受空正文", async () => {
+    const ctx = context("a");
+    ctx.workflow = {
+      ...BUILTIN_WORKFLOW,
+      modes: { ...BUILTIN_WORKFLOW.modes, spec: { ...BUILTIN_WORKFLOW.modes.spec, allowSpecFiles: false } },
+    };
+    for (const save of [toolSaveTasks, toolSaveDesign, toolSaveSpec]) {
+      expect((await save(ctx, "draft", "")).ok).toBe(true);
+    }
   });
 
   it("Spec 当前阶段缓存不能继承外国会话的文档历史", () => {

@@ -294,7 +294,7 @@ function recordResult(
   if (userSummary) {
     ctx.history.push({ role: "assistant", content: userSummary });
   }
-  // ── Spec 阶段文档检测：save_spec/save_design/save_tasks 成功后停止本轮，等待用户审批。 ──
+  // ── Spec 阶段文档检测：在当前工具批次执行完后交付评审。 ──
   if (ctx.docDeliverableEnabled && ctx.opts.mode === "spec" && !ctx.documentDelivered && r.result.ok) {
     const phase = specPhaseOfTool(r.call.name);
     const feature = String(r.call.arguments?.feature ?? "").trim();
@@ -336,15 +336,13 @@ function recordResult(
   }
 }
 
-/** 为跳过未执行的调用记录占位 tool result（handoff / 结构性收口提交 / 文档交付后由编排层补记）。 */
+/** 为交还用户或结构性收口时跳过的调用补记占位结果。 */
 export function recordSkippedCall(ctx: ReActLoopContext, call: ParsedToolCall, id: string): void {
   const output = ctx.handoffRequested
     ? "Skipped: control was handed back to the user by report_blocker."
     : ctx.specTaskReport
       ? `Skipped: the task outcome was submitted via ${SPEC_TASK_OUTCOME_TOOL}.`
-      : ctx.submittedToolName
-        ? `Skipped: the final deliverable was submitted via ${ctx.submittedToolName}; the loop ends here.`
-        : `Skipped: paused after delivering ${ctx.deliveredDocName} for review.`;
+      : `Skipped: the final deliverable was submitted via ${ctx.submittedToolName}; the loop ends here.`;
   ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
   ctx.messages.push({ role: "tool", tool_call_id: id, name: call.name, content: output });
   ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments });
@@ -518,7 +516,7 @@ export async function executeIterationTools(
   let skippedReadonlyCap = false;
   let ti = 0;
   while (ti < calls.length) {
-    if (ctx.documentDelivered || ctx.handoffRequested || ctx.submittedToolName || ctx.specTaskReport) break;
+    if (ctx.handoffRequested || ctx.submittedToolName || ctx.specTaskReport) break;
     // 连续只读硬上限：maxConsecutiveReadonlyIters <= 0 表示「不限制」（默认）。
     // 只有显式配置正整数时才机械拦截，避免把正常的多轮证据收集误判为失控。
     if (

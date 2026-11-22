@@ -13,7 +13,8 @@ import { useCallback } from "react";
 import { useChatStore } from "../../store/chat-store";
 import { useSessionStore } from "../../store/session-store";
 import { getFocusSessionId, syncFocusSession } from "../../store/focus-session";
-import { dropQueue, hydrateQueue, resumeQueue } from "../queue-controller";
+import { dropQueue, hasLocalQueueChanges, hydrateQueue, resumeQueue } from "../queue-controller";
+import { isSessionBusy, watchIdleSession } from "./session-snapshot";
 import { sessionStateMachine } from "../../store/session-state-machine";
 import type { SessionSyncContext } from "./types";
 import type { SyncRefreshers } from "./useSyncRefreshers";
@@ -59,8 +60,12 @@ export function useSessionSwitch(
           // 1. 立即更新 UI 状态（乐观更新）- 让用户感觉切换很快
           syncFocusSession(id);
 
-          // 2. 检查缓存状态（终端/队列/运行态仍用 runtime 缓存；历史一律走 sqlite）
-          const existing = useChatStore.getState().bySession[id];
+          const isCurrent = () => isNavigationCurrent(navigationVersion) && getFocusSessionId() === id;
+          const canApplySwitchSnapshot = watchIdleSession(id, isCurrent);
+          const terminalAtStart = useChatStore.getState().bySession[id]?.terminal;
+          const queueAtStart = useChatStore.getState().bySession[id]?.queuedMessages;
+          const planPathAtStart = useSessionStore.getState().activePlanPathBySession[id];
+          const titleAtStart = useSessionStore.getState().sessionTitle;
 
           // 3. Always notify main so it can persist+unload the previous idle
           // runtime. Skipping this on cache hits was the multi-session OOM path:
@@ -68,7 +73,7 @@ export function useSessionSwitch(
           const targetRoot = projectRoot ?? workspaceRef.current?.root;
           if (targetRoot && workspaceRef.current?.root !== targetRoot) {
             await window.owncoder.switchWorkspacePath(targetRoot);
-            if (!isNavigationCurrent(navigationVersion)) return;
+            if (!isCurrent()) return;
             const targetProject = useSessionStore.getState().projects.find((p) => p.root === targetRoot);
             const targetWorkspace = { root: targetRoot, name: targetProject?.name ?? targetRoot };
             session.setWorkspace(targetWorkspace);
@@ -79,54 +84,57 @@ export function useSessionSwitch(
             workspaceRef.current = targetWorkspace;
           }
           const backendData = await window.owncoder.switchChatSession(id, targetRoot);
-          // 导航版本过期则丢弃后端数据，防止竞态条件写入错误会话
-          if (!isNavigationCurrent(navigationVersion)) return;
-          // await 期间 applySessionState 可能读到后端尚未切换完的 A1；再次锁定 B1。
-          syncFocusSession(id);
+          if (!isCurrent()) return;
           useSessionStore.setState({ loadingModeSessionId: null });
-          // 显示层是单源的：历史一律以 sqlite 分页（下面的 getChatHistoryPage）
-          // 为准。不再应用 backendData.history（runtime/session.json 快照），
-          // 否则两个来源不一致时会出现"切回来回复消失"的闪烁。
-          if (!existing?.terminal?.length) {
+          const canRestore = canApplySwitchSnapshot();
+          const runtime = useChatStore.getState().bySession[id];
+          if (canRestore && planPathAtStart === useSessionStore.getState().activePlanPathBySession[id]) {
+            session.setActivePlanPath(backendData.state.activePlanPath, id);
+          }
+          if (canRestore && runtime?.terminal === terminalAtStart && !runtime?.terminal.length) {
             chat.setTerminal(backendData.terminal, id);
           }
-          if (!(existing?.queuedMessages?.length)) {
+          if (canRestore && runtime?.queuedMessages === queueAtStart &&
+              !runtime?.queuedMessages.length && !hasLocalQueueChanges(id)) {
             hydrateQueue(id, backendData.state.queuedMessages ?? []);
           }
+          const canLoadHistory = watchIdleSession(id, isCurrent);
 
           // 3b. 刷新变更列表（总是刷新，因为可能在其他会话中修改了文件）
           await refreshChanges(id).catch((err) => {
             console.warn("[onSwitchSession] 刷新变更列表失败:", err);
           });
-          if (!isNavigationCurrent(navigationVersion)) return;
+          if (!isCurrent()) return;
 
-          // 4. Reconcile idle cached history with the durable per-round projection.
-          // Keep in-flight messages intact; an empty store must not erase runtime history.
-          if (!existing?.sending && !(existing?.liveEvents?.length)) {
+          // 历史只从 SQLite 恢复，旧页与其分页游标必须一起丢弃。
+          if (canRestore && canLoadHistory()) {
+            const canApplyPage = watchIdleSession(id, isCurrent);
             const page = await window.owncoder.getChatHistoryPage(id, undefined, 10);
-            if (!isNavigationCurrent(navigationVersion)) return;
-            const currentHistory = useChatStore.getState().bySession[id]?.history ?? [];
-            if (page.turns.length > 0 || currentHistory.length === 0) {
+            if (!isCurrent()) return;
+            if (canApplyPage() && (page.turns.length > 0 || !useChatStore.getState().bySession[id]?.history.length)) {
               applyHistory(page.turns, id);
+              chat.setHistoryPageState(
+                { historyBeforeSeq: page.beforeSeq, historyHasMore: page.hasMore, historyLoading: false },
+                id,
+              );
             }
-            chat.setHistoryPageState(
-              { historyBeforeSeq: page.beforeSeq, historyHasMore: page.hasMore, historyLoading: false },
-              id,
-            );
           }
           const latestSelection = useSessionStore.getState().lastModeSelection;
           if (getFocusSessionId() === id &&
               (latestSelection === modeSelectionAtStart || latestSelection?.sessionId !== id)) {
             session.setMode(backendData.state.mode);
           }
-          session.setSessionTitle(backendData.state.sessionTitle);
-          session.setActivePlanPath(backendData.state.activePlanPath, id);
-          if (useSessionStore.getState().llmConfigured && workspaceRef.current) {
+          if (useSessionStore.getState().sessionTitle === titleAtStart) {
+            session.setSessionTitle(backendData.state.sessionTitle);
+          }
+          if (useSessionStore.getState().llmConfigured && workspaceRef.current && !isSessionBusy(id)) {
             resumeQueue(id);
           }
 
           // Bound renderer heap: drop idle session runtimes with no in-flight work.
-          const dropped = useChatStore.getState().pruneIdleSessions([id]);
+          const store = useChatStore.getState();
+          const keep = Object.keys(store.bySession).filter((sid) => sid === id || isSessionBusy(sid));
+          const dropped = store.pruneIdleSessions(keep);
           for (const droppedId of dropped) {
             dropQueue(droppedId);
             session.setChanges(droppedId, []);
@@ -138,18 +146,19 @@ export function useSessionSwitch(
           // 5. 后台刷新其他数据（不阻塞切换完成）
           // 这些操作失败不影响会话切换的成功
           // 显式传入会话ID，避免竞态条件导致获取到旧的activeSessionId
-          if (!isNavigationCurrent(navigationVersion)) return;
+          if (!isCurrent()) return;
+          const canApplyPlan = watchIdleSession(id, isCurrent);
           void Promise.all([
             refreshPlans(id).catch((err) => console.warn("[onSwitchSession] 刷新计划列表失败:", err)),
             refreshSpecs(id).catch((err) => console.warn("[onSwitchSession] 刷新 spec 列表失败:", err)),
-            refreshActivePlan(id).catch((err) => console.warn("[onSwitchSession] 刷新活动计划失败:", err)),
+            refreshActivePlan(id, canApplyPlan).catch((err) => console.warn("[onSwitchSession] 刷新活动计划失败:", err)),
             refreshSessions().catch((err) => console.warn("[onSwitchSession] 刷新会话列表失败:", err)),
           ]);
         } catch (error) {
           console.error("[onSwitchSession] 会话切换失败:", error);
           // 切换失败时，回滚 UI 状态
           const previousSessionId = previousSessionIdRef.current;
-          if (!isNavigationCurrent(navigationVersion)) {
+          if (!isNavigationCurrent(navigationVersion) || getFocusSessionId() !== id) {
             throw error;
           }
           if (previousSessionId) {

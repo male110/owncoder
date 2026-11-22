@@ -283,8 +283,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         if (snapshot) specReview.specTaskGeneration = snapshot;
         guidance = `For ${feature}, use the conversation context to decide the next step. To revise the design, read ${designPath} and use save_design. To draft tasks, read ${requirementsPath} and ${designPath} and use save_tasks. If the user wants revisions first, revise the design and pause. Do not implement the tasks.`;
       }
-      const unavailableSave = requirementsReview ? "save_tasks" : "save_spec";
-      toolsFinal = toolsFinal.filter(({ function: { name } }) => name !== unavailableSave);
       opts = { ...opts, currentFeature: feature, specReviewGuidance: guidance };
     }
   }

@@ -17,14 +17,8 @@
  * Lifecycle: empty → spec( awaiting approval ) → design( awaiting approval )
  *            → tasks( awaiting approval ) → approved (executed via plans.ts).
  *
- * Each phase pauses for the user's approval before the next one starts. The
- * gate state lives in `<feature>/.state.json` next to the documents so it
- * survives restarts within its owning session; other sessions cannot adopt it.
- *
- * Content contracts are enforced by validateSpecContent / validateDesignContent /
- * validateTasksContent before anything is written to disk: a phase document
- * that misses coverage or smuggles in unapproved work is rejected with an
- * explicit error instead of being silently accepted.
+ * 评审状态保存在当前会话的 `<feature>/.state.json` 中。保存不校验正文；
+ * 启动任务执行时仍会校验任务清单。
  */
 
 import { promises as fs } from "node:fs";
@@ -222,10 +216,7 @@ async function resolveFeatureSlug(workspaceRoot: string, feature: string, sessio
 
 // ── Content contracts ──────────────────────────────────────
 //
-// Each phase document is validated BEFORE anything is written to disk. The
-// contracts keep the three-layer chain honest: requirement.md stays a pure
-// requirements document, design.md traces every requirement, and tasks.md
-// stays an executable Kiro-style checklist that covers the design.
+// 任务清单校验仅在启动执行时使用，不参与保存。
 
 /** Requirement ids (R1 / FR1, …) referenced by design/tasks documents. */
 const REQ_ID = /\b(FR|R)(\d+)\b/gi;
@@ -242,129 +233,6 @@ function uniqueSorted(ids: string[]): string[] {
   });
 }
 
-function requirementDefinitions(content: string): string[] {
-  const lines = content.split(/\r?\n/);
-  const ids: string[] = [];
-  for (const line of lines) {
-    const match = line.match(/^\s*(?:[-*]\s+|\d+[.)、]\s+)?((?:FR|R)\d+)\s*[:：]/i);
-    if (match) ids.push(match[1]!.toUpperCase());
-  }
-  return ids;
-}
-
-function duplicates(ids: string[]): string[] {
-  const seen = new Set<string>();
-  const dup = new Set<string>();
-  for (const id of ids) {
-    if (seen.has(id)) dup.add(id);
-    else seen.add(id);
-  }
-  return [...dup];
-}
-
-/** Lines that look like technical design smuggled into a requirements doc. */
-const TECH_CONTENT_PATTERNS: Array<{ re: RegExp; label: string }> = [
-  // NOTE: no \b after the Chinese alternatives — \b is ASCII-word based and
-  // never matches after a CJK char, so "## 架构" would slip through.
-  { re: /^#{1,6}\s*(架构|architecture|技术设计|technical design)/i, label: "architecture section" },
-  { re: /^#{1,6}\s*(接口|interface|api)/i, label: "interface/API section" },
-  { re: /^#{1,6}\s*(数据模型|data model|schema)/i, label: "data model section" },
-  { re: /^#{1,6}\s*(组件|component)s?/i, label: "components section" },
-  { re: /^#{1,6}\s*(目录结构|文件结构|file layout|project structure)/i, label: "file layout section" },
-  { re: /^#{1,6}\s*(实现方案|实现计划|implementation plan)/i, label: "implementation plan section" },
-  { re: /^#{1,6}\s*(任务|tasks?)/i, label: "tasks section" },
-  { re: /^#{1,6}\s*(测试策略|testing strategy)/i, label: "testing strategy section" },
-  { re: /^#{1,6}\s*(追踪矩阵|traceability matrix)/i, label: "traceability matrix section" },
-];
-
-/** Interface signatures / file implementation lists inside a requirements doc. */
-const TECH_SNIPPET_PATTERNS: RegExp[] = [
-  /```[a-z]*\w*\s*\n[\s\S]*?\b(interface|type|class|function|export|import)\b[\s\S]*?```/i,
-  /```[a-z]*\w*\s*\n[\s\S]*?\b(def|struct|enum|fn|package)\b[\s\S]*?```/i,
-  /^\s*(export\s+)?(interface|type|class)\s+\w+\s*[<{]/m,
-  /^\s*(export\s+)?(async\s+)?function\s+\w+\s*\(/m,
-  /^\s*(export\s+)?const\s+\w+\s*[:=]\s*(\(|async|\w+\s*=>)/m,
-  /^\s*(public|private|protected)\s+\w+\s+\w+\s*\(/m,
-  /^\s*(?:[-*]\s+)?(src|lib|packages|apps|components|internal)\/[\w./-]+\.(ts|tsx|js|jsx|py|go|java|rs)\s*[:：]/m,
-];
-
-/**
- * Validate the phase-1 requirements document (requirement.md).
- *
- * Must be a pure requirements doc: goals/scope/user stories/acceptance criteria/
- * constraints. R/FR identifiers are optional; when present they must be unique.
- * EARS is recommended but not required. Technical design content remains rejected.
- */
-export function validateSpecContent(content: string): void {
-  const text = content.trim();
-  if (!text) throw new Error("requirement.md must not be empty");
-
-  const ids = requirementDefinitions(text);
-  const dup = duplicates(ids);
-  if (dup.length > 0) {
-    throw new Error(`requirement.md has duplicated requirement ids: ${dup.join(", ")} — each R/FR definition must be unique`);
-  }
-
-  const lines = text.split(/\r?\n/);
-  for (const line of lines) {
-    for (const { re, label } of TECH_CONTENT_PATTERNS) {
-      if (re.test(line)) {
-        throw new Error(
-          `requirement.md must be a pure requirements document — found a "${label}" heading. ` +
-            "Move architecture, interfaces, data models and file layouts to design.md (phase 2).",
-        );
-      }
-    }
-  }
-  for (const re of TECH_SNIPPET_PATTERNS) {
-    if (re.test(text)) {
-      throw new Error(
-        "requirement.md must not contain technical design content (interface signatures, type/class/function definitions, or file implementation lists). " +
-          "Keep requirement.md to goals, scope, user stories, numbered requirements, acceptance criteria and constraints; put the technical design in design.md.",
-      );
-    }
-  }
-}
-
-/**
- * Validate the phase-2 design document (design.md).
- *
- * Must reference real requirement ids (R1, R2, …) from the approved spec and
- * provide a traceability matrix covering every requirement. Called with the
- * approved spec content so unknown references and missing coverage are both
- * caught.
- */
-export function validateDesignContent(content: string, specContent?: string): void {
-  const text = content.trim();
-  if (!text) throw new Error("design.md must not be empty");
-
-  const hasTechnicalDesign =
-    /\b(architecture|architectural|component|module|interface|data model|workflow|flow|sequence|api|implementation)\b|架构|组件|模块|接口|数据模型|流程|时序|实现方案/i.test(text);
-  if (!hasTechnicalDesign) {
-    throw new Error("design.md must include substantive technical design content (e.g. architecture, modules, interfaces, data models, or flows)");
-  }
-
-  const ids = extractReqIds(text);
-
-  if (specContent !== undefined) {
-    const specIds = uniqueSorted(requirementDefinitions(specContent));
-    if (specIds.length > 0) {
-      const designIds = new Set(ids);
-      const unknown = uniqueSorted(ids).filter((id) => !specIds.includes(id));
-      if (unknown.length > 0) {
-        throw new Error(
-          `design.md references unknown requirement ids: ${unknown.join(", ")} — only ids from the approved requirement.md (${specIds.join(", ")}) are valid`,
-        );
-      }
-      const missing = specIds.filter((id) => !designIds.has(id));
-      if (missing.length > 0) {
-        throw new Error(
-          `design.md does not cover requirements: ${missing.join(", ")} — every requirement from the approved spec must be traced in the design (traceability matrix)`,
-        );
-      }
-    }
-  }
-}
 
 /** Checkbox task line: `- [ ] …` / `1. [ ] …` (Kiro-style), plus progress markers `[x]` done, `[-]` failed, `[/]` running. */
 const TASK_LINE = /^\s*(?:[-*]|\d+[.、)])\s+\[[ xX\-\/]\]\s+(.+)$/;
@@ -453,7 +321,7 @@ export async function saveSpec(
   content: string,
   sessionId: string,
 ): Promise<string> {
-  validateSpecContent(content);
+
   return savePublicPhase(workspaceRoot, feature, "spec", content, sessionId);
 }
 
@@ -463,10 +331,7 @@ export async function saveDesign(
   content: string,
   sessionId: string,
 ): Promise<string> {
-  // Cross-check against the approved spec so unknown references and missing
-  // coverage are rejected before design.md reaches disk.
-  const specContent = await readSpecPhase(workspaceRoot, feature, "spec", sessionId).catch(() => undefined);
-  validateDesignContent(content, specContent);
+
   return savePublicPhase(workspaceRoot, feature, "design", content, sessionId);
 }
 
@@ -476,9 +341,7 @@ export async function saveTasks(
   content: string,
   sessionId: string,
 ): Promise<string> {
-  // Cross-check against the design so tasks cover the reviewed design.
-  const designContent = await readSpecPhase(workspaceRoot, feature, "design", sessionId).catch(() => undefined);
-  validateTasksContent(content, designContent);
+
   return savePhase(workspaceRoot, feature, "tasks.md", content, sessionId);
 }
 
