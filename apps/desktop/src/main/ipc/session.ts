@@ -57,8 +57,11 @@ export function registerSessionHandlers(ctx: IpcContext): void {
     return { ...result, sessions: withProjectRoots(result.sessions, root) };
   });
 
-  ipcMain.handle("sessions:create", async (_e, title?: string) => {
-    const meta = await session.createChatSession(title);
+  ipcMain.handle("sessions:create", async (_e, title?: string, initialMode?: AgentMode) => {
+    if (initialMode !== undefined && initialMode !== "agent" && initialMode !== "spec") {
+      throw new Error("无效的会话模式");
+    }
+    const meta = await session.createChatSession(title, initialMode);
     // createChatSession makes the new session the focus; return its (empty) history.
     return {
       meta: withProjectRoot(meta, session.getState(meta.id).workspace?.root),

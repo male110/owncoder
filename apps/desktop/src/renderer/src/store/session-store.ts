@@ -32,6 +32,12 @@ export interface SessionState {
 
   // Mode & model
   mode: AgentMode;
+  draftMode: AgentMode | null;
+  creatingDraftSession: boolean;
+  loadingModeSessionId: string | null;
+  pendingMode: { sessionId: string; mode: AgentMode } | null;
+  /** 以对象身份标记最近一次已确认的手动切换，防止旧快照覆盖它。 */
+  lastModeSelection: { sessionId: string } | null;
   modelLabel: string;
   availableModels: AvailableModel[];
   providers: Provider[];
@@ -129,6 +135,11 @@ const initialState: SessionState = {
   activeSessionId: null,
   sessionTitle: null,
   mode: "agent",
+  draftMode: null,
+  creatingDraftSession: false,
+  loadingModeSessionId: null,
+  pendingMode: null,
+  lastModeSelection: null,
   modelLabel: "default",
   availableModels: [],
   providers: [],

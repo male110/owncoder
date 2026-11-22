@@ -42,10 +42,10 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
       targetWorkspace?: import("@owncoder/shared").WorkspaceInfo,
       navigationVersion?: number,
     ): Promise<import("../../../../preload/index").SessionStateDto | null> => {
+      const modeSelectionAtStart = useSessionStore.getState().lastModeSelection;
       const state = await window.owncoder.getSessionState();
       if (navigationVersion !== undefined && !isNavigationCurrent(navigationVersion)) return null;
       const ws = targetWorkspace ?? state.workspace;
-      session.setMode(state.mode);
       workspaceRef.current = ws;
       session.setWorkspace(ws);
       // 用户刚切到 B1 时，后端 getSessionState 可能仍报告 A1。
@@ -60,6 +60,12 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         syncFocusSession(state.activeSessionId);
       }
       const focusAfterSync = getFocusSessionId();
+      const latestSelection = useSessionStore.getState().lastModeSelection;
+      if (!pendingNewSessionRef.current && !suppressReapplyRef.current &&
+          focusAfterSync === state.activeSessionId &&
+          (latestSelection === modeSelectionAtStart || latestSelection?.sessionId !== focusAfterSync)) {
+        session.setMode(state.mode);
+      }
       // 后端焦点仍停在 A1 时，不要把 A1 的标题/计划写到已经展示 B1 的界面上。
       if (!focusAfterSync || focusAfterSync === state.activeSessionId) {
         session.setSessionTitle(state.sessionTitle);

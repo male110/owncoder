@@ -54,6 +54,7 @@ describe("新建对话的项目归属", () => {
       createChatSession: vi.fn(async () => ({
         meta: { id: "new", title: "新会话", updatedAt: "2026-01-02", pinned: false, projectRoot: backendRoot },
         history: [],
+        state: { mode: "agent" },
       })),
       getSessionState: vi.fn(() => { throw new Error("新建草稿不应恢复旧会话"); }),
       getGitStatus: vi.fn(async (root?: string) => ({

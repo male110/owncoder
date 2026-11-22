@@ -1,5 +1,5 @@
 import { readFeatureState, saveSpec, stageForPhase, writeFeatureState } from "../../specs.ts";
-import { isSpecRequirementsReview, matchesSpecSnapshot, readSpecRequirementsSnapshot } from "../loop/spec-design-intent.ts";
+import { matchesSpecSnapshot, readSpecRequirementsSnapshot } from "../loop/spec-design-intent.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
 import { cap, fail } from "./shared.ts";
 import { inferFeatureFromContent, okMutation } from "./fs-shared.ts";
@@ -24,10 +24,7 @@ export async function toolSaveSpec(
   const state = await readFeatureState(ctx.workspaceRoot, feat, sid);
   const revision = ctx.specRequirementsRevision;
   if (ctx.specDesignFollowup) return fail("Do not rewrite requirements during the design review.");
-  if (ctx.specRequirementsFollowup || revision || isSpecRequirementsReview(state?.stage)) {
-    if (!revision || revision.sessionId !== sid) {
-      return fail("Only revise the current requirements when the user requests changes.");
-    }
+  if (revision?.sessionId === sid) {
     const current = await readSpecRequirementsSnapshot(ctx.workspaceRoot, feat, sid);
     if (!matchesSpecSnapshot(current, revision)) {
       return fail("The Spec requirements or stage changed. Ask the user to review the current requirements before revising them.");
@@ -40,8 +37,7 @@ export async function toolSaveSpec(
   ctx.currentFeature = target;
   return okMutation(
     cap(
-      `Spec saved to ${rel}.\nPause so the user can read the requirements. Do not draft the design this turn. ` +
-        "When the user asks to continue in their own words, draft the design. Questions or revision requests do not advance the workflow.",
+      `Spec saved to ${rel}.\nPause so the user can read the requirements. Do not draft the design this turn.`,
       ctx.maxOutputChars,
     ),
     rel,

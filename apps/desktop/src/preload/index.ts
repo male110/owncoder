@@ -497,9 +497,10 @@ export interface DesktopApi {
   getAppVersion: () => Promise<string>;
   getSessionState: (sessionId?: string) => Promise<SessionStateDto>;
   listChatSessions: (root?: string) => Promise<{ activeId: string | null; sessions: ChatSessionMetaDto[] }>;
-  createChatSession: (title?: string) => Promise<{
+  createChatSession: (title?: string, initialMode?: AgentMode) => Promise<{
     meta: ChatSessionMetaDto;
     history: ChatTurnDto[];
+    state: { mode: AgentMode };
   }>;
   switchChatSession: (id: string, projectRoot?: string) => Promise<{
     history: ChatTurnDto[];
@@ -724,7 +725,7 @@ const api: DesktopApi = {
   getAppVersion: () => ipcRenderer.invoke("app:version"),
   getSessionState: (sessionId) => ipcRenderer.invoke("session:getState", sessionId),
   listChatSessions: (root?) => ipcRenderer.invoke("sessions:list", root),
-  createChatSession: (title) => ipcRenderer.invoke("sessions:create", title),
+  createChatSession: (title, initialMode) => ipcRenderer.invoke("sessions:create", title, initialMode),
   switchChatSession: (id, projectRoot) => ipcRenderer.invoke("sessions:switch", id, projectRoot),
   deleteChatSession: (id, projectRoot) => ipcRenderer.invoke("sessions:delete", id, projectRoot),
   renameChatSession: (id, title, projectRoot) => ipcRenderer.invoke("sessions:rename", id, title, projectRoot),

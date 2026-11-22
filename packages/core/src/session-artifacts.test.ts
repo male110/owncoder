@@ -88,17 +88,17 @@ describe("会话产物隔离", () => {
     for (const phase of ["spec", "design", "tasks"] as const) {
       await expect(readSpecPhase(root, "login", phase, "b")).rejects.toThrow();
     }
-    expect((await toolSaveDesign(b, "login", "# B 设计")).ok).toBe(false);
+    const foreignDesign = "# B 设计\n\n## 登录流程\n\n- R1: 验证凭证";
+    await expect(toolSaveDesign(b, "login", foreignDesign)).rejects.toThrow(/属于另一个会话/);
     const r = createSessionRuntime("b", "spec");
     const host = { rt: () => r, sessionWorkspaceRoot: () => root, focusSessionId: () => "b", persist: vi.fn(), getState: vi.fn(), setFocusMode: vi.fn() };
     const taskPath = `${featureDirRel("login", "a")}/tasks.md`;
     await expect(prepareSpecTaskExecution(host, taskPath, "unused", "b")).rejects.toThrow(/不属于当前会话/);
     const owner = createSessionRuntime("a", "spec");
     const ownerHost = { ...host, rt: () => owner, focusSessionId: () => "a" };
-    expect((await toolSaveDesign(a, "login", "# A 设计\n\nR1: 登录流程")).ok).toBe(false);
-    const specDesignGeneration = await readSpecRequirementsSnapshot(root, "login", "a");
-    expect(specDesignGeneration).not.toBeNull();
-    expect((await toolSaveDesign({ ...a, specDesignGeneration }, "login", "# A 设计\n\n## 需求追踪矩阵\n\n- R1: 登录流程")).ok).toBe(true);
+    const design = "# A 设计\n\n## 登录流程\n\n- R1: 验证凭证后创建会话";
+    expect((await toolSaveDesign(a, "login", design)).ok).toBe(true);
+    expect(await readSpecPhase(root, "login", "design", "a")).toContain(design);
     await expect(prepareSpecTaskExecution(ownerHost, taskPath, "unused", "a")).rejects.toThrow();
     expect((await toolSaveTasks(a, "login", taskList("A"))).ok).toBe(false);
     const permission = await readSpecDesignSnapshot(root, "login", "a");
@@ -119,7 +119,8 @@ describe("会话产物隔离", () => {
     await expect(saveSpec(root, "login", "# B 需求\n\nFR1: B 登录", "b")).rejects.toThrow(/属于另一个会话/);
     expect(await listSpecs(root, "b")).toEqual([]);
     expect(await readSpecPhase(root, "login", "spec", "a")).toContain("A 需求");
-    expect((await toolSaveDesign(b, "login", "# B 设计\n\nFR1: B 登录")).ok).toBe(false);
+    await expect(toolSaveDesign(b, "login", foreignDesign)).rejects.toThrow(/属于另一个会话/);
+    expect(await readSpecPhase(root, "login", "design", "a")).toContain(design);
     expect((await readFeatureState(root, "login", "a"))?.stage).toBe("awaiting_tasks_approval");
   });
 

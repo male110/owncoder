@@ -7,7 +7,7 @@ export const SAVE_SPEC_TOOL_DEF: ToolDef = {
   function: {
     name: "save_spec",
     description:
-      "Save the requirements document (WHAT to build) to docs/<feature>-requirement.md and PAUSE for review. The user can ask to continue or request a revision in their own words. " +
+      "Save the requirements document (WHAT to build) to docs/<feature>-requirement.md and PAUSE for review. " +
       "Use first in the spec → design → tasks chain. Do not write design.md or tasks.md in the same turn.",
     parameters: {
       type: "object",
@@ -30,8 +30,7 @@ export const SAVE_DESIGN_TOOL_DEF: ToolDef = {
   function: {
     name: "save_design",
     description:
-      "Save the technical design (HOW to build) to docs/<feature>-design.md and PAUSE so the user can read it. Continue when the user asks to proceed; no separate approval is needed. " +
-      "Use when the user asks to continue from the requirements or requests a revision to the current design.",
+      "Save the technical design (HOW to build) to docs/<feature>-design.md after saving the requirements, and PAUSE for review.",
     parameters: {
       type: "object",
       properties: {
@@ -56,7 +55,7 @@ export const SAVE_TASKS_TOOL_DEF: ToolDef = {
     name: "save_tasks",
     description:
       "Save the implementation task list to the session-private .owncoder/specs/.../tasks.md and PAUSE for review. Execution starts only through the 执行 or 全部执行 buttons in the preview. " +
-      "Draft it after the user has asked to continue from the design review. Numbered markdown checkboxes; each task references the design.",
+      "Draft it from the saved design. Numbered markdown checkboxes; each task references the design.",
     parameters: {
       type: "object",
       properties: {

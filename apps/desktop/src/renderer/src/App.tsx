@@ -56,11 +56,15 @@ export function App() {
   // ── Store slices ────────────────────────────────────────────────────────────
   const {
     workspace, projects, sessions, sessionsByProject, activeSessionId, sessionTitle,
-    expanded, mode, modelLabel, availableModels, providers, llmConfigured,
+    expanded, mode, draftMode, creatingDraftSession, loadingModeSessionId, pendingMode,
+    modelLabel, availableModels, providers, llmConfigured,
     activePlanPathBySession, activePlanMetaBySession, plansBySession,
     gitStatus, changesBySession, thinkingEffort,
     separateStageModels, reactModelId, reactProviderId, reactThinkingEffort,
   } = useSessionStore();
+  const composerMode = pendingMode && pendingMode.sessionId === activeSessionId
+    ? pendingMode.mode
+    : (activeSessionId ? mode : draftMode ?? mode);
 
   // Derive changes for the active session (session-scoped isolation)
   const changes = changesBySession[activeSessionId ?? ""] ?? [];
@@ -496,7 +500,7 @@ export function App() {
         </div>
       ) : null}
       <Composer
-        mode={mode}
+        mode={composerMode}
         activeSessionId={activeSessionId}
         draft={draft}
         sending={sending}
@@ -515,7 +519,8 @@ export function App() {
         isEmptySession={historyLength === 0}
         pendingNewSession={pendingNewSession}
         modeMenuOpen={modeMenuOpen}
-        modeSwitchPending={modeSwitchPending}
+        modeSwitchPending={modeSwitchPending || creatingDraftSession ||
+          (activeSessionId !== null && loadingModeSessionId === activeSessionId)}
         onDraft={handleDraft}
         onSend={handleSend}
         onCancel={handleCancel}

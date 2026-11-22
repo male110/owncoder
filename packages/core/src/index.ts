@@ -883,7 +883,7 @@ export class SessionOrchestrator {
     return listSessionMetas(ws.root);
   }
 
-  async createChatSession(title?: string): Promise<SessionMeta> {
+  async createChatSession(title?: string, initialMode?: AgentMode): Promise<SessionMeta> {
     const ws = this.state.workspace;
     if (!ws) throw new Error(ERR_NO_WORKSPACE);
     // Persist the current focus session (if any) without aborting it.
@@ -894,7 +894,7 @@ export class SessionOrchestrator {
     const focusMode = this.rtOpt()?.mode ?? "agent";
     const created = await createSessionFile(ws.root, {
       title: title || "新会话",
-      mode: focusMode === "spec" ? "spec" : "agent",
+      mode: initialMode ?? (focusMode === "spec" ? "spec" : "agent"),
     });
     this.applyLoadedSession(created.session);
     const r = this.rtOpt();

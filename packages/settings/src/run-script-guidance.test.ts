@@ -94,7 +94,8 @@ describe("dedicated spec task decomposition", () => {
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain('\"relevantHistory\"');
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("never create implementation tasks that edit source code");
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("Planner and code-change rules apply only to Agent mode");
-    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("latest user message clearly asks to proceed");
+    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("Base the design on the saved requirements and the task list on the saved design");
+    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("then pause for review");
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("全部执行");
   });
 });

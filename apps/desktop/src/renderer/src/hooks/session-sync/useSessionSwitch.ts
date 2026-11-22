@@ -47,11 +47,15 @@ export function useSessionSwitch(
       // 取消 pending-new 状态
       pendingNewSessionRef.current = false;
       pendingProjectRef.current = null;
+      useSessionStore.setState({ draftMode: null });
       setPendingNewSession(false);
 
       // 使用状态机确保串行执行，避免并发切换导致的状态混乱
       return sessionStateMachine.executeForSession(id, "switch", async () => {
         try {
+          const modeSelectionAtStart = useSessionStore.getState().lastModeSelection;
+          // 主进程加载前写模式会提前创建空运行时，导致会话恢复跳过读盘。
+          useSessionStore.setState({ loadingModeSessionId: id });
           // 1. 立即更新 UI 状态（乐观更新）- 让用户感觉切换很快
           syncFocusSession(id);
 
@@ -79,6 +83,7 @@ export function useSessionSwitch(
           if (!isNavigationCurrent(navigationVersion)) return;
           // await 期间 applySessionState 可能读到后端尚未切换完的 A1；再次锁定 B1。
           syncFocusSession(id);
+          useSessionStore.setState({ loadingModeSessionId: null });
           // 显示层是单源的：历史一律以 sqlite 分页（下面的 getChatHistoryPage）
           // 为准。不再应用 backendData.history（runtime/session.json 快照），
           // 否则两个来源不一致时会出现"切回来回复消失"的闪烁。
@@ -109,7 +114,11 @@ export function useSessionSwitch(
               id,
             );
           }
-          session.setMode(backendData.state.mode);
+          const latestSelection = useSessionStore.getState().lastModeSelection;
+          if (getFocusSessionId() === id &&
+              (latestSelection === modeSelectionAtStart || latestSelection?.sessionId !== id)) {
+            session.setMode(backendData.state.mode);
+          }
           session.setSessionTitle(backendData.state.sessionTitle);
           session.setActivePlanPath(backendData.state.activePlanPath, id);
           if (useSessionStore.getState().llmConfigured && workspaceRef.current) {
@@ -149,6 +158,10 @@ export function useSessionSwitch(
             syncFocusSession(null);
           }
           throw error;
+        } finally {
+          if (useSessionStore.getState().loadingModeSessionId === id) {
+            useSessionStore.setState({ loadingModeSessionId: null });
+          }
         }
       });
     },

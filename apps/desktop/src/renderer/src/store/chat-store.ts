@@ -14,6 +14,7 @@ import type { AppError, TaskDecompositionDto } from "@owncoder/shared";
 import type { ChatTurnDto, ChatAttachmentDto, DangerousCommandRequestDto, AskUserRequestDto, TerminalEntryDto } from "../../../preload/index";
 
 export interface QueuedMessageDto {
+  id?: string;
   text: string;
   attachments?: ChatAttachmentDto[];
 }

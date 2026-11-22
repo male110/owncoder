@@ -66,10 +66,14 @@ describe("新会话输入到发送载荷", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    useUiStore.setState({ drafts: {} });
+    useUiStore.setState({ drafts: {}, modeMenuOpen: false, modeSwitchPending: false });
     useChatStore.setState({ bySession: {} });
     useSessionStore.setState({
       workspace,
+      mode: "agent",
+      draftMode: null,
+      pendingMode: null,
+      lastModeSelection: null,
       llmConfigured: true,
       sessions: [],
       sessionsByProject: { [workspace.root]: [] },
@@ -78,15 +82,18 @@ describe("新会话输入到发送载荷", () => {
     syncFocusSession(null);
     ipc = {
       switchWorkspacePath: vi.fn(async () => {}),
-      createChatSession: vi.fn(async () => ({
+      createChatSession: vi.fn(async (_title, mode = "agent") => ({
         meta: { id: "new", title: "新会话", updatedAt: "2026-01-01", pinned: false },
         history: [],
+        state: { mode },
       })),
+      setMode: vi.fn(async (mode) => mode),
       sendChat: vi.fn(async (text: string, sid: string) => ({
         ok: true, history: [{ role: "user", content: text }], sessionId: sid, sessionTitle: text,
       })),
       getChatHistoryPage: vi.fn(async () => ({ turns: [], hasMore: false })),
       setQueuedMessages: vi.fn(async () => {}),
+      listChatSessions: vi.fn(async () => ({ activeId: null, sessions: [] })),
       clearChat: vi.fn(async () => {}),
     };
     vi.stubGlobal("window", { owncoder: ipc });
@@ -143,6 +150,80 @@ describe("新会话输入到发送载荷", () => {
     expect(ipc.sendChat).toHaveBeenCalledWith(text, "new", undefined);
     expect(useChatStore.getState().bySession.new?.history).toEqual([{ role: "user", content: text }]);
     expect(useUiStore.getState().drafts).toEqual({});
+  });
+
+  it("新会话未发送时可来回选择模式，首次发送使用最后一次选择", async () => {
+    await sync.onNewSession();
+    useUiStore.getState().setModeMenuOpen(true);
+    await actions.onMode("spec");
+    expect(useSessionStore.getState().draftMode).toBe("spec");
+    expect(useUiStore.getState().modeMenuOpen).toBe(false);
+    await actions.onMode("agent");
+    expect(useSessionStore.getState().draftMode).toBe("agent");
+    await actions.onMode("spec");
+    expect(ipc.createChatSession).not.toHaveBeenCalled();
+    expect(ipc.setMode).not.toHaveBeenCalled();
+
+    input().change("按选中的模式发送");
+    await actions.onSend();
+    await vi.runAllTimersAsync();
+    expect(ipc.createChatSession).toHaveBeenCalledExactlyOnceWith("新会话", "spec");
+    expect(ipc.sendChat).toHaveBeenCalledExactlyOnceWith("按选中的模式发送", "new", undefined);
+    expect(useSessionStore.getState().mode).toBe("spec");
+    expect(useSessionStore.getState().draftMode).toBeNull();
+  });
+
+  it("当前会话立即显示待确认的模式，返回结果不会覆盖另一个会话", async () => {
+    syncFocusSession("A");
+    const result = deferred<"spec">();
+    ipc.setMode.mockReturnValueOnce(result.promise);
+    const selecting = actions.onMode("spec");
+    expect(useSessionStore.getState().pendingMode).toEqual({ sessionId: "A", mode: "spec" });
+    syncFocusSession("B");
+    result.resolve("spec");
+    await selecting;
+    expect(ipc.setMode).toHaveBeenCalledExactlyOnceWith("spec", "A");
+    expect(useSessionStore.getState().mode).toBe("agent");
+    expect(useSessionStore.getState().pendingMode).toBeNull();
+    expect(useUiStore.getState().modeSwitchPending).toBe(false);
+  });
+
+  it("切换会话时迟到的旧模式快照不会覆盖已经确认的模式选择", async () => {
+    const loading = deferred<void>();
+    const snapshot = deferred<unknown>();
+    const loadingHistory = deferred<void>();
+    const history = deferred<unknown>();
+    ipc.switchChatSession = vi.fn(() => {
+      loading.resolve();
+      return snapshot.promise;
+    });
+    ipc.getChatHistoryPage = vi.fn(() => {
+      loadingHistory.resolve();
+      return history.promise;
+    });
+    const switching = sync.onSwitchSession("B");
+    await loading.promise;
+    expect(useSessionStore.getState().loadingModeSessionId).toBe("B");
+    await actions.onMode("spec");
+    expect(ipc.setMode).not.toHaveBeenCalled();
+
+    snapshot.resolve({ state: { mode: "agent", queuedMessages: [], activePlanPath: null }, terminal: [] });
+    await loadingHistory.promise;
+    await actions.onMode("spec");
+    history.resolve({ turns: [], hasMore: false });
+    await switching;
+    expect(useSessionStore.getState().mode).toBe("spec");
+  });
+
+  it("模式保存失败后恢复原选项，并允许再次切换", async () => {
+    syncFocusSession("A");
+    ipc.setMode.mockRejectedValueOnce(new Error("切换失败"));
+    await actions.onMode("spec");
+    expect(useSessionStore.getState().mode).toBe("agent");
+    expect(useSessionStore.getState().pendingMode).toBeNull();
+    expect(useUiStore.getState().modeSwitchPending).toBe(false);
+    await actions.onMode("spec");
+    expect(useSessionStore.getState().mode).toBe("spec");
   });
 
   it.each([
@@ -213,7 +294,7 @@ describe("新会话输入到发送载荷", () => {
     const attachments = [{ name: "file.txt", mimeType: "text/plain", url: "attachment://file-1", size: 10 }];
     ipc.createChatSession!.mockImplementationOnce(async () => {
       useUiStore.getState().clearSentDrafts();
-      return { meta: { id: "new", title: "新会话", updatedAt: "2026-01-01", pinned: false }, history: [] };
+      return { meta: { id: "new", title: "新会话", updatedAt: "2026-01-01", pinned: false }, history: [], state: { mode: "agent" } };
     });
     await actions.onSend(attachments);
     await vi.runAllTimersAsync();

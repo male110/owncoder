@@ -963,26 +963,29 @@ export function useChatActions(deps: {
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const modeSwitchPendingRef = useRef(false);
   const onMode = useCallback(async (next: import("@owncoder/shared").AgentMode) => {
-    if (modeSwitchPendingRef.current) return;
-    modeSwitchPendingRef.current = true;
-    ui.setModeSwitchPending(true);
+    const modeState = useSessionStore.getState();
+    const sid = getFocusSessionId();
+    if (modeState.pendingMode || modeState.creatingDraftSession ||
+        (sid !== null && modeState.loadingModeSessionId === sid)) return;
     ui.setModeMenuOpen(false);
-    const sid = getFocusSessionId() ?? undefined;
-    if (!sid) {
-      showError(new Error("无法切换模式：当前没有活动会话。"));
-      ui.setModeSwitchPending(false);
-      modeSwitchPendingRef.current = false;
+    if (!sid || depsRef.current.pendingNewSessionRef.current) {
+      useSessionStore.setState({ draftMode: next });
       return;
     }
+    useSessionStore.setState({ pendingMode: { sessionId: sid, mode: next } });
+    ui.setModeSwitchPending(true);
     try {
-      session.setMode(await window.owncoder.setMode(next, sid));
+      const mode = await window.owncoder.setMode(next, sid);
+      useSessionStore.setState({
+        ...(getFocusSessionId() === sid ? { mode } : {}),
+        lastModeSelection: { sessionId: sid },
+      });
     } catch (error) {
       showError(error, sid);
     } finally {
+      useSessionStore.setState({ pendingMode: null });
       ui.setModeSwitchPending(false);
-      modeSwitchPendingRef.current = false;
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

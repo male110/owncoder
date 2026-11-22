@@ -42,6 +42,8 @@ export function usePendingSession(
       // Clicking send then immediately switching project must not rewrite this
       // binding — the new session and its file lookup stay on the send-time root.
       const pendingRoot = pendingProjectRef.current ?? workspaceRef.current?.root ?? null;
+      const draftMode = useSessionStore.getState().draftMode;
+      useSessionStore.setState({ creatingDraftSession: true });
       pendingNewSessionRef.current = false;
       setPendingNewSession(false);
       pendingProjectRef.current = null;
@@ -75,8 +77,9 @@ export function usePendingSession(
             await window.owncoder.openWorkspacePath(pendingRoot);
           }
         }
-        const res = await window.owncoder.createChatSession("新会话");
+        const res = await window.owncoder.createChatSession("新会话", draftMode ?? undefined);
         const newId = res.meta.id;
+        useSessionStore.setState({ mode: res.state.mode, draftMode: null });
         // Switch the chat-store focus to the new session
         syncFocusSession(newId);
         chat.setHistory(res.history, newId);
@@ -134,6 +137,7 @@ export function usePendingSession(
     } finally {
       if (creatingPendingSessionRef.current === run) {
         creatingPendingSessionRef.current = null;
+        useSessionStore.setState({ creatingDraftSession: false });
       }
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -184,6 +188,7 @@ export function usePendingSession(
     // the correct project rather than being bound to the current one.
     pendingNewSessionRef.current = true;
     pendingProjectRef.current = null;
+    if (activeId) useSessionStore.setState({ draftMode: null });
     setPendingNewSession(true);
     // 手风琴侧栏：确保当前项目处于展开状态，新建会话不会被列表模式隐藏。
     const currentRoot = workspaceRef.current?.root;

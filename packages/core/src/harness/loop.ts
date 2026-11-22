@@ -20,7 +20,7 @@ import { EvidenceStore } from "./evidence-store.ts";
 import { assertSessionArtifactPath, readPlanFile } from "../plans.ts";
 import { publicPhaseRel, readFeatureState } from "../specs.ts";
 import {
-  classifySpecDesignIntent, classifySpecRequirementsIntent, isSpecDesignReview, isSpecRequirementsReview,
+  isSpecDesignReview, isSpecRequirementsReview,
   readSpecDesignSnapshot, readSpecRequirementsSnapshot,
 } from "./loop/spec-design-intent.ts";
 
@@ -262,48 +262,29 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   // 任何裁剪都会让 LLM 丢掉关键指令（典型如大项目禁止全量 build 的约束被砍）。
   // 历史消息可以截断（由 history_compact 控制）。
   const model = resolveStageModel(opts.workflow, opts.mode, toolNode ?? draftNode);
-  const specReview: Pick<ToolContext, "specRequirementsFollowup" | "specDesignFollowup" | "specRequirementsRevision" | "specDesignGeneration" | "specDesignRevision" | "specTaskGeneration"> = {};
+  const specReview: Pick<ToolContext, "specRequirementsFollowup" | "specDesignFollowup" | "specRequirementsRevision" | "specTaskGeneration"> = {};
   if (!opts.singleSpecTask && opts.mode === "spec" && opts.currentFeature && !opts.readOnly && !opts.initialMessages) {
     const state = await readFeatureState(opts.workspaceRoot, opts.currentFeature, sessionId);
     if (state && (isSpecRequirementsReview(state.stage) || isSpecDesignReview(state.stage))) {
       const { feature } = state;
       const requirementsPath = publicPhaseRel(feature, "spec");
       const designPath = publicPhaseRel(feature, "design");
-      let allowedSave: string | undefined;
+      const requirementsReview = isSpecRequirementsReview(state.stage);
+      // 快照只用于写入前校验文档版本；是否保存由主模型结合当前对话决定。
       let guidance: string;
-      if (isSpecRequirementsReview(state.stage)) {
+      if (requirementsReview) {
         specReview.specRequirementsFollowup = true;
         const snapshot = await readSpecRequirementsSnapshot(opts.workspaceRoot, feature, sessionId);
-        const intent = snapshot && await classifySpecRequirementsIntent(opts, model, feature);
-        if (snapshot && intent === "generate_design") {
-          specReview.specDesignGeneration = snapshot;
-          allowedSave = "save_design";
-          guidance = `The user wants to draft the technical design for ${feature}. Read ${requirementsPath} and call save_design for this feature. Do not ask for requirements approval or draft tasks this turn.`;
-        } else if (snapshot && intent === "revise_requirements") {
-          specReview.specRequirementsRevision = snapshot;
-          allowedSave = "save_spec";
-          guidance = `Read and revise ${requirementsPath} according to the latest feedback. Save the requirements again for ${feature}; do not advance this turn.`;
-        } else {
-          guidance = "Answer the requirements follow-up or clarify what the user wants. Do not save or advance a Spec document this turn.";
-        }
+        if (snapshot) specReview.specRequirementsRevision = snapshot;
+        guidance = `For ${feature}, use the conversation context to decide the next step. To revise requirements, read ${requirementsPath} and use save_spec. To draft the design, read ${requirementsPath} and use save_design. If the user wants requirements revisions first, revise the requirements and pause. Do not draft tasks during requirements review.`;
       } else {
         specReview.specDesignFollowup = true;
         const snapshot = await readSpecDesignSnapshot(opts.workspaceRoot, feature, sessionId);
-        const intent = snapshot && await classifySpecDesignIntent(opts, model, feature);
-        if (snapshot && intent === "generate_tasks") {
-          specReview.specTaskGeneration = snapshot;
-          allowedSave = "save_tasks";
-          guidance = `The user wants to draft tasks for ${feature}. Read ${requirementsPath} and ${designPath}, then call save_tasks for this feature. Do not ask for design approval or implement the tasks.`;
-        } else if (snapshot && intent === "revise_design") {
-          specReview.specDesignRevision = snapshot;
-          allowedSave = "save_design";
-          guidance = `Read and revise ${designPath} according to the latest feedback. Save the design again for ${feature}; do not generate tasks this turn.`;
-        } else {
-          guidance = "Answer the design follow-up or clarify what the user wants. Do not save or advance a Spec document this turn.";
-        }
+        if (snapshot) specReview.specTaskGeneration = snapshot;
+        guidance = `For ${feature}, use the conversation context to decide the next step. To revise the design, read ${designPath} and use save_design. To draft tasks, read ${requirementsPath} and ${designPath} and use save_tasks. If the user wants revisions first, revise the design and pause. Do not implement the tasks.`;
       }
-      toolsFinal = toolsFinal.filter(({ function: { name } }) =>
-        name === allowedSave || (name !== "save_spec" && name !== "save_design" && name !== "save_tasks"));
+      const unavailableSave = requirementsReview ? "save_tasks" : "save_spec";
+      toolsFinal = toolsFinal.filter(({ function: { name } }) => name !== unavailableSave);
       opts = { ...opts, currentFeature: feature, specReviewGuidance: guidance };
     }
   }

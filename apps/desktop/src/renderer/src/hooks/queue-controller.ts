@@ -15,7 +15,14 @@ import { t } from "../../../shared/i18n/core";
 import type { ChatAttachmentDto } from "../../../preload/index";
 
 export interface QueuedMessage { text: string; attachments?: ChatAttachmentDto[] }
-const queues = new Map<string, QueuedMessage[]>();
+interface QueueEntry extends QueuedMessage { readonly id: string }
+export type MessageEditToken = symbol;
+
+/** 会话 ID → 该会话的待发送条目。 */
+const queues = new Map<string, QueueEntry[]>();
+/** 条目对象 → 当前编辑令牌；被替换的对象不再是编辑目标。 */
+const editLocks = new WeakMap<QueueEntry, MessageEditToken>();
+let nextMessageId = 0;
 const running = new Set<string>();
 const stopRequested = new Set<string>();
 /** 正在执行「立即发送」抢占的会话：防止重复点击重复中止当前轮次。 */
@@ -23,7 +30,11 @@ const preempting = new Set<string>();
 let runner: ((sid: string, oneOnly?: boolean) => Promise<void>) | null = null;
 let runnerOwner: symbol | null = null;
 
-function snapshot(sid: string): QueuedMessage[] {
+function createQueuedMessage(payload: QueuedMessage): QueueEntry {
+  return { ...payload, id: `queued-${++nextMessageId}` };
+}
+
+function snapshot(sid: string): QueueEntry[] {
   return [...(queues.get(sid) ?? [])];
 }
 
@@ -32,7 +43,9 @@ function syncStore(sid: string): void {
 }
 
 function persist(sid: string): void {
-  void window.owncoder.setQueuedMessages(snapshot(sid), sid).catch(() => undefined);
+  const messages = snapshot(sid).map(({ text, attachments }) =>
+    attachments?.length ? { text, attachments } : { text });
+  void window.owncoder.setQueuedMessages(messages, sid).catch(() => undefined);
 }
 
 export function setQueueRunner(fn: (sid: string, oneOnly?: boolean) => Promise<void>): symbol {
@@ -82,14 +95,14 @@ export function clearStopRequest(sid: string): void {
 /** Append a message and persist immediately ("每次发送也要保存"). */
 export function enqueueMessage(sid: string, text: string, attachments?: QueuedMessage["attachments"]): void {
   const q = queues.get(sid) ?? [];
-  q.push(attachments?.length ? { text, attachments } : { text });
+  q.push(createQueuedMessage(attachments?.length ? { text, attachments } : { text }));
   queues.set(sid, q);
   syncStore(sid);
   persist(sid);
 }
 
 /** Pop the next message and persist immediately so a restart never re-runs it. */
-export function dequeueMessage(sid: string): QueuedMessage | undefined {
+export function dequeueMessage(sid: string): QueueEntry | undefined {
   const q = queues.get(sid);
   if (!q || q.length === 0) return undefined;
   const next = q[0]!;
@@ -162,20 +175,49 @@ export async function sendQueuedMessage(sid: string, index: number): Promise<voi
   }
 }
 
-/** 原地编辑一条排队消息（保位），附件保持不变。参考 ZCode-main editQueueItem。 */
-export function editMessage(sid: string, index: number, text: string): boolean {
-  const q = queues.get(sid);
-  if (!q || index < 0 || index >= q.length) return false;
-  const trimmed = text.trim();
-  if (!trimmed) return false;
+function updateMessageText(sid: string, q: QueueEntry[], index: number, text: string): void {
   const current = q[index]!;
-  if (current.text === trimmed) return true;
-  q[index] = current.attachments?.length
-    ? { text: trimmed, attachments: current.attachments }
-    : { text: trimmed };
-  queues.set(sid, q);
+  if (current.text === text) return;
+  q[index] = { ...current, text };
   syncStore(sid);
   persist(sid);
+}
+
+export function beginMessageEdit(sid: string, itemId: string): MessageEditToken | undefined {
+  const item = queues.get(sid)?.find((message) => message.id === itemId);
+  if (!item || editLocks.has(item)) return undefined;
+  const token = Symbol("message-edit");
+  editLocks.set(item, token);
+  return token;
+}
+
+export function commitMessageEdit(sid: string, itemId: string, token: MessageEditToken, text: string): boolean {
+  const q = queues.get(sid);
+  if (!q || typeof token !== "symbol" || typeof text !== "string") return false;
+  const index = q.findIndex((message) => message.id === itemId);
+  const item = q[index];
+  if (!item || editLocks.get(item) !== token) return false;
+  const updatedText = text === item.text ? text : text.trim();
+  if (!updatedText && (text !== item.text || !item.attachments?.length)) return false;
+  editLocks.delete(item);
+  updateMessageText(sid, q, index, updatedText);
+  return true;
+}
+
+export function cancelMessageEdit(sid: string, itemId: string, token: MessageEditToken): boolean {
+  const item = queues.get(sid)?.find((message) => message.id === itemId);
+  if (!item || typeof token !== "symbol" || editLocks.get(item) !== token) return false;
+  return editLocks.delete(item);
+}
+
+/** 兼容按下标编辑；不能修改由编辑事务锁定的条目。 */
+export function editMessage(sid: string, index: number, text: string): boolean {
+  const q = queues.get(sid);
+  const item = q?.[index];
+  if (!q || !item || editLocks.has(item) || typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  updateMessageText(sid, q, index, trimmed);
   return true;
 }
 
@@ -204,23 +246,46 @@ function normalizeQueuedMessage(value: unknown): QueuedMessage | null {
   return attachments && attachments.length > 0 ? { text, attachments } : { text };
 }
 
+function matchesPayload(item: QueueEntry, payload: QueuedMessage): boolean {
+  const current = normalizeQueuedMessage(item);
+  if (!current || current.text !== payload.text) return false;
+  const previous = current.attachments ?? [];
+  const incoming = payload.attachments ?? [];
+  return previous.length === incoming.length && previous.every((attachment, index) => {
+    const other = incoming[index]!;
+    return attachment.name === other.name && attachment.mimeType === other.mimeType
+      && attachment.url === other.url && Object.is(attachment.size, other.size);
+  });
+}
+
 /** Restore a queue from persisted state (session switch / app startup). */
 export function hydrateQueue(sid: string, messages: unknown): void {
   const msgs = Array.isArray(messages)
     ? messages.map(normalizeQueuedMessage).filter((m): m is QueuedMessage => m !== null)
     : [];
-  queues.set(sid, msgs);
+  const current = queues.get(sid) ?? [];
+  if (current.length !== msgs.length || !current.every((item, index) => matchesPayload(item, msgs[index]!))) {
+    queues.set(sid, msgs.map(createQueuedMessage));
+  }
   syncStore(sid);
 }
 
 /** Remove a specific message by index and persist immediately. */
 export function removeMessage(sid: string, index: number): void {
+  const item = queues.get(sid)?.[index];
+  if (item) removeMessageById(sid, item.id);
+}
+
+export function removeMessageById(sid: string, itemId: string): boolean {
   const q = queues.get(sid);
-  if (!q || index < 0 || index >= q.length) return;
+  if (!q) return false;
+  const index = q.findIndex((message) => message.id === itemId);
+  const item = q[index];
+  if (!item || editLocks.has(item)) return false;
   q.splice(index, 1);
-  queues.set(sid, q);
   syncStore(sid);
   persist(sid);
+  return true;
 }
 
 /** Forget a session's queue (session deleted). */

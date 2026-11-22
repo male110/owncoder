@@ -20,9 +20,9 @@ export function specPhaseOfTool(toolName: string): DocumentType | undefined {
 export function documentIntentContext(state: DocumentWorkflowState): string {
   const next =
     state.stage === "awaiting_spec_confirmation"
-      ? "Requirements review: draft the technical design only when the user asks to continue. Revise the requirements if asked."
+      ? "Requirements review: use the conversation context to decide whether to revise the requirements or draft the technical design."
       : state.stage === "awaiting_design_confirmation"
-        ? "Design review: draft tasks.md only when the user asks to continue. Revise the design if asked."
+        ? "Design review: use the conversation context to decide whether to revise the design or draft tasks.md."
         : state.stage === "awaiting_tasks_confirmation"
           ? "Task list ready for review: start one task with 执行 or run the list with 全部执行 in its preview."
           : "The Spec document workflow is complete.";

@@ -74,6 +74,22 @@ describe("cleanupAllSessions skips running / unfinished sessions", () => {
     expect(runtimes.get(a1!)?.abort?.signal.aborted).toBe(false);
   });
 
+  it("按指定模式创建会话，且未指定时保留原有继承行为", async () => {
+    const orch = new SessionOrchestrator();
+    const root = await tempRoot("owncoder-initial-mode-");
+    await orch.openWorkspace(root, "proj");
+
+    const spec = await orch.createChatSession("Spec 会话", "spec");
+    expect(orch.getState(spec.id).mode).toBe("spec");
+    const inherited = await orch.createChatSession("继承模式");
+    expect(orch.getState(inherited.id).mode).toBe("spec");
+    const agent = await orch.createChatSession("Agent 会话", "agent");
+    expect(orch.getState(agent.id).mode).toBe("agent");
+    const restored = new SessionOrchestrator();
+    await restored.openWorkspace(root, "proj");
+    expect((await restored.switchChatSession(spec.id)).mode).toBe("spec");
+  });
+
   it("file lookup stays on the send-time project after a later workspace switch", async () => {
     const orch = new SessionOrchestrator();
     const projectA = await tempRoot("owncoder-bind-a-");

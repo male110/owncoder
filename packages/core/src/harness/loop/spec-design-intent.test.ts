@@ -3,13 +3,11 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chatCompletion, chatCompletionStream } from "@owncoder/llm";
-import { BUILTIN_WORKFLOW, type ModelRef } from "@owncoder/settings";
+import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { closeConversationStore } from "../../conversation-store.ts";
 import { savePlannerPlan } from "../../plans.ts";
-import { readSpecPhase, saveSpec, writeFeatureState } from "../../specs.ts";
-import { BudgetLedger } from "../budget-ledger.ts";
+import { readFeatureState, readSpecPhase, saveSpec, writeFeatureState } from "../../specs.ts";
 import { runAgentLoop } from "../loop.ts";
-import { classifySpecDesignIntent, classifySpecRequirementsIntent } from "./spec-design-intent.ts";
 import type { AgentLoopOpts } from "./types.ts";
 
 vi.mock("@owncoder/llm", async (original) => ({
@@ -20,79 +18,18 @@ vi.mock("../../turn-rounds.ts", async (original) => ({
   ...await original<typeof import("../../turn-rounds.ts")>(),
   persistRoundReport: vi.fn(async () => null), persistRoundToolCalls: vi.fn(async () => undefined),
 }));
-const complete = vi.mocked(chatCompletion);
-const model = {} as ModelRef;
-const opts = { sessionId: "s1", history: [], budget: new BudgetLedger() };
 
-function reply(content: string) {
-  return { choices: [{ message: { content } }] } as Awaited<ReturnType<typeof chatCompletion>>;
-}
-
-beforeEach(() => complete.mockReset());
-
-describe("Spec design intent routing", () => {
-  it.each([
-    ["架构就按这版，帮我拆一下实施工作吧", "generate_tasks"],
-    ["The proposal looks good. Break it down into implementation work.", "generate_tasks"],
-    ["先把权限模型改完，再列任务", "revise_design"],
-    ["接下来会做什么？", "discuss_or_clarify"],
-    ["先别列任务，我还在看", "discuss_or_clarify"],
-  ] as const)("routes the model's intent for %s", async (text, intent) => {
-    complete.mockResolvedValueOnce(reply(JSON.stringify({ intent })));
-    expect(await classifySpecDesignIntent({ ...opts, userMessage: text }, model, "login")).toBe(intent);
-    expect(complete).toHaveBeenCalledOnce();
-    const [, messages, callOptions] = complete.mock.calls[0]!;
-    expect(JSON.parse(String(messages[1]?.content))).toMatchObject({ currentFeature: "login", latestUserMessage: text });
-    expect(callOptions?.tools).toBeUndefined();
-  });
-
-  it("keeps old requests separate from the latest user instruction", async () => {
-    complete.mockResolvedValueOnce(reply('{"intent":"discuss_or_clarify"}'));
-    const history = [{ role: "user" as const, content: "生成任务" }];
-    const latest = "我改主意了，先不要生成";
-    expect(await classifySpecDesignIntent({ ...opts, history, userMessage: latest }, model, "login")).toBe("discuss_or_clarify");
-    const messages = complete.mock.calls[0]![1];
-    expect(messages[0]?.content).toContain("never override the latest message");
-    expect(JSON.parse(String(messages[1]?.content))).toMatchObject({ history, latestUserMessage: latest });
-  });
-
-  it.each(["generate_tasks", '{"intent":"approve_tasks"}', '{"intent":"generate_tasks","feature":"other"}', "not JSON"])("fails closed for %s", async (output) => {
-    complete.mockResolvedValueOnce(reply(output));
-    expect(await classifySpecDesignIntent({ ...opts, userMessage: "下一步" }, model, "login")).toBe("discuss_or_clarify");
-  });
-
-  it("does not authorize when the model call fails or the request is cancelled", async () => {
-    complete.mockRejectedValueOnce(new Error("provider unavailable"));
-    expect(await classifySpecDesignIntent({ ...opts, userMessage: "继续" }, model, "login")).toBe("discuss_or_clarify");
-    const abort = new AbortController();
-    complete.mockImplementationOnce(async () => {
-      abort.abort();
-      return reply('{"intent":"generate_tasks"}');
-    });
-    expect(await classifySpecDesignIntent({ ...opts, userMessage: "继续", signal: abort.signal }, model, "login")).toBe("discuss_or_clarify");
-  });
-});
-
-it.each([
-  ["需求就这些，按这个范围把架构方案写出来", "generate_design"],
-  ["Before moving on, drop the reporting requirement", "revise_requirements"],
-  ["What would the design phase cover?", "discuss_or_clarify"],
-  ["先不要写设计", "discuss_or_clarify"],
-] as const)("routes requirements review in natural language: %s", async (userMessage, intent) => {
-  complete.mockResolvedValueOnce(reply(JSON.stringify({ intent })));
-  expect(await classifySpecRequirementsIntent({ ...opts, userMessage }, model, "login")).toBe(intent);
-  expect(complete.mock.calls[0]?.[2]?.purpose).toBe("spec_requirements_intent");
-});
-
-describe("Spec review through the harness", () => {
+describe("Spec 评审保存", () => {
+  const complete = vi.mocked(chatCompletion);
   const stream = vi.mocked(chatCompletionStream);
   const sessionId = "spec-review";
   const feature = "login";
   const requirements = "# Login requirements\n\nR1: Users can sign in.";
-  const design = "# Login design\n\n- R1: Validate credentials in the sign-in handler.";
+  const design = "# Login design\n\n## Sign-in flow\n\n- R1: The sign-in handler validates credentials before creating a session.";
   let root: string;
 
   beforeEach(async () => {
+    complete.mockReset();
     stream.mockReset();
     root = await fs.mkdtemp(join(tmpdir(), "owncoder-spec-review-"));
   });
@@ -110,53 +47,111 @@ describe("Spec review through the harness", () => {
     };
   }
 
-  function saveFromModel(name: string, content: string) {
-    stream.mockResolvedValueOnce({ choices: [{ message: {
+  function saveReply(name: string, content: string) {
+    return { choices: [{ message: {
       content: "", tool_calls: [{ id: "save", type: "function", function: { name, arguments: JSON.stringify({ feature, content }) } }],
-    } }] } as Awaited<ReturnType<typeof chatCompletionStream>>);
+    } }] } as Awaited<ReturnType<typeof chatCompletionStream>>;
   }
 
   function offeredSaves() {
     return stream.mock.calls.at(-1)?.[2]?.tools?.map((tool) => tool.function.name).filter((name) =>
-      ["save_spec", "save_design", "save_tasks"].includes(name));
+      ["save_spec", "save_design", "save_tasks"].includes(name)).sort();
   }
 
-  it.each(["awaiting_spec_approval", "spec_approved"] as const)("continues from %s, then offers only the task-list save", async (stage) => {
+  it.each(["awaiting_spec_approval", "spec_approved"] as const)("从 %s 按主模型的工具调用保存设计和任务", async (stage) => {
     await saveSpec(root, feature, requirements, sessionId);
     await writeFeatureState(root, feature, stage, sessionId);
     await savePlannerPlan(root, sessionId, "spec", "# Old read-only plan");
-    complete.mockResolvedValueOnce(reply('{"intent":"generate_design"}'));
-    saveFromModel("save_design", design);
+    stream.mockResolvedValueOnce(saveReply("save_design", design));
     const first = options("请按这版需求写技术方案");
     await runAgentLoop(first);
-    expect(offeredSaves()).toEqual(["save_design"]);
+    expect(offeredSaves()).toEqual(["save_design", "save_spec"]);
     expect(first.askUser).not.toHaveBeenCalled();
     expect(await readSpecPhase(root, feature, "design", sessionId)).toContain(design);
 
     stream.mockReset();
-    complete.mockResolvedValueOnce(reply('{"intent":"generate_tasks"}'));
-    saveFromModel("save_tasks", [
+    stream.mockResolvedValueOnce(saveReply("save_tasks", [
       "# Tasks", "- [ ] Implement login", "  - 依赖: none", "  - 文件: auth.ts",
       "  - 实现: Validate credentials", "  - 验收: Test sign-in", "  - 需求: R1",
-    ].join("\n"));
+    ].join("\n")));
     const result = await runAgentLoop(options("Break the proposal into implementation work"));
-    expect(offeredSaves()).toEqual(["save_tasks"]);
+    expect(offeredSaves()).toEqual(["save_design", "save_tasks"]);
     expect(result.assistantText).toContain("全部执行");
     expect(await readSpecPhase(root, feature, "tasks", sessionId)).toContain("Implement login");
+    expect(complete).not.toHaveBeenCalled();
   });
 
-  it.each(["revise_requirements", "discuss_or_clarify", "generate_design"] as const)("limits writes for %s", async (intent) => {
+  it("用户未明确要求推进时，仍接受主模型的保存设计调用", async () => {
+    await saveSpec(root, feature, requirements, sessionId);
+    await writeFeatureState(root, feature, "awaiting_spec_approval", sessionId);
+    stream.mockResolvedValueOnce(saveReply("save_design", design));
+
+    await runAgentLoop(options("登录功能用什么技术方案比较合适？"));
+
+    expect(await readSpecPhase(root, feature, "design", sessionId)).toContain(design);
+  });
+
+  it("需求在轮内变化时，仍按最新需求校验设计", async () => {
     await saveSpec(root, feature, requirements, sessionId);
     await writeFeatureState(root, feature, "awaiting_spec_approval", sessionId);
     const revised = `${requirements}\n\nR2: Users can sign out.`;
-    complete.mockImplementationOnce(async () => {
-      if (intent === "generate_design") await saveSpec(root, feature, revised, sessionId);
-      return reply(JSON.stringify({ intent }));
+    const updatedDesign = `${design}\n- R2: The sign-out handler invalidates the session.`;
+    stream.mockImplementationOnce(async () => {
+      await saveSpec(root, feature, revised, sessionId);
+      return saveReply("save_design", updatedDesign);
     });
-    saveFromModel(intent === "revise_requirements" ? "save_spec" : "save_design", intent === "revise_requirements" ? revised : design);
-    await runAgentLoop(options("Follow up on the requirements"));
-    expect(offeredSaves()).toEqual(intent === "revise_requirements" ? ["save_spec"] : intent === "generate_design" ? ["save_design"] : []);
-    await expect(readSpecPhase(root, feature, "design", sessionId)).rejects.toThrow();
-    expect(await readSpecPhase(root, feature, "spec", sessionId)).toContain(intent === "discuss_or_clarify" ? requirements : revised);
+
+    await runAgentLoop(options("请按最新需求写技术方案"));
+
+    expect(await readSpecPhase(root, feature, "design", sessionId)).toContain(updatedDesign);
+    expect(await readSpecPhase(root, feature, "spec", sessionId)).toContain(revised);
+  });
+
+  it("设计评审可修订设计，讨论轮没有保存调用时不推进", async () => {
+    await saveSpec(root, feature, requirements, sessionId);
+    await writeFeatureState(root, feature, "awaiting_spec_approval", sessionId);
+    stream.mockResolvedValueOnce(saveReply("save_design", design));
+    await runAgentLoop(options("请按这版需求写技术方案"));
+
+    const revisedDesign = `${design}\n- The sign-in handler records failed attempts.`;
+    stream.mockResolvedValueOnce(saveReply("save_design", revisedDesign));
+    await runAgentLoop(options("请补充登录失败的处理流程"));
+    expect(offeredSaves()).toEqual(["save_design", "save_tasks"]);
+    expect(await readSpecPhase(root, feature, "design", sessionId)).toContain(revisedDesign);
+    const beforeDiscussion = await readFeatureState(root, feature, sessionId);
+    expect(beforeDiscussion).toMatchObject({ stage: "awaiting_design_approval" });
+
+    stream.mockResolvedValueOnce({ choices: [{ message: { content: "任务清单会拆分实现和验证工作。" } }] } as Awaited<ReturnType<typeof chatCompletionStream>>);
+    await runAgentLoop(options("下一步会做什么？先不要生成任务"));
+    expect(offeredSaves()).toEqual(["save_design", "save_tasks"]);
+    expect(await readFeatureState(root, feature, sessionId)).toEqual(beforeDiscussion);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it("需求评审可以直接保存修订", async () => {
+    await saveSpec(root, feature, requirements, sessionId);
+    await writeFeatureState(root, feature, "spec_approved", sessionId);
+    const revised = `${requirements}\n\nR2: Users can sign out.`;
+    stream.mockResolvedValueOnce(saveReply("save_spec", revised));
+
+    await runAgentLoop(options("请补充退出登录的需求"));
+
+    expect(offeredSaves()).toEqual(["save_design", "save_spec"]);
+    expect(await fs.readFile(join(root, "docs", "login-requirement.md"), "utf8")).toContain(revised);
+    expect(await readFeatureState(root, feature, sessionId)).toMatchObject({ stage: "awaiting_spec_approval" });
+  });
+
+  it("拒绝使用轮初的旧需求快照覆盖轮内更新的正文", async () => {
+    await saveSpec(root, feature, requirements, sessionId);
+    await writeFeatureState(root, feature, "awaiting_spec_approval", sessionId);
+    const revised = `${requirements}\n\nR2: Users can sign out.`;
+    stream.mockImplementationOnce(async () => {
+      await saveSpec(root, feature, revised, sessionId);
+      return saveReply("save_spec", `${requirements}\n\nR2: Users can reset their password.`);
+    });
+
+    await runAgentLoop(options("请补充重置密码的需求"));
+
+    expect(await readSpecPhase(root, feature, "spec", sessionId)).toContain(revised);
   });
 });
