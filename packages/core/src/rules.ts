@@ -90,27 +90,3 @@ export async function deleteRule(workspaceRoot: string, name: string): Promise<v
   const abs = join(rulesDirAbs(workspaceRoot), safe);
   await fs.unlink(abs);
 }
-
-/** Load all rules sorted by filename into one markdown block for system injection. */
-export async function loadCombinedRules(
-  workspaceRoot: string,
-
-): Promise<string> {
-  const files = await listRules(workspaceRoot);
-  if (files.length === 0) return "";
-
-  const parts: string[] = [];
-
-  for (const f of files) {
-    let text: string;
-    try {
-      text = (await readRule(workspaceRoot, f.name)).trim();
-    } catch {
-      continue;
-    }
-    if (!text) continue;
-    const chunk = `### ${f.name}\n${text}`;
-    parts.push(chunk);
-  }
-  return parts.join("\n\n");
-}

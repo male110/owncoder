@@ -183,9 +183,10 @@ function migrateWorkspaceMetadata(root: string): void {
 type PendingDangerousConfirmation = {
   resolve: (allowed: boolean) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
 };
 
-const pendingDangerousConfirmations = new Map<string, PendingDangerousConfirmation>();
+const pendingDangerousConfirmations = new Map<string, PendingDangerousConfirmation>(); // 请求 ID → 待确认命令
 let dangerousConfirmationSeq = 0;
 
 function settleDangerousConfirmation(requestId: string, allowed: boolean): void {
@@ -193,6 +194,7 @@ function settleDangerousConfirmation(requestId: string, allowed: boolean): void 
   if (!pending) return;
   clearTimeout(pending.timer);
   pendingDangerousConfirmations.delete(requestId);
+  pending.cleanup();
   pending.resolve(allowed);
 }
 
@@ -208,6 +210,7 @@ function rejectPendingDangerousConfirmations(): void {
 type PendingAskUser = {
   resolve: (answer: string) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanup?: () => void;
 };
 
 const pendingAskRequests = new Map<string, PendingAskUser>();
@@ -218,6 +221,7 @@ function settleAskUser(requestId: string, answer: string): void {
   if (!pending) return;
   clearTimeout(pending.timer);
   pendingAskRequests.delete(requestId);
+  pending.cleanup?.();
   pending.resolve(answer);
 }
 
@@ -277,17 +281,25 @@ function notifyConfirmationNeeded(title: string, body: string): void {
  * agent then receives an empty answer rather than hanging forever.
  */
 function requestAskUser(
-  req: { question: string; options: Array<{ label: string; value: string; description?: string }>; allowFreeText?: boolean; placeholder?: string },
+  req: { question: string; options: Array<{ label: string; value: string; description?: string }>; allowFreeText?: boolean; placeholder?: string; afterTurn?: boolean; signal?: AbortSignal },
   sessionId?: string,
 ): Promise<string> {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return Promise.resolve("");
-  if (!rendererReady) return Promise.resolve("");
+  if (!rendererReady || req.signal?.aborted) return Promise.resolve("");
 
   const requestId = `ask_${Date.now().toString(36)}_${(++askUserSeq).toString(36)}`;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => settleAskUser(requestId, ""), 300_000);
-    pendingAskRequests.set(requestId, { resolve, timer });
+    const expire = () => settleAskUser(requestId, "");
+    const timer = setTimeout(expire, 300_000);
+    req.signal?.addEventListener("abort", expire, { once: true });
+    pendingAskRequests.set(requestId, { resolve, timer, cleanup: () => {
+      req.signal?.removeEventListener("abort", expire);
+      if ((req.afterTurn || req.signal?.aborted) && !win.isDestroyed()) {
+        try { win.webContents.send("ask:request", { requestId, sessionId: sessionId ?? null, dismissed: true }); }
+        catch { /* 渲染器已关闭。 */ }
+      }
+    } });
     try {
       win.webContents.send("ask:request", {
         requestId,
@@ -295,6 +307,7 @@ function requestAskUser(
         options: req.options,
         allowFreeText: req.allowFreeText ?? false,
         placeholder: req.placeholder ?? undefined,
+        afterTurn: req.afterTurn,
         sessionId: sessionId ?? null,
       });
       const preview = req.question.length > 80 ? `${req.question.slice(0, 80)}…` : req.question;
@@ -305,17 +318,23 @@ function requestAskUser(
   });
 }
 
-function requestDangerousConfirmation(command: string, sessionId?: string): Promise<boolean> {
+function requestDangerousConfirmation(command: string, sessionId?: string, signal?: AbortSignal): Promise<boolean> {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return Promise.resolve(false);
   // Fail closed while the frame cannot receive the prompt (reload in flight or
   // a load that failed outright) - same policy as close and timeout.
-  if (!rendererReady) return Promise.resolve(false);
+  if (!rendererReady || signal?.aborted) return Promise.resolve(false);
 
   const requestId = `danger_${Date.now().toString(36)}_${(++dangerousConfirmationSeq).toString(36)}`;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => settleDangerousConfirmation(requestId, false), 120_000);
-    pendingDangerousConfirmations.set(requestId, { resolve, timer });
+    const rejectConfirmation = () => settleDangerousConfirmation(requestId, false);
+    const timer = setTimeout(rejectConfirmation, 120_000);
+    pendingDangerousConfirmations.set(requestId, {
+      resolve,
+      timer,
+      cleanup: () => signal?.removeEventListener("abort", rejectConfirmation),
+    });
+    signal?.addEventListener("abort", rejectConfirmation, { once: true });
     try {
       win.webContents.send("security:dangerousCommandRequest", { requestId, command, sessionId: sessionId ?? null });
       const preview = command.length > 80 ? `${command.slice(0, 80)}…` : command;
@@ -533,7 +552,7 @@ app.whenReady().then(async () => {
 
   // The renderer owns presentation; the main process remains the security boundary.
   // Responses are request-id based and fail closed on timeout, close, or reload.
-  session.setDangerousBashConfirmer((command, sessionId) => requestDangerousConfirmation(command, sessionId));
+  session.setDangerousBashConfirmer(requestDangerousConfirmation);
   session.setAskUserHandler((req, sessionId) => requestAskUser(req, sessionId));
   session.setRenderPageHandler((url, opts) => renderPage(url, opts));
 

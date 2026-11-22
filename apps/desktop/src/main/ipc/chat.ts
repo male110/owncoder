@@ -63,10 +63,7 @@ export function registerChatHandlers(ctx: IpcContext): void {
   ipcMain.handle("chat:deleteTurn", async (_e, turnId: string, sessionId?: string) =>
     session.deleteTurnPair(turnId, sessionId));
 
-  ipcMain.handle("chat:cancel", (_e, sessionId?: string) => {
-    session.cancelTurn(sessionId);
-    return true;
-  });
+  ipcMain.handle("chat:cancel", (_e, sessionId?: string) => session.cancelTurn(sessionId));
 
   ipcMain.handle("chat:send", async (_e, text: string, attachments: import("@owncoder/llm").ChatAttachment[] = [], sessionId?: string, taskRef?: SpecTaskRef) => {
     const sid = sessionId ?? session.getState().activeSessionId ?? undefined;
@@ -99,9 +96,7 @@ export function registerChatHandlers(ctx: IpcContext): void {
         sessionTitle: state.sessionTitle,
       };
     } catch (err) {
-      // 用户主动点「停止」触发的 AbortError 不是故障：该轮已由
-      // executeAgentTurn 以 cancelled 落盘。不要误报成「请求超时」错误条，
-      // 也不要再发 error 事件（中止回复已通过 history 交付）。
+      // 用户取消不是故障：尚未开始的输入直接退出，已建立的轮次由执行器收尾。
       const isAborted = err instanceof Error && err.name === "AbortError";
       const appErr = classifyError(err);
       if (isAborted) {
@@ -140,13 +135,17 @@ export function registerChatHandlers(ctx: IpcContext): void {
         sessionTitle: state.sessionTitle,
       };
     } catch (err) {
+      const isAborted = err instanceof Error && err.name === "AbortError";
       const appErr = classifyError(err);
-      console.error("[chat:regenerate] ERROR:", appErr.code, appErr.message);
-      if (sid) emitChat(sid, { type: "error", message: serializeError(appErr), sessionId: sid });
+      if (!isAborted) {
+        console.error("[chat:regenerate] ERROR:", appErr.code, appErr.message);
+        if (sid) emitChat(sid, { type: "error", message: serializeError(appErr), sessionId: sid });
+      }
       const state = session.getState(sid);
       return {
         ok: false as const,
         error: serializeError(appErr),
+        aborted: isAborted,
         history: session.getHistory(sid),
         sessionId: sid ?? null,
         sessionTitle: state.sessionTitle,

@@ -86,10 +86,16 @@ export async function runPostVerify(
   let status = "error";
   const verifSpanId = tracer.startSpan("post_verification", "verification");
   try {
-    const verifier = new VerificationEngine(opts.workspaceRoot, { timingContext });
+    const changes = toolCtx.projectInformationChanges;
+    const verifiedCommands: Promise<void>[] = [];
+    const verifier = new VerificationEngine(opts.workspaceRoot, {
+      timingContext,
+      onSuccessfulCommand: changes ? (command) => { verifiedCommands.push(changes.recordVerification(command)); } : undefined,
+    });
     const verifResult = normalizeVerificationResult(
       await verifier.verify(toolCtx.touchedPaths ?? []),
     );
+    await Promise.all(verifiedCommands);
     status = verifResult.passed ? "passed" : "failed";
     if (verifResult.passed) {
       if (schedulerState?.taskRunState) {

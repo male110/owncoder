@@ -328,11 +328,8 @@ export function applyChatEvent(
     // 已由 sendChat 返回的持久化 history 交付，不再把 structured 内容灌进
     // liveEvents，否则会与历史重复；在「停止后删除」场景还会造成已删内容
     // 延迟回闪（turn_complete 经主进程缓冲可能晚于结果数秒到达）。
-    if (ev.metadata?.aborted === true) {
-      chat.markSessionCompleted(sid);
-      chat.setSending(false, sid);
-      return;
-    }
+    // 中止事件可能晚于下一轮开始；连侧栏状态和待确认请求也不能改。
+    if (ev.metadata?.aborted === true) return;
     // 正文由 sendChat 的已提交 history 渲染；structured 只在实时结果先于 history 时暂存。
     chat.pushStructuredMessage(ev.parts, ev.metadata, sid);
     // 清除流式正文、旧过程快照和结构化临时副本。完成的工具过程从 history 构造折叠块。
@@ -343,6 +340,5 @@ export function applyChatEvent(
       sid,
     );
     chat.markSessionCompleted(sid);
-    chat.setSending(false, sid);
   }
 }

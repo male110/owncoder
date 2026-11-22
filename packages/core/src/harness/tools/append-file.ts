@@ -32,7 +32,9 @@ export async function toolAppend(ctx: ToolContext, path: string, content: string
   }
   
   // Append content to file
+  if (!external) await ctx.projectInformationChanges?.before(rel);
   await fs.appendFile(abs, content, "utf8");
+  if (!external) await ctx.projectInformationChanges?.afterWrite(rel);
   
   // Update tracking
   ctx.readSet.add(rel);

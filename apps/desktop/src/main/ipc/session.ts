@@ -204,11 +204,6 @@ export function registerSessionHandlers(ctx: IpcContext): void {
     return true;
   });
 
-  ipcMain.handle("rules:combined", async () => {
-    await session.reloadProjectRules();
-    return session.getProjectRulesText();
-  });
-
   ipcMain.handle("project:restoreContext", () => session.restoreProjectContext());
 
   // ── Memories ──────────────────────────────────────────────────────────────

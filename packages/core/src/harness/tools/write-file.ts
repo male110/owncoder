@@ -129,7 +129,9 @@ export async function toolWrite(
   
   // Write file directly - no length limits, no patchFirst conversion
   await fs.mkdir(dirname(abs), { recursive: true });
+  if (!external) await ctx.projectInformationChanges?.before(rel);
   await fs.writeFile(abs, content, "utf8");
+  if (!external) ctx.projectInformationChanges?.after(rel, content);
   
   // Update tracking
   ctx.readSet.add(rel);

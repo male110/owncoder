@@ -28,6 +28,7 @@ import { compactHistory } from "./history-compact.ts";
 import { CodemapManager } from "./codemap-manager.ts";
 import { WorkspaceFileWatcher } from "./workspace-watcher.ts";
 import { executeAgentTurn } from "./turn-execution.ts";
+
 import { assertSpecTaskReady, readApprovedSpecTask, type SpecTaskRef } from "./spec-task-document.ts";
 export type { SpecTaskRef } from "./spec-task-document.ts";
 import { applyLoadedSession, type LoadedSession, type SessionLoadHost } from "./session-load.ts";
@@ -96,10 +97,11 @@ import {
   type SessionMeta,
 } from "./session-store.ts";
 import { applyTaskEvent } from "./task-run.ts";
+import { probeWorkspaceProjectInformation } from "./project-information.ts";
 import {
   deleteRule,
   listRules,
-  loadCombinedRules,
+
   readRule,
   writeRule,
   type RuleFileInfo,
@@ -132,6 +134,15 @@ export * from "./public-api.ts";
 
 const ERR_NO_WORKSPACE = "请先打开项目文件夹";
 
+interface ChatTurnInputContext {
+  turnId: string;
+  onEvent?: (ev: TurnEvent) => void;
+  attachments: ChatAttachment[];
+  taskRef?: SpecTaskRef;
+  updateActivity: boolean;
+  regenerateFrom?: ChatTurn;
+}
+
 export class SessionOrchestrator {
   /** Global + focus-session state. workspace/workflow are global; activeSessionId
    * is the front-end focus session. Per-session fields live in `runtimes`. */
@@ -158,21 +169,41 @@ export class SessionOrchestrator {
   private sessionRoots = new Map<string, string>();
 
   /** Session execution coordinator - ensures at most one active drain loop per session */
-  private coordinator: SessionRunCoordinator<AgentLoopResult, { turnId: string; onEvent?: (ev: TurnEvent) => void; attachments?: ChatAttachment[]; taskRef?: SpecTaskRef }> =
+  private coordinator: SessionRunCoordinator<AgentLoopResult, ChatTurnInputContext> =
     new SessionRunCoordinator(
-      async (sessionId: string, input: SessionInput<{ turnId: string; onEvent?: (ev: TurnEvent) => void; attachments?: ChatAttachment[]; taskRef?: SpecTaskRef }>) => {
-        const { turnId, onEvent, attachments, taskRef } = input.context || {};
-        if (!turnId) throw new Error(`Missing turnId for session ${sessionId}`);
-        if (taskRef) {
-          const runtime = this.rt(sessionId);
-          const root = this.sessionWorkspaceRoot(sessionId);
-          if (runtime.mode !== "agent") throw new Error("请从任务清单启动执行");
-          const { meta, task } = await readApprovedSpecTask(root, sessionId, runtime.activePlanPath, taskRef);
-          assertSpecTaskReady(meta, task);
-          this.coordinator.getAbortController(sessionId)?.signal.throwIfAborted();
-          await this.beginChatTurn(sessionId, turnId, input.text, attachments ?? [], true);
+      async (sessionId: string, input: SessionInput<ChatTurnInputContext>) => {
+        if (!input.context) throw new Error(`Missing turn context for session ${sessionId}`);
+        const { turnId, onEvent, attachments, taskRef, updateActivity, regenerateFrom } = input.context;
+        const abortController = this.coordinator.getAbortController(sessionId);
+        if (!abortController) throw new Error(`No abort controller for session ${sessionId}`);
+        const { signal } = abortController;
+        signal.throwIfAborted();
+        try {
+          if (taskRef) {
+            const runtime = this.rt(sessionId);
+            const root = this.sessionWorkspaceRoot(sessionId);
+            if (runtime.mode !== "agent") throw new Error("请从任务清单启动执行");
+            const { meta, task } = await readApprovedSpecTask(root, sessionId, runtime.activePlanPath, taskRef);
+            assertSpecTaskReady(meta, task);
+            signal.throwIfAborted();
+          }
+          if (regenerateFrom) {
+            const runtime = this.rt(sessionId);
+            const index = this.lastRegenerableUserIndex(runtime.history);
+            const lastUser = runtime.history[index];
+            if (!lastUser || (lastUser !== regenerateFrom && (!regenerateFrom.turnId || lastUser.turnId !== regenerateFrom.turnId))) {
+              throw new Error("要重新生成的用户消息已变更");
+            }
+            runtime.history = runtime.history.slice(0, index);
+            await this.persist(sessionId);
+          }
+          await this.beginChatTurn(sessionId, turnId, input.text, attachments, taskRef ? true : updateActivity, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          throw error;
         }
-        return this.executeAgentTurn(sessionId, input.text, turnId, onEvent, attachments, taskRef);
+        // 已建立持久化轮次后，即使在准备期间收到取消，也交给执行器收尾。
+        return this.executeAgentTurn(sessionId, input.text, turnId, abortController, onEvent, attachments, taskRef);
       },
       // Continuation check: 检查是否需要继续（暂时总是返回 false）
       async (_sessionId: string, _lastResult: AgentLoopResult) => {
@@ -298,13 +329,13 @@ export class SessionOrchestrator {
 
   /** FS watcher for live incremental index updates; closed on workspace switch. */
   private fileWatcher = new WorkspaceFileWatcher();
-  private confirmDangerousBash: ((command: string, sessionId?: string) => Promise<boolean>) | null = null;
+  private confirmDangerousBash: ((command: string, sessionId?: string, signal?: AbortSignal) => Promise<boolean>) | null = null;
   /** 危险 bash 自动批准开关（settings modes.agent.autoApproveBash），随 setWorkflow 同步。 */
   private autoApproveDangerousBash = false;
   private askUserHandler: ((req: AskUserRequest, sessionId?: string) => Promise<string>) | null = null;
   private renderPageHandler: AgentLoopOpts["renderPage"] | null = null;
   private llmApiKey: string | null = null;
-  private projectRules = "";
+
   /** Discovered skills (project + user + bundled), including disabled ones. */
   private skillsIndex: SkillMetadata[] = [];
   /** Pre-formatted catalog of enabled skills, injected into the system prompt. */
@@ -363,7 +394,7 @@ export class SessionOrchestrator {
     isSessionIncomplete: (id) => this.isSessionIncomplete(id),
   };
 
-  setDangerousBashConfirmer(fn: ((command: string, sessionId?: string) => Promise<boolean>) | null): void {
+  setDangerousBashConfirmer(fn: ((command: string, sessionId?: string, signal?: AbortSignal) => Promise<boolean>) | null): void {
     this.confirmDangerousBash = fn;
   }
 
@@ -751,8 +782,7 @@ export class SessionOrchestrator {
     });
     initLlmLogger(root);
 
-    // 重新加载项目规则（轻量级操作）
-    await this.reloadProjectRules();
+    await this.checkProjectInformation(root);
     await this.reloadProjectSkills();
 
     // 读取该工作区的活跃会话；已在内存中的 runtime 优先，避免覆盖运行中状态。
@@ -826,7 +856,7 @@ export class SessionOrchestrator {
 
     this.setProjectMemoriesDir(root);
 
-    await this.reloadProjectRules();
+    await this.checkProjectInformation(root);
     await this.reloadProjectSkills();
 
     const listed = await listSessionMetas(root);
@@ -1099,17 +1129,19 @@ export class SessionOrchestrator {
     return pending;
   }
 
+  private lastRegenerableUserIndex(history: ChatTurn[]): number {
+    // 跳过用户手动中止后追加的合成中断标记。
+    for (let i = history.length - 1; i >= 0; i--) {
+      const turn = history[i];
+      if (turn?.role === "user" && turn.metadata?.source !== "interrupt_marker") return i;
+    }
+    return -1;
+  }
+
   /** Remove the last assistant reply (and tool steps) and resend the preceding user message. */
   async regenerateLastReply(onEvent?: (ev: TurnEvent) => void, sessionId?: string): Promise<AgentLoopResult> {
     const r = this.rt(sessionId);
-    let lastUserIdx = -1;
-    for (let i = r.history.length - 1; i >= 0; i--) {
-      // 跳过用户手动中止后追加的合成中断标记，重新生成要找的是真实的用户消息。
-      if (r.history[i]?.role === "user" && r.history[i]?.metadata?.source !== "interrupt_marker") {
-        lastUserIdx = i;
-        break;
-      }
-    }
+    const lastUserIdx = this.lastRegenerableUserIndex(r.history);
     if (lastUserIdx < 0) {
       throw new Error("没有可重新生成的用户消息");
     }
@@ -1119,9 +1151,7 @@ export class SessionOrchestrator {
     if (!userText && !attachments.length) {
       throw new Error("上一条用户消息为空");
     }
-    r.history = r.history.slice(0, lastUserIdx);
-    await this.persist(sessionId);
-    return this.sendMessage(userText, onEvent, sessionId, attachments, false);
+    return this.admitChatTurn(r.id, userText, { onEvent, attachments, updateActivity: false, regenerateFrom: lastUser });
   }
 
   /** Flush current chat session to `.owncoder/sessions/{id}.json`. */
@@ -1176,18 +1206,11 @@ export class SessionOrchestrator {
     await clearPersistedSession(root);
   }
 
-  async reloadProjectRules(): Promise<string> {
-    const ws = this.state.workspace;
-    if (!ws) {
-      this.projectRules = "";
-      return "";
+  private async checkProjectInformation(root: string): Promise<void> {
+    const result = await probeWorkspaceProjectInformation(root);
+    if (result.status !== "present" && result.status !== "missing") {
+      console.warn("[session] 无法访问总项目信息：", result.reason);
     }
-    this.projectRules = await loadCombinedRules(ws.root);
-    return this.projectRules;
-  }
-
-  getProjectRulesText(): string {
-    return this.projectRules;
   }
 
   async listRules(): Promise<RuleFileInfo[]> {
@@ -1206,7 +1229,6 @@ export class SessionOrchestrator {
     const ws = this.state.workspace;
     if (!ws) throw new Error(ERR_NO_WORKSPACE);
     const info = await writeRule(ws.root, name, content);
-    await this.reloadProjectRules();
     await this.reloadProjectSkills();
     return info;
   }
@@ -1215,7 +1237,6 @@ export class SessionOrchestrator {
     const ws = this.state.workspace;
     if (!ws) throw new Error(ERR_NO_WORKSPACE);
     await deleteRule(ws.root, name);
-    await this.reloadProjectRules();
     await this.reloadProjectSkills();
   }
 
@@ -1351,7 +1372,6 @@ export class SessionOrchestrator {
     const rules = await this.listRules();
     await Promise.all(rules.map((rule) => deleteRule(ws.root, rule.name)));
     const memories = this.projectMemoryStore?.clear() ?? 0;
-    await this.reloadProjectRules();
     await this.reloadProjectSkills();
     return { rules: rules.length, memories };
   }
@@ -1462,26 +1482,13 @@ export class SessionOrchestrator {
     }, sessionId);
   }
 
-  cancelTurn(sessionId?: string): void {
-    // 走协调器的中断路径（与 cancelAllTurns 一致）：即使 `r.abort` 还没被
-    // executeAgentTurn 写入，或已经被上一轮清空，只要协调器的 drain loop
-    // 还在跑或还有 pending input，就能可靠地把 AbortController 触发、拒绝
-    // 队列里等待的输入并等待当前 fiber 完成。仅 abort `r.abort` 在以下时机
-    // 会失效：admit 后 drain 还没取到这个 input 的窗口；上一轮结束后、下一轮
-    // executeAgentTurn 写入新 controller 之前的间隙。这两个窗口里 `r.abort`
-    // 为 null，旧 controller 也不再被任何运行中的 turn 引用。
+  cancelTurn(sessionId?: string): boolean {
     const sid = sessionId ?? this.state.activeSessionId;
-    if (!sid) return;
+    if (!sid || (!this.coordinator.isActive(sid) && this.coordinator.getPendingCount(sid) === 0)) return false;
     void this.coordinator.interrupt(sid).catch((error) => {
       console.error(`[OwnCoder] Failed to interrupt session ${sid}:`, error);
     });
-    const r = this.rtOpt(sid);
-    if (r) {
-      // 双保险：executeAgentTurn 把 coordinator 的 controller 也镜像到了 r.abort，
-      // 如果它指向的 controller 跟 coordinator 当前的不是同一个（旧引用），再补一刀。
-      if (r.abort && !r.abort.signal.aborted) r.abort.abort();
-      r.abort = null;
-    }
+    return true;
   }
 
   /**
@@ -1572,12 +1579,15 @@ export class SessionOrchestrator {
       pendingCount: this.coordinator.getPendingCount(sid),
     });
 
-    const turnId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    if (!taskRef) await this.beginChatTurn(sid, turnId, trimmed, attachments, updateActivity);
-    return this.coordinator.admit(sid, trimmed, { turnId, onEvent, attachments, taskRef });
+    return this.admitChatTurn(sid, trimmed, { onEvent, attachments, taskRef, updateActivity });
   }
 
-  private async beginChatTurn(sid: string, turnId: string, trimmed: string, attachments: ChatAttachment[], updateActivity: boolean): Promise<void> {
+  private admitChatTurn(sid: string, text: string, context: Omit<ChatTurnInputContext, "turnId">): Promise<AgentLoopResult> {
+    const turnId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return this.coordinator.admit(sid, text, { ...context, turnId });
+  }
+
+  private async beginChatTurn(sid: string, turnId: string, trimmed: string, attachments: ChatAttachment[], updateActivity: boolean, signal: AbortSignal): Promise<void> {
     // 用户消息必须先进入 conversation store（beginTurn），再写入 session JSON。
     // 若先 persist 再 beginTurn，并发的 getChatHistoryPage 会在 store 仍为空时
     // 把「仅有新 user、尚无 turn 行」的磁盘历史 migrate 成一条已完成 legacy turn，
@@ -1585,7 +1595,7 @@ export class SessionOrchestrator {
     const r = this.rt(sid);
     const workspaceRoot = this.sessionWorkspaceRoot(sid);
     // Seed the conversation store from the longest known transcript before
-    // admitting this turn. Prefer disk over the runtime tail so a truncated
+    // writing this turn. Prefer disk over the runtime tail so a truncated
     // in-memory history cannot lock the store into an incomplete migration.
     // migrate 必须使用「追加本轮 user 之前」的历史，避免把 in-flight user 写成 legacy。
     const savedForMigrate = await loadSessionById(workspaceRoot, sid);
@@ -1604,7 +1614,11 @@ export class SessionOrchestrator {
     // beginTurn 成功后再写入 runtime + session JSON，保证并发 loadHistoryPage
     // 看到 store 已有行时会跳过 migrate，不会再复制一条 user。
     r.history = [...r.history, userTurn];
-    await this.persist(sid, updateActivity ? new Date().toISOString() : undefined);
+    try {
+      await this.persist(sid, updateActivity ? new Date().toISOString() : undefined);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
   }
 
   /**
@@ -1615,6 +1629,7 @@ export class SessionOrchestrator {
     sessionId: string,
     text: string,
     turnId: string,
+    abortController: AbortController,
     onEvent?: (ev: TurnEvent) => void,
     attachments: import("@owncoder/llm").ChatAttachment[] = [],
     taskRef?: SpecTaskRef,
@@ -1622,11 +1637,6 @@ export class SessionOrchestrator {
     const r = this.rt(sessionId);
     const ws = this.sessionWorkspace(sessionId);
 
-    // 使用协调器的 AbortController 而不是自己创建
-    const abortController = this.coordinator.getAbortController(sessionId);
-    if (!abortController) {
-      throw new Error(`No abort controller for session ${sessionId}`);
-    }
 
     // 兼容：也更新 runtime 的 abort 引用（供其他代码使用）
     r.abort = abortController;
@@ -1651,7 +1661,7 @@ export class SessionOrchestrator {
         impact: (nodeId, depth) => this.impactCodemapForAgent(nodeId, depth),
       },
       llmApiKey: this.llmApiKey,
-      projectRules: this.projectRules || null,
+
       skillsCatalog: this.skillsCatalogText || null,
       skills: this.getSkillsApi(),
       memoriesBlock: this.buildMemoriesBlock() || null,
@@ -1660,7 +1670,7 @@ export class SessionOrchestrator {
       projectMemoryStore: this.projectMemoryStore,
       historyVector: this.historyVector,
       confirmDangerousBash: this.confirmDangerousBash
-        ? (command: string) => this.confirmDangerousBash!(command, sessionId)
+        ? (command: string) => this.confirmDangerousBash!(command, sessionId, abortController.signal)
         : undefined,
       autoApproveDangerousBash: this.autoApproveDangerousBash,
       askUser: this.askUserHandler

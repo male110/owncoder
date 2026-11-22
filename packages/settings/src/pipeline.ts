@@ -303,6 +303,7 @@ export const PipelineNodeParamsSchema = z
       /** Ignore finish_reason="stop" for weak models in GATHERING state */
       ignoreEarlyStopForWeakModel: z.boolean().optional(),
     }).optional(),
+    /** @deprecated 仅兼容旧配置；不再注入旧项目规则。 */
     injectRules: z.boolean().optional(),
     injectMentions: z.boolean().optional(),
     /** @deprecated Dependencies are no longer injected; use the `project_deps` tool on demand. */
@@ -445,7 +446,7 @@ export function builtinSpecPipeline(): ModePipeline {
       {
         id: "context", type: "context_gather", label: "收集上下文",
         position: { x: 300, y: 170 },
-        params: { injectRules: true, injectMentions: true },
+        params: { injectMentions: true },
       },
       {
         id: "decompose", type: "task_decompose", label: "理解与任务分解",
@@ -480,7 +481,7 @@ export function builtinAgentPipeline(): ModePipeline {
       {
         id: "context",    type: "context_gather",   label: "收集上下文",
         position: { x: 300, y: 170 },
-        params: { injectRules: true, injectMentions: true, injectAnchors: true },
+        params: { injectMentions: true, injectAnchors: true },
       },
       {
         id: "decompose",  type: "task_decompose",   label: "理解与任务分解",

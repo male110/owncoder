@@ -286,6 +286,7 @@ export function runCommand(
   signal?: AbortSignal,
   options?: RunCommandOptions,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
+  if (signal?.aborted) return Promise.resolve({ stdout: "", stderr: "\n(cancelled)", code: -1 });
   return new Promise((resolveP) => {
     // On Windows, spawn powershell.exe directly so that PowerShell-native
     // commands (Get-ChildItem, Select-String, etc.) execute correctly.
@@ -330,9 +331,12 @@ export function runCommand(
     let stderr = "";
     let settled = false;
     let cancelled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let windowsTreeKill: Promise<void> | undefined;
 
     const cleanup = () => {
       clearTimeout(t);
+      clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
     };
     const finish = (result: { stdout: string; stderr: string; code: number }) => {
@@ -349,10 +353,13 @@ export function runCommand(
           windowsHide: true,
           stdio: "ignore",
         });
-        killer.on("error", () => child.kill());
-        killer.on("close", (code) => {
-          if (code !== 0) child.kill();
+        windowsTreeKill = new Promise<void>((resolve) => {
+          killer.once("close", (code) => {
+            if (code !== 0) child.kill();
+            resolve();
+          });
         });
+        killer.once("error", () => child.kill());
       } else if (child.pid) {
         try {
           process.kill(-child.pid, "SIGTERM");
@@ -363,10 +370,25 @@ export function runCommand(
         child.kill();
       }
     };
+    const forceKillGroup = () => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    };
     const onAbort = () => {
       if (cancelled || settled) return;
       cancelled = true;
+      clearTimeout(t);
       terminate();
+      if (!IS_WINDOWS && child.pid) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          forceKillGroup();
+        }, 250);
+      }
     };
     const t = setTimeout(() => {
       terminate();
@@ -374,7 +396,7 @@ export function runCommand(
     }, timeoutMs);
 
     if (signal?.aborted) onAbort();
-    signal?.addEventListener("abort", onAbort, { once: true });
+    else signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (d: Buffer) => {
       outChunks.push(d);
       stdout = decodeConsole(Buffer.concat(outChunks));
@@ -385,7 +407,11 @@ export function runCommand(
       stderr = decodeConsole(Buffer.concat(errChunks));
 
     });
-    child.on("close", (code) => {
+    child.on("close", async (code) => {
+      // 壳退出后，已关闭自身标准流的后代仍可能留在进程组内。
+      if (killTimer) forceKillGroup();
+      // PowerShell 可能先退出，取消仍需等 taskkill 完成进程树清理。
+      if (cancelled && windowsTreeKill) await windowsTreeKill;
       finish({
         stdout,
         stderr: cancelled ? stderr + "\n(cancelled)" : stderr,

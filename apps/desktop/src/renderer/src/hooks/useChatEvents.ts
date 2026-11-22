@@ -12,7 +12,7 @@ import { useEffect } from "react";
 import { useChatStore } from "../store/chat-store";
 import { useSessionStore } from "../store/session-store";
 import { applyChatEvent, toolStatusLabel as toolStatusLabelImpl } from "./apply-chat-event";
-import type { ChatEventDto, DangerousCommandRequestDto, AskUserRequestDto } from "../../../preload/index";
+import type { ChatEventDto, DangerousCommandRequestDto } from "../../../preload/index";
 
 /** Re-export for callers that historically imported from this hook module. */
 export function toolStatusLabel(
@@ -56,13 +56,16 @@ export function useChatEvents() {
     // Same routing as dangerous-command requests. The turn blocks on the main
     // side until the user answers, so we only enqueue and let AskUserCard show
     // the head of the queue.
-    const offAsk = window.owncoder.onAskUserRequest((request: AskUserRequestDto) => {
+    const offAsk = window.owncoder.onAskUserRequest((request) => {
       const chat = useChatStore.getState();
       const targetSid = request.sessionId ?? chat.activeSessionId ?? undefined;
-      if (targetSid) {
-        chat.ensureSession(targetSid);
-        chat.pushAskRequest(request, targetSid);
+      if (!targetSid) return;
+      if ("dismissed" in request) {
+        chat.removeAskRequest(request.requestId, targetSid);
+        return;
       }
+      chat.ensureSession(targetSid);
+      chat.pushAskRequest(request, targetSid);
     });
 
     return () => {

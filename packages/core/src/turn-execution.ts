@@ -16,7 +16,7 @@ import type { AskUserRequest } from "./harness/tools/types.ts";
 import { appendTurnEvent, completeTurn } from "./conversation-store.ts";
 import { saveSessionById } from "./session-store.ts";
 import { newCheckpointId, persistCheckpoint, type FileSnapshot } from "./harness/checkpoint.ts";
-import { readActiveMeta, readPlanFile, selectNextPendingTask, writeActiveMeta, type TaskItem } from "./plans.ts";
+import { allPlanTasksCompleted, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, writeActiveMeta, type TaskItem } from "./plans.ts";
 import { assertSpecTaskReady, isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import { applyTaskEvent, taskRunMetricsSnapshot, taskRunPhaseLabel, taskRunTotalDurationMs } from "./task-run.ts";
 import type { McpManager } from "./mcp/client.ts";
@@ -25,6 +25,10 @@ import type { ChangeFile } from "./changes.ts";
 import type { SessionRuntime } from "./session-runtime.ts";
 import { buildSessionPersistPayload, enqueueSessionPersist } from "./session-persist.ts";
 import { compactHistory } from "./history-compact.ts";
+import { createProjectInformationSnapshotLoader } from "./project-information.ts";
+import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
+import { maintainProjectInformation, ProjectInformationChanges } from "./project-information-maintenance.ts";
+
 
 export const INTERRUPT_MARKER_SOURCE = "interrupt_marker";
 
@@ -61,7 +65,7 @@ export interface AgentTurnContext {
     impact: (nodeId: string, depth?: number) => Promise<CodemapImpact>;
   };
   llmApiKey: string | null;
-  projectRules: string | null;
+
   /** 预格式化的可用技能目录（注入 system prompt）。 */
   skillsCatalog: string | null;
   /** use_skill 工具的技能加载 API。 */
@@ -132,40 +136,28 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   let activeTasks: TaskItem[] | undefined;
   let currentTaskId: string | null | undefined;
   const taskRef = ctx.taskRef;
-  if (r.mode === "agent" && r.activePlanPath && !taskRef && !isSpecTaskPath(r.activePlanPath)) {
-    try {
-      const content = await readPlanFile(workspaceRoot, r.activePlanPath, sessionId);
-      activePlan = { path: r.activePlanPath, content };
-      const meta = await readActiveMeta(workspaceRoot, sessionId);
-      if (meta && meta.tasks.length > 0) {
-        activeTasks = meta.tasks;
-        currentTaskId = meta.currentTaskId;
-      }
-    } catch (error) {
-      throw new Error(`活动计划归属或文件校验失败，执行已暂停：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
+  let completedActivePlan = false;
 
-  const onTaskUpdate = async (tasks: TaskItem[], nextId: string | null) => {
+
+  const onTaskUpdate = async (tasks: TaskItem[], nextId: string | null, planPath?: string) => {
     if (taskRef) {
       if (tasks.some((task) => task.id === taskRef.taskId && task.status === "in_progress")) {
         await updateSpecTask("in_progress");
       }
       return;
     }
-    const activePlanPath = r.activePlanPath;
-    if (activePlanPath && isSpecTaskPath(activePlanPath)) return;
     const snapshot = JSON.parse(JSON.stringify(tasks)) as TaskItem[];
-    // 有批准计划：写回 .owncoder/plans/.active/<sid>.json（线程安全队列）。
-    if (activePlanPath) {
+    // 文字批准不一定有活动清单；只能写回本轮实际采用的活动清单。
+    if (planPath && planPath === activePlan?.path) {
       await ctx.enqueueActivePlanUpdate(async () => {
         const meta = await readActiveMeta(workspaceRoot, sessionId);
         if (!meta) throw new Error("活动计划在任务执行期间丢失");
-        if (meta.path !== activePlanPath) {
+        if (meta.path !== planPath || isActivePlanCompleted(meta)) {
           throw new Error("活动计划已切换，拒绝写入过期的任务状态");
         }
         meta.tasks = snapshot;
         meta.currentTaskId = nextId;
+        meta.status = "executing";
         await writeActiveMeta(workspaceRoot, meta, sessionId);
       });
     }
@@ -233,19 +225,55 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   };
 
   let result: AgentLoopResult;
+  const projectInformationChanges = r.mode === "agent" && !taskRef && ctx.askUser
+    ? new ProjectInformationChanges(workspaceRoot) : undefined;
+  let startMaintenance: ((retained?: ReadonlySet<string>) => void) | undefined;
+  let reviewCheckpointId: string | undefined;
   try {
+    ctx.abortController.signal.throwIfAborted();
+    if (r.mode === "agent" && r.activePlanPath && !taskRef && !isSpecTaskPath(r.activePlanPath)) {
+      try {
+        const path = r.activePlanPath;
+        const meta = await readActiveMeta(workspaceRoot, sessionId);
+        if (meta?.path !== path) throw new Error("活动计划与任务快照不匹配");
+        completedActivePlan = isActivePlanCompleted(meta);
+        if (!completedActivePlan) {
+          activePlan = { path, content: await readPlanFile(workspaceRoot, path, sessionId) };
+          if (meta.tasks.length > 0) {
+            activeTasks = meta.tasks;
+            currentTaskId = meta.currentTaskId;
+          }
+        }
+      } catch (error) {
+        throw new Error(`活动计划归属或文件校验失败，执行已暂停：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     if (taskRef) {
       if (r.mode !== "agent") throw new Error("请从任务清单启动执行");
       const { meta, task, body } = await readApprovedSpecTask(workspaceRoot, sessionId, r.activePlanPath, taskRef);
       assertSpecTaskReady(meta, task);
-      ctx.abortController.signal.throwIfAborted();
       activePlan = { path: taskRef.path, content: body };
       activeTasks = [{ ...task, status: "pending", result: undefined }];
       currentTaskId = task.id;
     }
+    ctx.abortController.signal.throwIfAborted();
     result = await runAgentLoop({
       mode: r.mode,
       workspaceRoot,
+      loadProjectInformationSnapshot: createProjectInformationSnapshotLoader(workspaceRoot),
+      projectInformationChanges,
+      onProjectInformationMaintenanceReady: projectInformationChanges ? (model, input) => {
+        const notify = (message: string) => onEvent?.(stampTurnEvent({ type: "warning", message }, sessionId));
+        startMaintenance = (retained) => {
+          void maintainProjectInformation({ workspaceRoot, sessionId, turnId, signal: ctx.abortController.signal,
+            askUser: ctx.askUser, llmApiKey: ctx.llmApiKey }, model, input, projectInformationChanges, notify, retained)
+            .catch((error: unknown) => console.error("[project-information] 维护失败", error));
+        };
+      } : undefined,
+      draftProjectInformation: r.mode === "agent" && !taskRef ? createProjectInformationDraftCoordinator({
+        workspaceRoot, sessionId: r.id, turnId, signal: ctx.abortController.signal, askUser: ctx.askUser, llmApiKey: ctx.llmApiKey,
+      }) : undefined,
+
       sessionId: r.id,
       turnId,
       workflow: ctx.workflow,
@@ -287,12 +315,12 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       onTaskUpdate,
       todoAnchor: r.mode === "agent" ? r.todoAnchor : null,
       currentFeature: r.currentFeature ?? undefined,
-      projectRules: ctx.projectRules,
+
       skillsCatalog: ctx.skillsCatalog,
       skills: ctx.skills,
       documentWorkflow: r.documentWorkflow,
       singleSpecTask: Boolean(taskRef),
-      taskRunState: taskRef ? null : r.taskRunState,
+      taskRunState: taskRef || completedActivePlan ? null : r.taskRunState,
 
       fileSnapshots: checkpointEnabled ? fileSnapshots : undefined,
       touchedPaths: checkpointEnabled ? touchedPaths : undefined,
@@ -309,6 +337,17 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       sessionChanges: ctx.sessionChanges,
       });
     ctx.abortController.signal.throwIfAborted();
+    if (!taskRef && result.completedPlanPath && result.completedPlanPath === activePlan?.path
+      && !result.aborted && !result.blocked && !result.successRejected) {
+      await ctx.enqueueActivePlanUpdate(async () => {
+        const meta = await readActiveMeta(workspaceRoot, sessionId);
+        if (!meta || meta.path !== result.completedPlanPath) throw new Error("活动计划已切换，拒绝写入过期的完成状态");
+        if (!allPlanTasksCompleted(meta.tasks)) throw new Error("活动计划任务未全部成功，拒绝标记完成");
+        meta.status = "completed";
+        meta.currentTaskId = null;
+        await writeActiveMeta(workspaceRoot, meta, sessionId);
+      });
+    }
   } catch (error) {
     const finalizeStarted = performance.now();
     const messageStarted = performance.now();
@@ -320,7 +359,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       });
     }
 
-    // loop 失败时，用户消息已在 sendMessage 中可靠落盘；这里只补写助手错误消息。
+    // loop 失败时，用户消息已在 beginChatTurn 中落盘；这里只补写助手错误消息。
     // 不要再次追加 user，否则失败回合会产生重复的 ChatTurn。
 
     // ✅ 准备错误或中止状态的 metadata
@@ -368,7 +407,10 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     }
 
     logTiming("final_message", messageStarted);
-    await directPersist();
+    await directPersist().catch((persistError: unknown) => {
+      if (!isAborted) throw persistError;
+      console.warn("[turn] Could not save the cancelled session snapshot:", persistError);
+    });
     await timed("events_drain", () => eventPersist);
     await timed("completeTurn", () => completeTurn(capturedRoot, sessionId, turnId, { error: metadata.error, aborted: isAborted }, isAborted ? "cancelled" : "failed"));
     const notifyStarted = performance.now();
@@ -388,6 +430,9 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     const { unregisterTaskLogDir } = await import("@owncoder/llm");
     unregisterTaskLogDir(r.id);
 
+    if (isAborted && !(error instanceof Error && error.name === "AbortError")) {
+      throw new DOMException("用户已中止", "AbortError");
+    }
     throw error;
   }
 
@@ -488,6 +533,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   logTiming("final_message", messageStarted);
   const persistStarted = performance.now();
   let checkpointMs = 0;
+
   if (checkpointEnabled && (fileSnapshots.length > 0 || touchedPaths.length > 0)) {
     const cp = {
       id: newCheckpointId(),
@@ -503,6 +549,8 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     checkpointMs = Math.round(performance.now() - checkpointStarted);
     r.lastCheckpointId = cp.id;
     r.keptPaths.clear();
+    r.projectInformationMaintenance = undefined;
+    if (result.presentChanges) reviewCheckpointId = cp.id;
 
     // present_changes disabled or autoKeep → keep all (no review UI)
     if (result.presentChanges === false) {
@@ -542,6 +590,11 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   }
   const completeMs = Math.round(performance.now() - completeStarted);
   console.log(`[turn] ${timingContext} persist checkpoint=${checkpointMs}ms session=${sessionMs}ms events=${eventsMs}ms completeTurn=${completeMs}ms total=${Math.round(performance.now() - persistStarted)}ms`);
+
+  const canMaintain = startMaintenance && !result.aborted && !result.blocked && !ctx.abortController.signal.aborted;
+  if (canMaintain && startMaintenance && reviewCheckpointId && r.lastCheckpointId === reviewCheckpointId) {
+    r.projectInformationMaintenance = { checkpointId: reviewCheckpointId, retained: new Set(), start: startMaintenance };
+  }
   const notifyStarted = performance.now();
   // 收尾落盘完成后再发 turn_complete，让界面「已完成」与 sendChat 返回对齐。
   if (onEvent) {
@@ -551,6 +604,8 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       metadata,
     }, sessionId));
   }
+
+  if (canMaintain && !result.presentChanges) startMaintenance?.();
   logTiming("turn_complete_emit", notifyStarted, onEvent ? "done" : "skipped");
   logTiming("finalize_total", finalizeStarted);
   r.abort = null;

@@ -51,9 +51,10 @@ export interface AutoFixConfig {
   verificationTimeout?: number;
   /** Callback for emitting status events */
   onEvent?: (e: { type: "fix_start" | "fix_end" | "fix_error"; message: string }) => void;
+  onSuccessfulCommand?: (command: string) => void;
 }
 
-const DEFAULT_CONFIG: Required<AutoFixConfig> = {
+const DEFAULT_CONFIG: Required<Omit<AutoFixConfig, "onSuccessfulCommand">> = {
   maxAttempts: 3,
   autoTypeCheck: true,
   verificationTimeout: 120_000,
@@ -158,6 +159,7 @@ export async function autoFixAfterTools(
   try {
     const engine = new VerificationEngine(workspaceRoot, {
       timeout: cfg.verificationTimeout,
+      onSuccessfulCommand: config?.onSuccessfulCommand,
     });
 
     const result = await engine.verify(state.dirtyFiles);

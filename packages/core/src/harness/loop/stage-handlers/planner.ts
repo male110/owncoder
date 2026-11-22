@@ -3,7 +3,7 @@ import type { AgentLoopOpts } from "../types.ts";
 import { executeTool } from "../../execute.ts";
 import type { ToolCall } from "@owncoder/llm";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
-import { approvePlannerPlan, readPlannerPlan, revisePlannerPlan, savePlannerPlan, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
+import { approvePlannerPlan, completePlannerPlan, isActivePlanCompleted, readActiveMeta, readPlannerPlan, revisePlannerPlan, savePlannerPlan, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
 
 // `toolCtx` 是必需成员：planner 交付计划走非工具路径（直接调 savePlannerPlan），
 // 不会经过 save-plan/write-file 等工具的 `ctx.lastPlanPath` 赋值点。若不在这里
@@ -104,7 +104,7 @@ export async function requireAgentPlanApproval(ctx: Pick<StageHandlerContext, "o
     if (ctx.opts.singleSpecTask) {
       // This task has its own approval. Do not adopt a Planner plan, but
       // honor any unresolved Agent Planner approval in the same session.
-      if (current?.mode === "agent") {
+      if (current?.mode === "agent" && current.status !== "completed") {
         await validatePlannerPlan(ctx.opts.workspaceRoot, ctx.opts.sessionId, current, true);
       } else if (!current && ctx.opts.history.some((turn) =>
         turn.role === "assistant" && turn.content.includes("<!--plan_saved:.owncoder/plans/"))) {
@@ -113,7 +113,8 @@ export async function requireAgentPlanApproval(ctx: Pick<StageHandlerContext, "o
       return true;
     }
     if (ctx.state.plannerPlan && ctx.state.plannerPlan.sessionId !== ctx.opts.sessionId) throw new Error("计划不属于当前会话");
-    if (!current && !ctx.state.planRequested && !ctx.state.plannerPlan && !ctx.state.approvedAgentPlan) return true;
+    if ((!current || current.status === "completed") && !ctx.state.planRequested && !ctx.state.plannerPlan && !ctx.state.approvedAgentPlan
+      && (!current || ctx.opts.activePlan?.path !== current.path)) return true;
     if (current && current.mode === ctx.opts.mode && ctx.state.planApproval === "approved"
       && ctx.state.plannerPlan && ctx.state.approvedAgentPlan?.trim()) {
       const content = await validatePlannerPlan(ctx.opts.workspaceRoot, ctx.opts.sessionId, ctx.state.plannerPlan, true);
@@ -155,12 +156,34 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
       }
       return;
     }
+    if (plan.mode === "agent" && plan.status === "approved") {
+      const meta = await readActiveMeta(opts.workspaceRoot, opts.sessionId);
+      if (meta?.path === plan.path && isActivePlanCompleted(meta)) {
+        await completePlannerPlan(opts.workspaceRoot, opts.sessionId, plan, meta.tasks);
+        plan.status = "completed";
+      }
+    }
+    if (plan.status === "completed") {
+      const matchesActivePlan = opts.activePlan?.path === plan.path;
+      if (matchesActivePlan) {
+        opts.activePlan = null;
+        opts.activeTasks = undefined;
+        opts.currentTaskId = null;
+      }
+      // 文字批准没有活动清单，也不能让已结束的验证证据流入新任务。
+      if (matchesActivePlan || (!opts.activePlan && opts.taskRunState?.phase === "completed")) {
+        opts.taskRunState = null;
+        state.taskRunState = null;
+      }
+      return;
+    }
     state.planRequested = true;
     state.plannerPlan = plan;
     if (plan.mode !== opts.mode) throw new Error("计划模式不匹配，请回到原模式处理；Spec 批准不授权代码实施");
     const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan, false, true);
     if (opts.signal?.aborted) { state.aborted = true; return; }
     const input = opts.userMessage.trim();
+    const approve = /^(?:approve|approved|批准(?:执行|计划)?|同意(?:执行|计划)?|实施|继续|开始执行|按计划执行|执行计划)[。！!\s]*$/i.test(input);
     const revision = /修改|调整|补充|纠正|更正|改成|改为|增加|删除|修订|revise|change|update/i.test(input);
     if (revision) {
       await generatePlanRevision(ctx, plan, content, input);
@@ -181,10 +204,9 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
         state.taskRunState = null;
       }
       opts.activePlan = { path: plan.path, content: approvedContent };
-      opts.userMessage = approvedContent;
+      opts.userMessage = !input || approve ? approvedContent : `${approvedContent.trimEnd()}\n\n本轮用户补充：\n${input}`;
       return;
     }
-    const approve = /^(?:approve|approved|批准(?:执行|计划)?|同意(?:执行|计划)?|实施|继续|开始执行|按计划执行|执行计划)[。！!\s]*$/i.test(input);
     if (!approve) {
       if (/^(?:reject|拒绝(?:计划)?|不同意|取消)[。！!\s]*$/i.test(input)) {
         await revisePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);

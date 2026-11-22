@@ -161,11 +161,13 @@ export class VerificationEngine {
   private projectSize: ProjectSizeInfo | null = null;
   private indexFileCount?: number;
   private timingContext?: string;
+  private onSuccessfulCommand?: (command: string) => void;
 
   constructor(workspaceRoot: string, opts?: {
     timeout?: number;
     /** 控制台耗时日志的关联标识，不包含消息正文。 */
     timingContext?: string;
+    onSuccessfulCommand?: (command: string) => void;
     /** Pre-computed project size info; if omitted, will be estimated automatically. */
     projectSize?: ProjectSizeInfo;
     /** File count from IndexClient.status(). When provided, avoids recursive directory scan. */
@@ -176,6 +178,7 @@ export class VerificationEngine {
     this.projectSize = opts?.projectSize ?? null;
     this.indexFileCount = opts?.indexFileCount;
     this.timingContext = opts?.timingContext;
+    this.onSuccessfulCommand = opts?.onSuccessfulCommand;
   }
 
   /**
@@ -320,6 +323,7 @@ export class VerificationEngine {
 
       child.on("close", (code) => {
         clearTimeout(timer);
+        if (code === 0 && !timedOut && cwd === this.workspaceRoot) this.onSuccessfulCommand?.(command);
         resolve({
           exitCode: code ?? 1,
           stdout: stdout.slice(0, maxOutput),

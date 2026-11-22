@@ -219,9 +219,10 @@ export interface PlannerPlan extends PlannerPlanRef {
   sessionId: string;
   mode: "agent" | "spec";
   createdAt: string;
-  status: "pending_approval" | "approved" | "revising";
+  status: "pending_approval" | "approved" | "revising" | "completed";
   originalRequest?: string;
   approval?: PlannerPlanRef;
+  completedTasks?: TaskItem[];
 }
 
 function plannerMetaPath(workspaceRoot: string, sessionId: string): string {
@@ -278,10 +279,11 @@ export async function readPlannerPlan(workspaceRoot: string, sessionId: string):
   if (!plan || !/^[a-f0-9-]{36}$/.test(plan.planId) || !Number.isSafeInteger(plan.version) || plan.version < 1
     || !/^[a-f0-9]{64}$/.test(plan.digest) || plan.sessionId !== sessionId
     || (plan.mode !== "agent" && plan.mode !== "spec") || !plan.createdAt
-    || !["pending_approval", "approved", "revising"].includes(plan.status)
+    || !["pending_approval", "approved", "revising", "completed"].includes(plan.status)
     || plan.path !== `${sessionArtifactDir("plans", sessionId)}/${plan.planId}-v${plan.version}.md`
     || (plan.originalRequest !== undefined && typeof plan.originalRequest !== "string")
-    || (plan.status === "approved" && !plan.approval)
+    || ((plan.status === "approved" || plan.status === "completed") && !plan.approval)
+    || (plan.completedTasks !== undefined && (plan.status !== "completed" || !allPlanTasksCompleted(plan.completedTasks)))
     || (plan.approval && !samePlannerPlan(plan, plan.approval))) {
     throw new Error("计划版本元数据无效，禁止执行");
   }
@@ -307,14 +309,15 @@ export async function validatePlannerPlan(workspaceRoot: string, sessionId: stri
 export async function revisePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef): Promise<void> {
   await withPlannerLock(workspaceRoot, sessionId, async () => {
     const current = await readPlannerPlan(workspaceRoot, sessionId);
-    if (!current || !samePlannerPlan(current, expected)) throw new Error("修改请求引用了旧版计划");
+    if (!current || current.status === "completed" || !samePlannerPlan(current, expected)) throw new Error("修改请求引用了旧版或已完成的计划");
     await writePlannerMeta(workspaceRoot, { ...current, status: "revising", approval: undefined });
   });
 }
 
 export async function savePlannerPlan(workspaceRoot: string, sessionId: string, mode: "agent" | "spec", content: string, expected?: PlannerPlanRef, originalRequest?: string): Promise<PlannerPlan> {
   return withPlannerLock(workspaceRoot, sessionId, async () => {
-    const current = await readPlannerPlan(workspaceRoot, sessionId);
+    const latest = await readPlannerPlan(workspaceRoot, sessionId);
+    const current = latest?.status === "completed" ? null : latest;
     if ((current && (!expected || !samePlannerPlan(current, expected))) || (!current && expected)) throw new Error("保存时计划版本已变化");
     if (!content.trim()) throw new Error("不能保存空计划");
     const planId = current?.planId ?? randomUUID();
@@ -337,9 +340,22 @@ export async function approvePlannerPlan(workspaceRoot: string, sessionId: strin
   return withPlannerLock(workspaceRoot, sessionId, async () => {
     const content = await validatePlannerPlan(workspaceRoot, sessionId, expected);
     const current = (await readPlannerPlan(workspaceRoot, sessionId))!;
+    if (current.status === "completed") throw new Error("已完成的计划不能再次批准");
     await writePlannerMeta(workspaceRoot, { ...current, status: "approved", approval: { sessionId, planId: current.planId, version: current.version, path: current.path, digest: current.digest } });
     await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
     return content;
+  });
+}
+
+export async function completePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef, tasks: TaskItem[]): Promise<void> {
+  if (!allPlanTasksCompleted(tasks)) throw new Error("计划仍有未成功的任务，无法归档");
+  const completedTasks = structuredClone(tasks);
+  await withPlannerLock(workspaceRoot, sessionId, async () => {
+    const current = await readPlannerPlan(workspaceRoot, sessionId);
+    if (!current || !samePlannerPlan(current, expected)) throw new Error("完成状态引用了旧版计划");
+    if (current.status === "completed") return;
+    await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
+    await writePlannerMeta(workspaceRoot, { ...current, status: "completed", completedTasks });
   });
 }
 
@@ -485,6 +501,18 @@ function activeMetaPath(workspaceRoot: string, sessionId?: string): string {
 
 async function ensureActiveDir(workspaceRoot: string): Promise<void> {
   await fs.mkdir(resolve(workspaceRoot, ACTIVE_DIR), { recursive: true });
+}
+
+export function allPlanTasksCompleted(tasks: TaskItem[]): boolean {
+  return Array.isArray(tasks) && tasks.length > 0
+    && tasks.every((task) => task?.status === "completed" || task?.status === "skipped");
+}
+
+export function isActivePlanCompleted(meta: ActivePlanMeta): boolean {
+  if (!allPlanTasksCompleted(meta.tasks)) return false;
+  // 旧版只写子任务快照。至少要有一项执行报告，避免把刚批准的预勾选清单误认作已执行。
+  return meta.status === "completed" || (meta.status === "approved" && meta.tasks.some((task) =>
+    task.status === "completed" && task.result?.trim()));
 }
 
 export async function readActiveMeta(workspaceRoot: string, sessionId?: string): Promise<ActivePlanMeta | null> {

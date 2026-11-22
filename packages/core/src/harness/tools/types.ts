@@ -11,6 +11,7 @@ import type { UserMemoryStore } from "../../user-memories.ts";
 import type { HistoryVectorStore, EmbeddingService } from "../loop/history-vector.ts";
 import type { SkillContent } from "../../skills.ts";
 import type { BudgetLedger } from "../budget-ledger.ts";
+import type { ProjectInformationIndexEntry } from "../../project-information.ts";
 
 /**
  * Skill loading API injected by the session orchestrator. `loadSkill`
@@ -49,6 +50,9 @@ export interface AskUserRequest {
   allowFreeText?: boolean;
   /** Placeholder hint shown in the free-text input when allowFreeText is true. */
   placeholder?: string;
+  /** 回合交付后的独立确认，不随 turn_complete 清除。 */
+  afterTurn?: boolean;
+  signal?: AbortSignal;
 }
 
 /** Result of a host-side browser render used by web_fetch CSR fallback. */
@@ -84,6 +88,9 @@ export interface ToolContext {
   workflow: SystemWorkflowConfig;
   /** Effective tool names after mode, feature and role filtering; nested dispatch must not widen them. */
   availableTools?: ReadonlySet<string>;
+  /** 本轮主上下文实际展示的子项目索引，不从磁盘重新解析。 */
+  visibleProjectInformationIndex?: readonly ProjectInformationIndexEntry[];
+  projectInformationChanges?: import("../../project-information-maintenance.ts").ProjectInformationChanges;
   /** Request-scoped monotonic budget shared by nested tools and child loops. */
   budget?: BudgetLedger;
   /** Nested execution is narrower than the parent tool surface. */
@@ -139,7 +146,6 @@ export interface ToolContext {
   onEvent?: ToolEventSink;
 
   mcp?: McpManager;
-  projectRules?: string | null;
   /** Skill loading API (use_skill tool); undefined when the host did not inject one. */
   skills?: SkillsApi;
   llmApiKey?: string | null;

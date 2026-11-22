@@ -224,17 +224,13 @@ export class SessionRunCoordinator<T = any, TContext = any> {
     // 清除待处理标志
     entry.pendingWake = false;
     
-    // 拒绝所有队列中的输入
-    const pendingInputs = entry.pendingInputs.splice(0);
-    for (const input of pendingInputs) {
-      if (input._reject) {
-        input._reject(new Error(`Session ${sessionId} interrupted`));
-      }
+    const reason = new DOMException("用户已中止", "AbortError");
+    for (const input of entry.pendingInputs.splice(0)) {
+      input._reject?.(reason);
     }
 
-    // 取消当前执行
     if (entry.abortController && !entry.abortController.signal.aborted) {
-      entry.abortController.abort();
+      entry.abortController.abort(reason);
     }
 
     // 等待当前 fiber 完成（如果有）
@@ -366,7 +362,9 @@ export class SessionRunCoordinator<T = any, TContext = any> {
           input._resolve(lastResult);
         }
       } catch (error) {
-        console.error(`[SessionCoordinator] Turn failed for session ${sessionId}:`, error);
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          console.error(`[SessionCoordinator] Turn failed for session ${sessionId}:`, error);
+        }
         
         // 通知 admit() 调用者操作失败
         if (input._reject) {

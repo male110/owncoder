@@ -41,6 +41,7 @@ export interface BuildContextResult {
   fixedSegments: FixedSegments;
   /** Token-based context budget computed from fixed segments. */
   tokenBudget: ContextBudget;
+  projectInformationShown: boolean;
 }
 
 /**
@@ -86,7 +87,7 @@ export async function buildIndexNavigationCandidate(
  *
  * Sources are collected with the existing parallel I/O pattern, then an
  * independent, deterministic policy chooses the smallest sufficient set of
- * optional blocks. Rules, explicit mentions, active work state, and document
+ * optional blocks. Explicit mentions, active work state, and document
  * workflow context remain mandatory; indexed search snippets navigate the
  * model to the right files.
  */
@@ -159,8 +160,7 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
 
   pushSystem(buildPlatformInfo(), "platform");
 
-  // Tech stack, project size, and project rules are now candidates (truncatable).
-  // They will be added to the candidate pool later.
+  // 技术栈和项目规模参与可选上下文筛选。
   
   const mentionPromise =
     ctxParams.injectMentions !== false
@@ -248,16 +248,6 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
     // Index not ready or unavailable — skip silently
   }
 
-  // ── Add project rules as truncatable candidate ──
-  if (ctxParams.injectRules !== false && opts.projectRules?.trim()) {
-    addCandidate({
-      source: "rules",
-      content: `## Project rules\nFollow these project-specific rules unless the user explicitly overrides them.\n\n${opts.projectRules.trim()}`,
-      provenance: "project-specific rules",
-      freshness: "current",
-      mandatory: false, // Truncatable
-    });
-  }
 
   // ── Available skills catalog (mandatory: the model must know skills exist
   // to invoke use_skill; the catalog is name/description only, bodies load
@@ -401,7 +391,7 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
   // ── Compute token-based budget ──
   // Use new token-based budget system alongside legacy budgets for transition.
   // Fixed segments separate platform info from optional content (tech stack,
-  // project size, rules moved to candidates).
+  // project size moved to candidates).
   const fixedSegments: FixedSegments = {
     systemPrompt: basePromptTokens, // Built-in prompt and fixed tool guidance
     platformInfo: platformInfoTokens,      // Platform information (OS, shell, etc)
@@ -509,7 +499,6 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
         break;
       case "tech-stack":
       case "project-size":
-      case "rules":
         // These are project context candidates (truncatable)
         pushSystem(candidate.content, "project");
         break;
@@ -522,6 +511,17 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
   // 工具选择规则已在内置系统提示词中，这里只放真正的项目上下文；空则不占一条消息。
   const wrappedProjectContext = tagProjectContext(projectContextParts.join("\n\n"));
   if (wrappedProjectContext) messages.push({ role: "system", content: wrappedProjectContext });
+
+  const snapshot = opts.projectInformationSnapshot;
+  let projectInformationShown = false;
+  if (snapshot?.status === "available" && snapshot.text) {
+    const nonMessageTokens = fixedSegments.userInput + fixedSegments.activePlan;
+    const actualMessageTokens = messages.reduce((total, message) => total + estimateTokens(message.content ?? ""), 0);
+    if (actualMessageTokens + nonMessageTokens + estimateTokens(snapshot.text) <= tokenBudget.inputBudget) {
+      pushSystem(snapshot.text);
+      projectInformationShown = true;
+    }
+  }
 
   if (contextNode) emitStage(opts.onEvent, "done", contextNode);
   log("stage_done emitted", {
@@ -546,7 +546,7 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
     });
   }
 
-  return { budgetUsed, contextControl, fixedSegments, tokenBudget };
+  return { budgetUsed, contextControl, fixedSegments, tokenBudget, projectInformationShown };
 }
 
 // ── Platform Info ────────────────────────────────────────────

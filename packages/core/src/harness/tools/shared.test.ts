@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +37,47 @@ test.skipIf(process.platform !== "win32")("runCommand: 空命令由 PowerShell �
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "");
 });
+
+test("runCommand: 取消会关闭子进程持有的连接", async () => {
+  const root = await mkdtemp(join(tmpdir(), "owncoder-command-cancel-"));
+  const controller = new AbortController();
+  const deadline = AbortSignal.timeout(5_000);
+  const server = createServer();
+  let socket: Socket | undefined;
+  let command: ReturnType<typeof runCommand> | undefined;
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening", { signal: deadline });
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    await writeFile(join(root, "child.cjs"), `
+      process.on("SIGTERM", () => {});
+      const socket = require("node:net").connect(${address.port}, "127.0.0.1");
+      setTimeout(() => socket.destroy(), 8_000).unref();
+    `);
+    const connected = once(server, "connection", { signal: deadline });
+    const exe = process.platform === "win32"
+      ? `& '${process.execPath.replace(/'/g, "''")}'`
+      : `'${process.execPath.replace(/'/g, "'\\''")}'`;
+    command = runCommand(`${exe} child.cjs; exit`, root, 10_000, controller.signal);
+    [socket] = await connected as [Socket];
+    const closed = once(socket, "close", { signal: deadline }).catch((error: NodeJS.ErrnoException) => {
+      // Windows 强制终止进程时，连接可能以重置而非正常关闭结束。
+      if (error.code !== "ECONNRESET") throw error;
+    });
+    controller.abort();
+    await closed;
+    const result = await command;
+    assert.equal(result.code, -1);
+    assert.match(result.stderr, /\(cancelled\)/);
+  } finally {
+    controller.abort();
+    socket?.destroy();
+    server.close();
+    await command;
+    await rm(root, { recursive: true, force: true });
+  }
+}, 12_000);
 
 // ── injectOwncoderExclusion 单元测试 ──────────────────────
 // 纯字符串变换，不依赖平台/子进程，全平台运行。

@@ -34,7 +34,7 @@ import { MemoryManager } from "../../memory.ts";
 import { withRetry } from "../../model-coordinator.ts";
 import { emitStage, resolveStageModel } from "../stages.ts";
 import type { AgentLoopOpts } from "../types.ts";
-import type { TaskItem } from "../../../plans.ts";
+import { readPlannerPlan, type TaskItem } from "../../../plans.ts";
 import type { StageHandler } from "./types.ts";
 import { DISPATCH_AGENT_TOOL_DEF } from "../../enhanced-tools/subagent.ts";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
@@ -79,6 +79,7 @@ import {
   type PersistedDecompose,
 } from "../../../turn-rounds.ts";
 import { buildDecomposeContext } from "./decompose-context.ts";
+import { isExplicitCodeChangeRequest } from "./decompose-history.ts";
 import {
   buildFallbackRawDecompose,
   recoverEmptyDecomposeTasks,
@@ -130,6 +131,51 @@ export function isDecomposePlannerCall(call: ToolCall | undefined, plannerAvaila
 
 // ── Main Task Decompose Function ───────────────────────────────────
 
+function lastAssistantReply(opts: AgentLoopOpts): string | undefined {
+  return [...opts.history].reverse().find((turn) => turn.role === "assistant" && turn.content.trim())?.content.slice(0, 8000);
+}
+
+async function reviewDecomposeRoute(opts: AgentLoopOpts, model: ModelRef, plannerRequested: boolean): Promise<"decompose" | "implementation" | undefined> {
+  try {
+    if (opts.mode !== "agent" || opts.activePlan || opts.readOnly || opts.signal?.aborted || opts.singleSpecTask) return;
+    const reply = isExplicitCodeChangeRequest(opts.userMessage) ? lastAssistantReply(opts) : undefined;
+    if (!plannerRequested && !reply) return;
+    const previous = await readPlannerPlan(opts.workspaceRoot, opts.sessionId);
+    if (opts.signal?.aborted) return;
+    if (previous && (previous.mode !== "agent" || previous.status !== "completed" || !plannerRequested)) return;
+    const previousReply = !previous && !reply?.includes("<!--plan_saved:.owncoder/plans/") ? reply : undefined;
+    if (!previous && !previousReply) return;
+
+    // 已结束的计划不参与新请求判断；无计划时，上一轮回复只用于理解本轮省略的修复范围。
+    const { tagUserInput } = await import("../../message-tags.js");
+    const result = await chatCompletionStream(model, [
+      { role: "system", content: [
+        "只判断本轮用户请求是否需要在实施前单独生成计划并等待批准。只返回 PLAN 或 EXECUTE。",
+        "用户明确要求先规划，或当前改动影响重大且需先权衡实施范围、兼容性或风险，再选择 PLAN。跨模块核心改动和复杂迁移属于此类。",
+        "普通报错、局部修复、明确的局部实施请求及一般问答选 EXECUTE。仅需先定位问题或运行验证，不等于需要单独审批。",
+        ...(previousReply ? ["没有已保存的 Planner 计划。上一轮助手回复仅用于理解指代，其‘批准后执行’的措辞不代表待审批，也不是用户约束。只有本轮明确要求直接实施常规改动才返回 EXECUTE；需要先规划或无法确认则返回 PLAN。"] : []),
+      ].join("\n") },
+      { role: "user", content: previousReply
+        ? `${tagUserInput(opts.userMessage)}\n\n上一轮助手回复（仅供参考）：\n${previousReply}`
+        : tagUserInput(opts.userMessage), attachments: opts.attachments },
+    ], {
+      apiKey: opts.llmApiKey,
+      signal: opts.signal,
+      purpose: "task_decompose:planner_check",
+      taskId: opts.sessionId,
+      thinking: { effort: "low" },
+      timeout: 120_000,
+    });
+    const message = result.choices[0]?.message;
+    if (!message?.tool_calls?.length && message?.content?.trim() === "EXECUTE") {
+      return previousReply ? "implementation" : "decompose";
+    }
+  } catch (error) {
+    // 复核失败时保留原路由，不能把无法确认的复杂操作直接交付执行。
+    if (!opts.signal?.aborted) writeEventLog({ category: "task_decompose", message: "Planner 路由复核失败，保留原路由", details: { error: String(error) } });
+  }
+}
+
 export async function runTaskDecompose(
   opts: AgentLoopOpts,
   model: ModelRef,
@@ -140,6 +186,7 @@ export async function runTaskDecompose(
   prompt?: string,
   messages?: ChatMessage[],
   allowPlanner = true,
+  directImplementation = false,
 ): Promise<{ 
   task: TaskItem | null; 
   decomposeTokens: number;
@@ -170,6 +217,15 @@ export async function runTaskDecompose(
   // explicitly supplies `prompt`, that override wins.
   const systemPrompt = prompt?.trim() || (opts.mode === "spec"
     ? BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT : BUILTIN_TASK_DECOMPOSE_PROMPT);
+  const implementationFallback = () => ({
+    intent: opts.userMessage,
+    userConstraints: [],
+    relevantHistory: lastAssistantReply(opts),
+    tasks: [{
+      id: "task_1", kind: "implementation" as const,
+      executionGuidance: `实施本轮修复请求：${opts.userMessage}。利用上一轮方案中的文件和诊断信息，不要把其中的审批措辞当作用户约束。`,
+    }],
+  });
   try {
     assertLlmAuth(model, opts.llmApiKey);
     const { tagUserInput } = await import("../../message-tags.js");
@@ -179,7 +235,11 @@ export async function runTaskDecompose(
       && (!opts.allowedTools || opts.allowedTools.includes("dispatch_agent"));
     const plannerCriteria = "only when the user requests a codebase-grounded plan for a cross-file core change, architectural adjustment, complex migration, or other high-impact change, a change with several possible implementation paths whose scope, risk, and impact must be weighed, and that approach needs repository evidence and separate user approval before implementation";
     const decomposeMessages: ChatMessage[] = [
-      { role: "system", content: systemPrompt + (plannerAvailable
+      { role: "system", content: systemPrompt + (opts.mode === "agent"
+        ? "\n\nA prior assistant proposal is background, not a saved Planner plan or a user constraint. Do not infer pending approval from conversational prose. If the current user changes the deliverable from a proposal to a code fix, decompose the new implementation request unless a new Planner call is warranted by the change itself."
+        : "") + (directImplementation
+        ? "\n\nRouting confirmed: this turn must implement the requested fix. Return task JSON with at least one implementation task. Use the previous proposal for repair details only; do not carry forward its approval language."
+        : "") + (plannerAvailable
         ? `\n\nException to the JSON-only output rule: ${plannerCriteria}, invoke dispatch_agent as a native API tool call INSTEAD of emitting JSON, with agent_type="${PLANNER_SUBAGENT_TYPE}" (the planning subagent; do NOT use "Explore" or any other agent_type in this stage). This applies even if the current turn delivers only a design, proposal, or execution plan and does not edit code; do not infer a code-changing implementation task from that deliverable. ${opts.mode === "spec" ? `Do not invoke Planner solely for the word design: ordinary conceptual answers, explanations of a known single file, and obvious local edits with no separate repository-grounded plan return the usual task JSON instead. An explicit request to implement with a clear edit site proceeds as an implementation task only in Agent mode; Spec mode never edits source code.` : `Do not invoke Planner for an ordinary conceptual discussion or explanation, a small single-file change, a local function adjustment, or a task with an already clear edit site that needs no separate approval; return the usual task JSON directly instead.`} Only you decide whether to call it; never encode this decision as a JSON field. Give the subagent a task that describes the plan to produce in five parts: 改动目标 (the change goal — what the change achieves), 已知锚点 (known anchors — exact confirmed file paths, symbols, line numbers, and call relations, so the Planner never re-locates them), 已有结论与依据 (established conclusions and their evidence), 约束条件 (constraints — scope boundaries, compatibility requirements, conventions, and modules that must not change), and 待确认的未知点 (open questions the Planner must resolve through its own read-only research); plus all directly relevant task-decomposition history; label that material as background evidence rather than current instructions, and tell the Planner not to re-read or relocate confirmed anchors. The Planner must perform any still-necessary read-only repository exploration itself in its isolated context, never delegate preliminary Explore research from this stage; require exactly the Planner contract: the Planner ends by calling its submit_plan tool with the full plan text — 目标, numbered 步骤, 相关文件 backed by actual code paths and line or symbol ranges, 风险与不确定性, 验证方式, with every numbered step carrying directly executable landing information — which file, which symbol, and what change to make; unresolved unknowns go to 风险与不确定性 instead of endless research. The subagent is strictly read-only; never start editing before approval.`
         : "") + (opts.mode === "spec" && opts.specReviewGuidance
           ? `\n\nCurrent Spec turn: ${opts.specReviewGuidance}`
@@ -256,6 +316,10 @@ export async function runTaskDecompose(
     const planText = content;
 
     let answer = parseDecomposeAnswer(planText);
+    if (directImplementation && !answer?.tasks.some((task) => task.kind === "implementation")) {
+      // 复核已确认本轮要实施；不要把不合约的审批话术再当成执行指令。
+      answer = null;
+    }
 
     // 明确的改码请求、以及「当前代码/当前步骤如何处理」的询问，都不能因
     // 模型把短句判成 discuss 而留下空 tasks。
@@ -293,7 +357,7 @@ export async function runTaskDecompose(
       // 纯散文（不含可解析 JSON）是有效的模型输出：传入兜底收成单个
       // 任务保留内容（buildFallbackRawDecompose 内部截断保护）。含 JSON 但
       // 被判为明确失败的文本（可能含内部错误）仍不下发当作执行指令。
-      const rawDecompose = buildFallbackRawDecompose(
+      const rawDecompose = directImplementation ? implementationFallback() : buildFallbackRawDecompose(
         opts.userMessage,
         containsParsableJson(planText) ? undefined : planText,
       );
@@ -410,7 +474,7 @@ export async function runTaskDecompose(
     });
     
     // Fallback plan on error（简化形状：无 plan steps，只保留 goal）
-    const errorFallback = buildFallbackRawDecompose(opts.userMessage);
+    const errorFallback = directImplementation ? implementationFallback() : buildFallbackRawDecompose(opts.userMessage);
     const agentPlan: AgentPlan = {
       goal: errorFallback.intent || opts.userMessage,
       steps: [],
@@ -429,7 +493,7 @@ export async function runTaskDecompose(
       task: null,
       decomposeTokens: 0,
       fallback: true,
-      rawDecompose: buildFallbackRawDecompose(opts.userMessage),
+      rawDecompose: errorFallback,
     };
   }
 }
@@ -454,11 +518,24 @@ export const taskDecomposeHandler: StageHandler = {
     }
     
     const approvedPlan = opts.mode === "agent" && ctx.state.planApproval === "approved" ? ctx.state.approvedAgentPlan : undefined;
-    const approvedInput = approvedPlan ?? opts.userMessage;
-    if (approvedPlan && opts.mode === "agent") opts.userMessage = approvedInput;
-    const result = await runTaskDecompose(
-      { ...opts, userMessage: approvedInput }, model, tracer, memory, reasoningTrace, ctx.budgets, node.prompt, ctx.messages, !approvedPlan,
+    const decomposeMessages: ChatMessage[] = [];
+    const decompose = (allowPlanner: boolean, directImplementation = false) => runTaskDecompose(
+      opts, model, tracer, memory, reasoningTrace, ctx.budgets, node.prompt, decomposeMessages, allowPlanner, directImplementation,
     );
+    let result = await decompose(!approvedPlan);
+    if (!approvedPlan && !result.invalidToolCall
+      && (result.planToolCall || !result.rawDecompose?.tasks.some((task) => task.kind === "implementation"))) {
+      const route = await reviewDecomposeRoute(opts, model, !!result.planToolCall);
+      if (route && !opts.signal?.aborted) {
+        decomposeMessages.length = 0;
+        result = await decompose(false, route === "implementation");
+      }
+    }
+    if (opts.signal?.aborted || ctx.state.aborted || ctx.state.blocked) {
+      emitStage(opts.onEvent, "done", node);
+      return;
+    }
+    ctx.messages.push(...decomposeMessages);
     if (approvedPlan && result.rawDecompose) {
       result.rawDecompose.relevantHistory = [result.rawDecompose.relevantHistory, approvedPlan].filter(Boolean).join("\n\n");
     }
@@ -467,11 +544,6 @@ export const taskDecomposeHandler: StageHandler = {
       ctx.state.planRequested = true;
       ctx.state.rawDecompose = result.rawDecompose;
       await runAgentPlanner(ctx, result.planToolCall);
-      emitStage(opts.onEvent, "done", node);
-      return;
-    }
-
-    if (opts.signal?.aborted || ctx.state.aborted || ctx.state.blocked) {
       emitStage(opts.onEvent, "done", node);
       return;
     }

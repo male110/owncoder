@@ -24,7 +24,7 @@ import { isDefaultSessionTitle } from "./utils/sessionTitle";
 import { useSessionSync } from "./hooks/useSessionSync";
 import { useChatEvents } from "./hooks/useChatEvents";
 import { useChatActions } from "./hooks/useChatActions";
-import { requestStop } from "./hooks/queue-controller";
+import { getFocusSessionId } from "./store/focus-session";
 
 // ── Components ────────────────────────────────────────────────────────────────
 import { AgentSidebar } from "./components/AgentSidebar";
@@ -165,7 +165,7 @@ export function App() {
   useChatEvents();
 
   const {
-    onSend, onRegenerate,
+    onSend, onRegenerate, onCancel,
     onApprovePlan, onExecutePlan, onUpdateTask, onExecuteSpecTasks,
     onRollback, onKeepAll, onKeepFile, onUndoFile,
     onSelectModel, onMode, onSelectThinkingEffort, onSelectReactThinkingEffort, sendQueued,
@@ -392,29 +392,9 @@ export function App() {
     [activeSessionId, pendingNewSession, setDraft],
   );
   const handleCancel = useCallback(() => {
-    const chatActions = useChatStore.getState();
-    const sid = useSessionStore.getState().activeSessionId
-      ?? useChatStore.getState().activeSessionId;
-    // 1) 立即给视觉反馈：关掉流式动画，但保留已有的 liveEvents
-    //    （工具卡片、思维过程等），让用户仍能看到执行过程，
-    //    直到后端返回最终结果后再替换为历史记录。
-    if (sid) {
-      chatActions.sealAllStreaming(sid);
-      chatActions.setLiveStatus(t("正在停止…"), sid);
-      // 进入「正在停止…」窗口：此窗口内乐观用户行尚无 turnId，单独放开
-      // 删除入口，让用户能删掉刚发出的这条消息。
-      chatActions.setStopping(true, sid);
-      // 同步阻止队列继续 dequeue；当前轮次由 cancelChat 中断，
-      // 尚未取出的消息保留，用户之后可继续发送。
-      requestStop(sid);
-    } else {
-      chatActions.resetTurnState();
-      chatActions.setLiveStatus(t("正在停止…"));
-    }
-    // 2) 显式带 sid 调用；后端 cancelTurn 在 sid 缺失时会回退到 activeSessionId，
-    //    但显式传值避免渲染/主进程活跃会话不一致时打错对象。
-    void window.owncoder.cancelChat(sid ?? undefined).catch(() => undefined);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    const sid = getFocusSessionId();
+    if (sid) void onCancel(sid);
+  }, [onCancel]);
   const handleNewSession = useCallback(() => { void onNewSession(); }, [onNewSession]);
   const handleMode = useCallback((m: import("@owncoder/shared").AgentMode) => { void onMode(m); }, [onMode]);
   const handleSelectModel = useCallback(
@@ -498,6 +478,11 @@ export function App() {
           <h1>{t("新会话")}</h1>
           <p className="hero-sub">{t("选择项目目录，输入任务描述开始")}</p>
         </div>
+      ) : null}
+      {sending && activeSessionId && bySession[activeSessionId]?.stopping ? (
+        <div role="status">{t("正在停止…")}</div>
+      ) : sending && activeSessionId && bySession[activeSessionId]?.stopFailed ? (
+        <div role="status">{t("停止失败，请再次点击停止。")}</div>
       ) : null}
       <Composer
         mode={composerMode}

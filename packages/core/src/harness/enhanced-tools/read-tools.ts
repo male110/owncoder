@@ -5,7 +5,27 @@ import type { ToolDef } from "@owncoder/llm";
 // generated/binary exclusions, so models do not need to construct shell search
 // commands or guess Windows/MSYS path syntax.
 
+export const READ_CHILD_PROJECT_INFORMATION_TOOL = "read_child_project_information";
+
+export const READ_CHILD_PROJECT_INFORMATION_TOOL_DEF: ToolDef = {
+  type: "function",
+  readOnly: true,
+  function: {
+    name: READ_CHILD_PROJECT_INFORMATION_TOOL,
+    description: "按本轮总项目信息的可见索引读取一个子项目的有效约定。仅在当前任务确实涉及该项目时调用；跨项目任务只读取受影响的项目。读取失败时依据相关代码继续，不扫描或回退读取全部资料。",
+    parameters: {
+      type: "object",
+      properties: {
+        project_id: { type: "string", description: "可见索引第一列的子项目标识，不是名称或文件路径" },
+      },
+      required: ["project_id"],
+      additionalProperties: false,
+    },
+  },
+};
+
 export const READ_TOOL_DEFS: ToolDef[] = [
+  READ_CHILD_PROJECT_INFORMATION_TOOL_DEF,
   {
     type: "function",
     readOnly: true,

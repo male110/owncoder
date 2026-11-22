@@ -19,6 +19,7 @@ import {
   deleteCheckpoint,
 } from "./harness/checkpoint.ts";
 import { buildChangesFromCheckpoint, restoreSingleFile, type ChangeFile } from "./changes.ts";
+
 import { isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import {
   extractTitle,
@@ -159,6 +160,7 @@ export async function getPendingChanges(host: PlansHost, sessionId?: string): Pr
       `[checkpoint] session checkpoint ${r.lastCheckpointId} is missing; undo unavailable`,
     );
     r.lastCheckpointId = null;
+    r.projectInformationMaintenance = undefined;
     return { checkpointId: null, files: [], expired: true };
   }
   const files = (await buildChangesFromCheckpoint(root, cp)).filter(
@@ -167,11 +169,28 @@ export async function getPendingChanges(host: PlansHost, sessionId?: string): Pr
   return { checkpointId: cp.id, files };
 }
 
+function pendingMaintenance(r: SessionRuntime) {
+  const maintenance = r.projectInformationMaintenance;
+  return maintenance?.checkpointId === r.lastCheckpointId ? maintenance : undefined;
+}
+
+function finishMaintenance(r: SessionRuntime, maintenance: ReturnType<typeof pendingMaintenance>): void {
+  if (!maintenance || r.projectInformationMaintenance !== maintenance) return;
+  r.projectInformationMaintenance = undefined;
+  if (maintenance.retained.size) maintenance.start(maintenance.retained);
+}
+
 /** Accept all pending file changes (keep on disk). */
 export async function keepAllChanges(host: PlansHost, sessionId?: string): Promise<void> {
   const root = sessionId ? host.sessionWorkspaceRoot(sessionId) : host.workspaceRoot();
   const r = host.rtOpt(sessionId);
   if (r) {
+    const maintenance = pendingMaintenance(r);
+    if (maintenance) {
+      const pending = await getPendingChanges(host, sessionId);
+      for (const file of pending.files) maintenance.retained.add(file.path);
+    }
+
     // 检查点使命完成：删掉它（含 git 快照 ref），不再留在磁盘上。
     if (root && r.lastCheckpointId) {
       await deleteCheckpoint(root, r.id, r.lastCheckpointId).catch(() => undefined);
@@ -179,6 +198,7 @@ export async function keepAllChanges(host: PlansHost, sessionId?: string): Promi
     r.keptPaths.clear();
     r.lastCheckpointId = null;
     await host.persist(sessionId);
+    finishMaintenance(r, maintenance);
   }
 }
 
@@ -186,6 +206,9 @@ export async function keepChange(host: PlansHost, path: string, sessionId?: stri
   const root = sessionId ? host.sessionWorkspaceRoot(sessionId) : host.workspaceRoot();
   const r = host.rtOpt(sessionId);
   if (!r) return;
+
+  const maintenance = pendingMaintenance(r);
+  if (maintenance && !r.keptPaths.has(path)) maintenance.retained.add(path);
   r.keptPaths.add(path);
   const pending = await getPendingChanges(host, sessionId);
   if (pending.files.length === 0) {
@@ -195,6 +218,7 @@ export async function keepChange(host: PlansHost, path: string, sessionId?: stri
     r.keptPaths.clear();
     r.lastCheckpointId = null;
     await host.persist(sessionId);
+    finishMaintenance(r, maintenance);
   }
 }
 
@@ -206,7 +230,9 @@ export async function undoChange(host: PlansHost, path: string, sessionId?: stri
   if (!cp) throw new Error("找不到检查点");
   const snap = cp.files.find((f) => f.path === path);
   if (!snap) throw new Error(`检查点中无文件：${path}`);
+  const maintenance = pendingMaintenance(r);
   await restoreSingleFile(root, snap);
+  maintenance?.retained.delete(path);
   host.index.invalidate(path);
   r.keptPaths.add(path);
   const pending = await getPendingChanges(host, sessionId);
@@ -218,6 +244,7 @@ export async function undoChange(host: PlansHost, path: string, sessionId?: stri
     r.lastCheckpointId = null;
   }
   await host.persist(sessionId);
+  if (pending.files.length === 0) finishMaintenance(r, maintenance);
 }
 
 /**
@@ -265,6 +292,7 @@ export async function rollbackCheckpoint(
   }
   r.lastCheckpointId = null;
   r.keptPaths.clear();
+  r.projectInformationMaintenance = undefined;
   // 回滚即终结：删掉这个检查点（元数据 + 快照 ref），让 git gc 回收对象。
   await deleteCheckpoint(root, activeSessionId, cp.id).catch(() => undefined);
   r.history.push({

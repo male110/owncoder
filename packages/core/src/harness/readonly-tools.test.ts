@@ -47,14 +47,15 @@ describe("READONLY_TOOLS 由工具定义派生", () => {
     }
   });
 
-  it("清单中标记 readOnly 的工具全部在集合里，且数量符合预期（19 个内置只读工具）", () => {
+  it("清单中标记 readOnly 的工具及按上下文开放的子项目读取工具均在集合里", () => {
     const marked = allEnhancedTools({ mode: "agent" })
       .filter((t) => t.readOnly)
       .map((t) => t.function.name);
     for (const name of marked) {
       expect(READONLY_TOOLS.has(name)).toBe(true);
     }
-    expect(READONLY_TOOLS.size).toBe(20);
+    expect(READONLY_TOOLS.has("read_child_project_information")).toBe(true);
+    expect(READONLY_TOOLS.size).toBe(21);
   });
 });
 

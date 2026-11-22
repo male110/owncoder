@@ -400,27 +400,13 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   }
 
   // ── Execute tools ──
-  if (opts.singleSpecTask && opts.signal?.aborted) {
-    return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
-  }
-  // Consecutive parallel-safe calls (pure reads: read_file, grep, lsp_*, …)
-  // run concurrently; writes / bash / memory mutations / unknown tools run
-  // sequentially. Results are always recorded in the original call order so
-  // the OpenAI tool-call protocol and history stay deterministic.
-  // ask_user is never parallel-safe; still allow at most one real prompt per
-  // model tool batch so the UI is not asked twice in the same React iteration.
-  const touchedBefore = toolCtx.touchedPaths?.length ?? 0;
-  const toolOutcome = await executeIterationTools(ctx, i, calls, content, finishReason, responseUsage);
-  const { executedToolResults, openaiCalls, nextTi } = toolOutcome;
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // New Termination: Update state after tools executed
-    // ═══════════════════════════════════════════════════════════════════════════
-    if (executedToolResults.length > 0) {
-      updateStateAfterTools(ctx.loopState, executedToolResults);
+    const toolSignal = opts.signal ?? toolCtx.signal;
+    if (toolSignal?.aborted) {
+      return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
     }
-
-    if (opts.signal?.aborted) {
+    const touchedBefore = toolCtx.touchedPaths?.length ?? 0;
+    const toolOutcome = await executeIterationTools(ctx, i, calls, content, finishReason, responseUsage);
+    if (toolSignal?.aborted) {
       writeEventLog({
         category: "abort",
         message: `ReAct loop 中止 (after tools, iteration ${i})`,
@@ -432,6 +418,11 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         },
       });
       return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
+    }
+
+    const { executedToolResults, openaiCalls, nextTi } = toolOutcome;
+    if (executedToolResults.length > 0) {
+      updateStateAfterTools(ctx.loopState, executedToolResults);
     }
 
     // ── 交还用户：report_blocker 已调用，本轮正常结束 ──
@@ -535,6 +526,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     }
     if (autoFixEnabled && dirtyFiles.length > 0 && opts.mode !== "spec" && opts.enableAutoFix !== false
       && (!opts.singleSpecTask || (ctx.specTaskReport?.status !== "failed" && opts.enableVerification !== false))) {
+      const changes = toolCtx.projectInformationChanges;
+      const verifiedCommands: Promise<void>[] = [];
       const fixResult = await autoFixAfterTools(
         toolCtx.workspaceRoot,
         dirtyFiles,
@@ -542,6 +535,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         {
           maxAttempts: autoFixMaxAttempts,
           autoTypeCheck: true,
+          onSuccessfulCommand: changes ? (command) => { verifiedCommands.push(changes.recordVerification(command)); } : undefined,
           onEvent: (e) => {
             if (e.type === "fix_error") {
               logReasoningStep(ctx.reasoningTrace, {
@@ -553,6 +547,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
           },
         },
       );
+      await Promise.all(verifiedCommands);
       if (fixResult.finalVerification) {
         applyRunEvent(ctx, {
           type: "verification_completed",

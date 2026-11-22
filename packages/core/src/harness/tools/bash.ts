@@ -5,6 +5,7 @@ import type { ToolContext, ToolResult } from "./types.ts";
 import { fail, ok, runCommand } from "./shared.ts";
 
 export async function toolBash(ctx: ToolContext, command: string): Promise<ToolResult> {
+  ctx.signal?.throwIfAborted();
   if (!command || !command.trim()) {
     return fail("bash requires a non-empty command");
   }
@@ -59,7 +60,7 @@ export async function toolBash(ctx: ToolContext, command: string): Promise<ToolR
           at,
         });
         const allowed = await ctx.confirmDangerousBash(command);
-        if (!allowed) {
+        if (!allowed || ctx.signal?.aborted) {
           ctx.onTerminal?.({
             id,
             command,
@@ -67,6 +68,7 @@ export async function toolBash(ctx: ToolContext, command: string): Promise<ToolR
             status: "denied",
             at: new Date().toISOString(),
           });
+          ctx.signal?.throwIfAborted();
           return fail(`Dangerous command denied by user: ${command.slice(0, 120)}`);
         }
       } else {
@@ -84,6 +86,12 @@ export async function toolBash(ctx: ToolContext, command: string): Promise<ToolR
     }
   }
 
+  ctx.signal?.throwIfAborted();
+  const changes = ctx.projectInformationChanges;
+  // 不把显式后台命令的启动成功当作文件写入已完成。
+  const foreground = !/(?:&(?!&)|\b(?:Start-Process|Start-Job|nohup)\b)/iu.test(command.replace(/&&/gu, ""));
+  const before = foreground ? await changes?.beforeTerminal() : undefined;
+  ctx.signal?.throwIfAborted();
   ctx.onTerminal?.({
     id,
     command,
@@ -91,11 +99,13 @@ export async function toolBash(ctx: ToolContext, command: string): Promise<ToolR
     status: "running",
     at: new Date().toISOString(),
   });
-  // 注入 .owncoder 等目录排除（仅 POSIX 壳分支生效；PowerShell 回退跳过）。
-  // 排除列表来自 settings（harness.searchExclusions，默认 [".owncoder"]）。
   const { stdout, stderr, code } = await runCommand(command, ctx.workspaceRoot, 300_000, ctx.signal, {
     searchExclusions: ctx.workflow.harness.searchExclusions,
   });
+  if (foreground && code === 0 && !ctx.signal?.aborted && changes) {
+    await changes.afterTerminal(before);
+    await changes.recordVerification(command);
+  }
   const safeOutput = isRedactionEnabled(ctx.workflow)
     ? await redactCommandReadOutput(command, ctx.workspaceRoot, stdout, stderr, {
         sensitiveFiles: ctx.workflow.secrets?.sensitiveFiles,

@@ -6,15 +6,17 @@
  *   本轮已读证据（含文件路径），rawDecompose.relevantHistory 非空
  * - 分解 LLM 填了 relevantHistory → 原值保留，兜底不触发
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { chatCompletionStream } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { runTaskDecompose, taskDecomposeHandler } from "../task-decompose.ts";
+import { resumeAgentPlan } from "../planner.ts";
 import { builtinAgentPipeline } from "@owncoder/settings";
 import type { StageHandlerContext } from "../types.ts";
+import { closeConversationStore } from "../../../../conversation-store.ts";
 import { contextBudgets } from "../../../budget.ts";
 import { Tracer } from "../../../observability.ts";
 import { createReasoningTrace } from "../../../agent-reasoning.ts";
@@ -29,6 +31,7 @@ vi.mock("@owncoder/llm", async (importOriginal) => ({
 }));
 
 const mockedStream = vi.mocked(chatCompletionStream);
+const sessionId = "sess-fallback-test";
 
 /** 分解 LLM 返回的 JSON（可控制是否带 relevantHistory）。 */
 function decomposeJson(extra: Record<string, unknown> = {}): string {
@@ -56,7 +59,7 @@ const evidenceHistory: ChatTurn[] = [
 function makeOpts(history: ChatTurn[], workspaceRoot: string): AgentLoopOpts {
   return {
     workspaceRoot,
-    sessionId: "sess-fallback-test",
+    sessionId,
     userMessage: "排查 UserService 的 validateToken 为什么抛错",
     history,
     mode: "agent",
@@ -71,8 +74,13 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
   let tmpDir: string;
 
   beforeEach(async () => {
-    vi.clearAllMocks();
+    mockedStream.mockReset();
     tmpDir = await fs.mkdtemp(join(tmpdir(), "decompose-fallback-"));
+  });
+
+  afterEach(async () => {
+    closeConversationStore(tmpDir, sessionId);
+    await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
   it("分解 LLM 漏填 relevantHistory → 兜底打包已读证据（含路径）", async () => {
@@ -120,7 +128,7 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
   });
 
   it("模型原生工具调用优先于同时返回的任务 JSON", async () => {
-    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ task: "只读制定计划" }) } };
+    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: "Planner", task: "只读制定计划" }) } };
     mockedStream.mockResolvedValue({ choices: [{ message: { content: decomposeJson(), tool_calls: [call] } }] } as never);
     const result = await runTaskDecompose(
       makeOpts([], tmpDir), {} as never, new Tracer(), new MemoryManager(), createReasoningTrace(), contextBudgets(BUILTIN_WORKFLOW),
@@ -129,12 +137,12 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     expect(result.rawDecompose).toBeUndefined();
   });
 
-  it("只读子代理审批后完整计划重新进入任务分解，并发布普通任务给 ReAct", async () => {
-    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ task: "只读制定计划" }) } };
+  it("下一轮批准已保存的计划后，完整计划重新进入任务分解并发布任务给 ReAct", async () => {
+    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: "Planner", task: "只读制定计划" }) } };
     mockedStream.mockResolvedValueOnce({ choices: [{ message: { content: "", tool_calls: [call] } }] } as never)
       .mockResolvedValueOnce({ choices: [{ message: { content: decomposeJson() } }] } as never);
     const report = ["## Final Report", "### 目标", "修复问题", "### 步骤", "1. 修复并测试", "### 相关文件", "src/auth.ts", "### 风险与不确定性", "无", "### 验证方式", "运行测试"].join("\n");
-    const approval = vi.fn().mockResolvedValue("approve");
+    const approval = vi.fn<NonNullable<AgentLoopOpts["askUser"]>>(async ({ options }) => options![0]!.value);
     const dispatch = vi.fn().mockResolvedValue(report);
     const ctx = {
       opts: { ...makeOpts([], tmpDir), askUser: approval, onEvent: vi.fn() },
@@ -146,18 +154,27 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     } as unknown as StageHandlerContext;
     await taskDecomposeHandler.run(ctx);
     expect(dispatch).toHaveBeenCalledOnce();
+    expect(approval).not.toHaveBeenCalled();
+    expect(ctx.state.planApproval).toBe("pending_approval");
+    expect(ctx.state.rawDecompose).toBeUndefined();
+    const next: StageHandlerContext = {
+      ...ctx, opts: { ...ctx.opts, history: [...ctx.history], userMessage: "批准执行" },
+      state: { ...ctx.state, awaitingUserConfirmation: false }, messages: [],
+    };
+    await resumeAgentPlan(next);
+    await taskDecomposeHandler.run(next);
     expect(approval).toHaveBeenCalledOnce();
-    expect(ctx.state.approvedAgentPlan).toBe(report);
-    expect(ctx.opts.userMessage).toBe(report);
+    expect(next.state.approvedAgentPlan).toBe(`${report}\n`);
+    expect(next.opts.userMessage).toBe(`${report}\n`);
     expect(mockedStream).toHaveBeenCalledTimes(2);
     expect(mockedStream.mock.calls[1]?.[1][1]?.content).toContain(report);
     expect(mockedStream.mock.calls[1]?.[2]?.tools).toBeUndefined();
-    expect(ctx.state.rawDecompose?.tasks[0]?.id).toBe("t1");
+    expect(next.state.rawDecompose?.tasks[0]?.id).toBe("t1");
     expect(ctx.opts.onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "task_decomposition", tasks: [expect.objectContaining({ id: "t1" })] }));
   });
 
-  it("拒绝计划时不会重新分解或发布任务", async () => {
-    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ task: "只读制定计划" }) } };
+  it("下一轮拒绝已保存的计划时不会重新分解或发布任务", async () => {
+    const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: "Planner", task: "只读制定计划" }) } };
     mockedStream.mockResolvedValueOnce({ choices: [{ message: { content: "", tool_calls: [call] } }] } as never);
     const report = ["## Final Report", "### 目标", "修复问题", "### 步骤", "1. 修复并测试", "### 相关文件", "src/auth.ts", "### 风险与不确定性", "无", "### 验证方式", "运行测试"].join("\n");
     const ctx = {
@@ -169,9 +186,16 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
       state: { decomposeCount: 0, decomposeTokens: 0, blocked: false, aborted: false },
     } as unknown as StageHandlerContext;
     await taskDecomposeHandler.run(ctx);
-    expect(ctx.state.blocked).toBe(true);
-    expect(ctx.opts.userMessage).not.toBe(report);
-    expect(ctx.state.rawDecompose).toBeUndefined();
+    expect(ctx.state.planApproval).toBe("pending_approval");
+    const next: StageHandlerContext = {
+      ...ctx, opts: { ...ctx.opts, history: [...ctx.history], userMessage: "拒绝计划" },
+      state: { ...ctx.state, awaitingUserConfirmation: false }, messages: [],
+    };
+    await resumeAgentPlan(next);
+    expect(next.state.blocked).toBe(true);
+    expect(next.state.planApproval).toBe("rejected");
+    expect(next.opts.userMessage).toBe("拒绝计划");
+    expect(next.state.rawDecompose).toBeUndefined();
     expect(mockedStream).toHaveBeenCalledOnce();
     expect(ctx.opts.onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "task_decomposition" }));
   });

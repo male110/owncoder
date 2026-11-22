@@ -37,7 +37,7 @@ export interface SessionState {
  * Per-session runtime state. Multiple sessions can run concurrently in the
  * background; each has its own history, abort controller, terminal log, plan
  * state, checkpoint state, and persist/plan-update queues. Global resources
- * (workspace, index, codemap, mcp, memories, llmApiKey, workflow, projectRules,
+ * (workspace, index, codemap, mcp, memories, llmApiKey, workflow,
  * fileWatcher) remain on the orchestrator singleton.
  */
 export interface SessionRuntime {
@@ -59,6 +59,11 @@ export interface SessionRuntime {
   /** 统一任务运行状态；从会话快照恢复，供下一轮 agent 循环继续。 */
   taskRunState: TaskRunState | null;
   keptPaths: Set<string>;
+  projectInformationMaintenance?: {
+    checkpointId: string;
+    retained: Set<string>;
+    start: (retained: ReadonlySet<string>) => void;
+  };
   persistQueue: Promise<void>;
   activePlanUpdateQueue: Promise<void>;
   /** Project this runtime was created in. Survives workspace switches so persist() writes to the right folder. */

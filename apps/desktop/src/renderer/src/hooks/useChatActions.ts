@@ -69,6 +69,15 @@ type SendResult = Awaited<ReturnType<Window["owncoder"]["sendChat"]>>;
 
 const specActionsRunning = new Set<string>();
 const deferredQueueStarts = new Set<string>();
+// 键是会话 ID，值标识该会话当前的发送、重生成或 Spec 批次。
+const activeChatRuns = new Map<string, { stopping: boolean; kind: "send" | "regenerate" | "spec" }>();
+
+function lastUserTurn(history: ChatTurnDto[]): ChatTurnDto | undefined {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const turn = history[i]!;
+    if (turn.role === "user" && turn.metadata?.source !== "interrupt_marker") return turn;
+  }
+}
 
 function specTaskRef(document: SpecTaskDocumentDto, taskId: string): SpecTaskRefDto | undefined {
   const { path, version, approvedAt } = document;
@@ -173,9 +182,46 @@ export function useChatActions(deps: {
     chat.setErrorAlert(toAppError(raw), sid);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const onCancel = useCallback(async (sid: string) => {
+    const run = activeChatRuns.get(sid);
+    if (!run || run.stopping || !chat.isSessionSending(sid)) return;
+    run.stopping = true;
+    requestStop(sid);
+    chat.sealAllStreaming(sid);
+    chat.setStopFailed(false, sid);
+    chat.setStopping(true, sid);
+    try {
+      // 返回值只表示主进程是否命中轮次；例如 Spec 批次仍可能在两轮之间。
+      await window.owncoder.cancelChat(sid);
+    } catch (error) {
+      console.warn("[onCancel] 停止请求失败", error);
+      if (activeChatRuns.get(sid) !== run) return;
+      run.stopping = false;
+      chat.setStopping(false, sid);
+      chat.setStopFailed(true, sid);
+    }
+  }, [chat]);
+
+  const startChatRun = useCallback((sid: string, kind: "send" | "regenerate" | "spec") => {
+    activeChatRuns.set(sid, { kind, stopping: false });
+    chat.setSending(true, sid);
+  }, [chat]);
+
+  const finishChatRun = useCallback((sid: string) => {
+    activeChatRuns.delete(sid);
+    chat.sealAllStreaming(sid);
+    chat.clearPendingDelete(sid);
+    chat.setSending(false, sid);
+  }, [chat]);
+
   // ── Post-send ─────────────────────────────────────────────────────────────
 
-  const applyChatResult = useCallback(async (res: SendResult, sid: string) => {
+  const applyChatResult = useCallback(async (
+    res: SendResult,
+    sid: string,
+    previousUser?: ChatTurnDto,
+    optimisticUser?: ChatTurnDto,
+  ) => {
     console.log(`[applyChatResult] sid=${sid} ok=${res.ok} incoming.length=${res.history.length}`);
     
     // The durable history returned by sendChat is authoritative. Clear the
@@ -195,39 +241,28 @@ export function useChatActions(deps: {
     const incoming = res.history.filter(
       (t) => !(t.role === "assistant" && t.content.startsWith("Error:")),
     );
-    const currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
+    const returnedUser = lastUserTurn(incoming);
+    const incomingHasNewUser = returnedUser !== undefined &&
+      (previousUser === undefined || (returnedUser.turnId && previousUser.turnId
+        ? returnedUser.turnId !== previousUser.turnId
+        : !sameChatTurn(returnedUser, previousUser)));
+    let currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
+    if (!res.ok && res.aborted && optimisticUser && !incomingHasNewUser) {
+      currentHistory = currentHistory.filter((turn) => turn !== optimisticUser);
+    }
     // 在合并前读取删除意图：用户在「正在停止…」窗口已删除本轮，乐观行已被
     // 本地移除，待这次返回的持久化 history 把 cancelled 轮带回来后补做物理删除。
     const wasPendingDelete = useChatStore.getState().bySession[sid]?.pendingDelete === true;
     let merged = mergeIncomingHistory(currentHistory, incoming);
 
-    // 被中止的本轮位于返回历史尾部：定位最后一条真实 user 行（及其 turnId）。
-    // 中断标记（metadata.source === "interrupt_marker"）是同轮的合成 user 行，
-    // 不能算作本轮的起点，否则会误把它当成用户消息、漏删被中止的整轮。
-    let tailUserIdx = -1;
-    for (let i = merged.length - 1; i >= 0; i--) {
-      if (merged[i]!.role === "user" && merged[i]!.metadata?.source !== "interrupt_marker") {
-        tailUserIdx = i;
-        break;
-      }
-    }
-    const tailTurnId = tailUserIdx >= 0 ? merged[tailUserIdx]!.turnId : undefined;
-
-    if (wasPendingDelete) {
-      // 用户已在停止窗口删除本轮：在写入界面前就把尾部该轮从 merged 剔除，
-      // 避免 cancelled 轮（含「[用户已中止]」）先回闪一下再被删掉。
-      if (tailUserIdx >= 0) merged = merged.slice(0, tailUserIdx);
-      chat.setSending(false, sid);
-      chat.clearPendingDelete(sid);
-      // 落盘轮仍需物理删除（输入 + 部分回复 + 工具过程），保证刷新无残留。
-      if (tailTurnId) {
-        void window.owncoder.deleteChatTurn(tailTurnId, sid).catch((error) => {
-          console.warn("[applyChatResult] 补删被中止轮失败", error);
-        });
-      }
-    } else {
-      // 正常返回（含仅停止、未删除）：结束「正在停止…」窗口。
-      chat.setStopping(false, sid);
+    const tailTurnId = returnedUser?.turnId;
+    if (wasPendingDelete && optimisticUser && incomingHasNewUser && tailTurnId) {
+      // 只删除已落盘的当前轮。若取消发生在落盘前，返回历史的最后一轮是上一轮。
+      const start = merged.findIndex((turn) => turn.role === "user" && turn.turnId === tailTurnId);
+      if (start >= 0) merged = merged.slice(0, start);
+      void window.owncoder.deleteChatTurn(tailTurnId, sid).catch((error) => {
+        console.warn("[applyChatResult] 补删被中止轮失败", error);
+      });
     }
 
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);
@@ -407,29 +442,26 @@ export function useChatActions(deps: {
   // ── Chat turn and queue runner ──────────────────────────────────────────────
 
   const sendTurn = useCallback(async (sid: string, next: QueuedMessage, taskRef?: SpecTaskRefDto) => {
-    chat.setSending(true, sid);
-    chat.resetTurnState(sid);
-    chat.setLiveStatus(t("正在分解任务…"), sid);
-    chat.setHistory((h) => [
-      ...h,
-      {
-        role: "user",
-        content: next.text,
-        ...(next.attachments?.length ? { attachments: next.attachments } : {}),
-      },
-    ], sid);
-    applyProvisionalTitleIfNeeded(sid, next.text);
+    const previousUser = lastUserTurn(useChatStore.getState().bySession[sid]?.history ?? []);
+    const optimisticUser: ChatTurnDto = {
+      role: "user",
+      content: next.text,
+      ...(next.attachments?.length ? { attachments: next.attachments } : {}),
+    };
+    if (!taskRef) startChatRun(sid, "send");
+    else chat.setSending(true, sid);
     try {
-      // A spec batch checks Stop before starting the turn. Invoke its IPC in
-      // the same tick so Stop cannot land before the backend sees the request.
-      if (!taskRef) await new Promise((r) => setTimeout(r, 0));
+      chat.resetTurnState(sid);
+      chat.setLiveStatus(t("正在分解任务…"), sid);
+      chat.setHistory((h) => [...h, optimisticUser], sid);
+      applyProvisionalTitleIfNeeded(sid, next.text);
       const res = taskRef
         ? await window.owncoder.sendChat(next.text, sid, next.attachments, taskRef)
         : await window.owncoder.sendChat(next.text, sid, next.attachments);
       if (getFocusSessionId() === sid) {
         void depsRef.current.refreshChanges(sid).catch(() => {});
       }
-      await applyChatResult(res, sid);
+      await applyChatResult(res, sid, previousUser, optimisticUser);
       if (getFocusSessionId() === sid) {
         void depsRef.current.refreshGit().catch(() => {});
       }
@@ -447,12 +479,11 @@ export function useChatActions(deps: {
     } catch (e) {
       if (!taskRef || !isStopRequested(sid)) showError(e, sid);
       else chat.setLiveStatus("", sid);
-      chat.clearPendingDelete(sid);
       return null;
     } finally {
-      if (!taskRef) chat.setSending(false, sid);
+      if (!taskRef) finishChatRun(sid);
     }
-  }, [applyChatResult, injectPlanNotification, showError]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyChatResult, finishChatRun, injectPlanNotification, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runQueue = useCallback(async (sid: string, oneOnly = false) => {
     if (isQueueRunning(sid) || isStopRequested(sid)) return;
@@ -470,7 +501,7 @@ export function useChatActions(deps: {
   }, [sendTurn]);
 
   const startQueue = useCallback((sid: string) => {
-    if (specActionsRunning.has(sid)) {
+    if (specActionsRunning.has(sid) || activeChatRuns.get(sid)?.kind === "regenerate") {
       deferredQueueStarts.add(sid);
       return;
     }
@@ -677,26 +708,19 @@ export function useChatActions(deps: {
     if (chat.isSessionSending(sid) || isQueueRunning(sid)) return;
     if (!currentSession.workspace) return;
     if (!currentSession.llmConfigured) { showError(t("未配置 LLM API Key"), sid); return; }
-    chat.setSending(true, sid);
-    chat.resetTurnState(sid);
-    // Same immediate-feedback rationale as runQueue(): show something the
-    // user can read while the IPC roundtrip + first stage event arrive.
-    chat.setLiveStatus(t("正在分解任务…"), sid);
-    chat.setErrorAlert(null, sid);
-    chat.setHistory((h) => {
-      let lastUser = -1;
-      for (let i = h.length - 1; i >= 0; i--) {
-        if (h[i]?.role === "user") { lastUser = i; break; }
-      }
-      return lastUser >= 0 ? h.slice(0, lastUser + 1) : h;
-    }, sid);
+    markQueueRunning(sid, true);
+    startChatRun(sid, "regenerate");
     try {
-      await new Promise((r) => setTimeout(r, 0));
+      chat.resetTurnState(sid);
+      chat.setLiveStatus(t("正在分解任务…"), sid);
+      chat.setHistory((h) => {
+        const user = lastUserTurn(h);
+        return user ? h.slice(0, h.lastIndexOf(user) + 1) : h;
+      }, sid);
       const res = await window.owncoder.regenerateChat(sid);
       // Kick off refreshChanges IMMEDIATELY — same pattern as runQueue.
       depsRef.current.refreshChanges(sid).catch(() => {});
       await applyChatResult(res, sid);
-      chat.setSending(false, sid);
       depsRef.current.refreshGit().catch(() => {});
       // 同 runQueue：后端已有同路径计划标记时不再注入前端通知，避免双卡片。
       if (
@@ -709,10 +733,12 @@ export function useChatActions(deps: {
       }
     } catch (e) {
       showError(e, sid);
-      chat.setSending(false, sid);
+    } finally {
+      finishChatRun(sid);
+      markQueueRunning(sid, false);
+      if (deferredQueueStarts.delete(sid) && !isStopRequested(sid)) void runQueue(sid);
     }
-    // Same as runQueue: do NOT reset here; sealAllStreaming() already ran.
-  }, [applyChatResult, injectPlanNotification, showError]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyChatResult, finishChatRun, injectPlanNotification, runQueue, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Plan actions ──────────────────────────────────────────────────────────
 
@@ -822,8 +848,8 @@ export function useChatActions(deps: {
 
     const { path, version } = document;
     const attempted = new Set<string>();
-    // Keep Stop available during setup and between turns, not just during IPC.
-    chat.setSending(true, sid);
+    // 准备阶段和任务之间也允许停止整个批次。
+    startChatRun(sid, "spec");
     try {
       const initial = await window.owncoder.getSpecTaskDocument(path, sid);
       if (isStopRequested(sid) || initial?.path !== path || initial.version !== version) return;
@@ -865,16 +891,12 @@ export function useChatActions(deps: {
     } catch (e) {
       if (!isStopRequested(sid)) showError(e, sid);
     } finally {
-      if (isStopRequested(sid)) {
-        chat.setLiveStatus("", sid);
-        chat.clearPendingDelete(sid);
-      }
-      // Running a spec task does not opt in to resuming paused chat messages.
+      // 执行 Spec 任务不自动恢复此前暂停的普通消息。
       if (queueWasPaused && !deferredQueueStarts.has(sid)) requestStop(sid);
-      chat.setSending(false, sid);
+      finishChatRun(sid);
       finishSpecAction(sid);
     }
-  }, [finishSpecAction, sendTurn, showError]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [finishChatRun, finishSpecAction, sendTurn, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onUpdateTask = useCallback(async (
     taskId: string,
@@ -1015,6 +1037,7 @@ export function useChatActions(deps: {
   return {
     onSend,
     onRegenerate,
+    onCancel,
     onApprovePlan,
     onExecutePlan,
     onExecuteSpecTasks,

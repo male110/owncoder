@@ -1,14 +1,19 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BUILTIN_WORKFLOW } from "@owncoder/settings";
-import { beginTurn, closeConversationStore } from "./conversation-store.ts";
-import { runAgentLoop } from "./harness/loop.ts";
+import { chatCompletion } from "@owncoder/llm";
+import { BUILTIN_WORKFLOW, type ModelRef } from "@owncoder/settings";
+import { beginTurn, closeConversationStore, loadTurn } from "./conversation-store.ts";
+import { runAgentLoop, type AgentLoopOpts } from "./harness/loop.ts";
+import { readActiveMeta, savePlannerPlan, writeActiveMeta, type ActivePlanMeta, type TaskItem } from "./plans.ts";
+import { PROJECT_INFORMATION_FILE } from "./project-information.ts";
 import { createSessionRuntime } from "./session-runtime.ts";
+import { keepAllChanges, keepChange, undoChange, type PlansHost } from "./session-plans.ts";
 import { executeAgentTurn, INTERRUPT_MARKER_SOURCE, INTERRUPT_MARKER_TEXT, type AgentTurnContext } from "./turn-execution.ts";
 
 vi.mock("./harness/loop.ts", () => ({ runAgentLoop: vi.fn() }));
+vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletion: vi.fn() }));
 
 const sid = "abort-session";
 let root: string;
@@ -23,16 +28,22 @@ afterEach(async () => {
 });
 
 /** 与 spec-task-turns.test.ts 同款的最小 AgentTurnContext（无 taskRef）。 */
-async function runTurn(abort: boolean) {
+async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: (options: AgentLoopOpts) => Promise<void>, activePlanPath?: string) {
   const runtime = createSessionRuntime(sid, "agent");
+  if (activePlanPath) runtime.activePlanPath = activePlanPath;
   const turnId = "turn-abort-1";
   const user = { role: "user" as const, content: "写一个长文件", turnId };
   await beginTurn(root, sid, user, turnId);
   runtime.history.push(user);
   const abortController = new AbortController();
-  if (abort) abortController.abort();
-  vi.mocked(runAgentLoop).mockImplementationOnce(async () => {
-    throw new Error("aborted mid-flight");
+  if (abort === "before") abortController.abort();
+  vi.mocked(runAgentLoop).mockImplementationOnce(async (options) => {
+    await inspectLoopOptions?.(options);
+    if (abort === "during") {
+      options.onEvent?.({ type: "assistant_delta", text: "已收到的部分回复" });
+      abortController.abort();
+    }
+    throw new Error("代理执行失败");
   });
   const ctx: AgentTurnContext = {
     sessionId: sid,
@@ -47,13 +58,83 @@ async function runTurn(abort: boolean) {
     onEvent: vi.fn(),
     enqueueActivePlanUpdate: <T>(work: () => Promise<T>) => work(),
   } as unknown as AgentTurnContext;
-  await expect(executeAgentTurn(ctx)).rejects.toThrow("aborted mid-flight");
+  if (abort) {
+    await expect(executeAgentTurn(ctx)).rejects.toMatchObject({ name: "AbortError" });
+    expect(runAgentLoop).toHaveBeenCalledTimes(abort === "before" ? 0 : 1);
+    expect(await loadTurn(root, sid, turnId)).toMatchObject({ status: "cancelled" });
+  } else {
+    await expect(executeAgentTurn(ctx)).rejects.toThrow("代理执行失败");
+  }
   return runtime;
 }
 
+it.each(["approved", "completed"] as const)("任务回写只接受本轮采用的仍活动计划：%s", async (status) => {
+  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
+  const oldTask: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2,
+    status: status === "completed" ? "completed" : "pending" };
+  const meta: ActivePlanMeta = { path: saved.path, sessionId: sid, approvedAt: saved.createdAt, status,
+    tasks: [oldTask], currentTaskId: status === "completed" ? null : oldTask.id };
+  await writeActiveMeta(root, meta, sid);
+
+  await runTurn(false, async ({ activePlan, activeTasks, onTaskUpdate }) => {
+    expect(activePlan?.path).toBe(status === "approved" ? saved.path : undefined);
+    expect(activeTasks?.[0]?.id).toBe(status === "approved" ? oldTask.id : undefined);
+    const unrelated = [{ ...oldTask, id: "billing", status: "completed" as const }];
+    await onTaskUpdate!(unrelated, null);
+    await onTaskUpdate!(unrelated, null, `${saved.path}-other`);
+    if (status === "completed") await onTaskUpdate!(unrelated, null, saved.path);
+    expect(await readActiveMeta(root, sid)).toMatchObject(meta);
+
+    if (status === "approved") {
+      const mutable: TaskItem[] = [{ ...oldTask, status: "in_progress" }];
+      const writing = onTaskUpdate!(mutable, oldTask.id, saved.path);
+      mutable[0]!.status = "failed";
+      await writing;
+      expect(await readActiveMeta(root, sid)).toMatchObject({ status: "executing", tasks: [{ id: oldTask.id, status: "in_progress" }] });
+    }
+  }, saved.path);
+});
+
+it.each(["completed", "failed"] as const)("归档前按同一路径复核磁盘任务快照：%s", async (status) => {
+  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
+  const task: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2, status: "pending" };
+  await writeActiveMeta(root, { path: saved.path, sessionId: sid, approvedAt: saved.createdAt, status: "approved", tasks: [task], currentTaskId: task.id }, sid);
+  const runtime = createSessionRuntime(sid, "agent");
+  runtime.activePlanPath = saved.path;
+  const turnId = "turn-plan-completion";
+  const user = { role: "user" as const, content: "开始执行", turnId };
+  await beginTurn(root, sid, user, turnId);
+  const ctx = {
+    sessionId: sid, text: user.content, turnId, runtime, workspaceRoot: root, workflow: BUILTIN_WORKFLOW,
+    checkpointEnabled: false, attachments: [], abortController: new AbortController(),
+    enqueueActivePlanUpdate: <T>(work: () => Promise<T>) => work(),
+  } as unknown as AgentTurnContext;
+  vi.mocked(runAgentLoop).mockImplementationOnce(async ({ onTaskUpdate }) => {
+    await onTaskUpdate!([{ ...task, status }], null, saved.path);
+    return { history: [user], assistantText: "本轮结束", completedPlanPath: saved.path };
+  });
+  if (status === "completed") await executeAgentTurn(ctx);
+  else await expect(executeAgentTurn(ctx)).rejects.toThrow("活动计划任务未全部成功");
+  expect(await readActiveMeta(root, sid)).toMatchObject({ path: saved.path,
+    status: status === "completed" ? "completed" : "executing", tasks: [{ id: task.id, status }], currentTaskId: null });
+});
+
+it("将本轮工作区绑定的惰性资料快照传入代理循环", async () => {
+  await runTurn(false, async ({ workspaceRoot, loadProjectInformationSnapshot, draftProjectInformation }) => {
+    expect(workspaceRoot).toBe(root);
+    expect(draftProjectInformation).toBeTypeOf("function");
+    const target = join(root, PROJECT_INFORMATION_FILE);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 本轮长期资料\n");
+    const current = loadProjectInformationSnapshot!();
+    expect(await current).toMatchObject({ status: "available", text: expect.stringContaining("本轮长期资料") });
+    expect(loadProjectInformationSnapshot!()).toBe(current);
+  });
+});
+
 describe("用户手动中断的中断标记", () => {
   it("中止时向历史追加合成 user 标记（对 LLM 可见、带 source 与 turnId）", async () => {
-    const runtime = await runTurn(true);
+    const runtime = await runTurn("before");
     const tail = runtime.history[runtime.history.length - 1]!;
     expect(tail.role).toBe("user");
     expect(tail.content).toBe(INTERRUPT_MARKER_TEXT);
@@ -67,6 +148,12 @@ describe("用户手动中断的中断标记", () => {
     expect(assistant.content).toContain("[用户已中止]");
   });
 
+  it("执行中取消会保留已收到的回复，并将普通异常归一为 AbortError", async () => {
+    const runtime = await runTurn("during");
+    expect(runtime.history.at(-2)?.content).toContain("已收到的部分回复");
+    expect(runtime.history.at(-1)?.content).toBe(INTERRUPT_MARKER_TEXT);
+  });
+
   it("非用户中止（普通失败）不产生中断标记", async () => {
     const runtime = await runTurn(false);
     const tail = runtime.history[runtime.history.length - 1]!;
@@ -74,4 +161,82 @@ describe("用户手动中断的中断标记", () => {
     expect(tail.content).toContain("[执行失败:");
     expect(runtime.history.some((turn) => turn.metadata?.source === INTERRUPT_MARKER_SOURCE)).toBe(false);
   });
+});
+
+async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
+  const runtime = createSessionRuntime(sid, "agent");
+  const turnId = "turn-maintenance";
+  const user = { role: "user" as const, content: "新增账目入口", turnId };
+  await beginTurn(root, sid, user, turnId);
+  const file = join(root, PROJECT_INFORMATION_FILE);
+  const seed = "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 目标：离线账本\n";
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, seed);
+  const events: string[] = [];
+  let answer: (() => void) | undefined;
+  const askUser = vi.fn<NonNullable<AgentTurnContext["askUser"]>>((request) => new Promise((resolve) => {
+    events.push("ask");
+    answer = () => resolve(request.options[0]!.value);
+  }));
+  vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
+    updates: [{ directory: "", locations: ["ledger.ts", "account.ts"] }],
+  }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
+  vi.mocked(runAgentLoop).mockImplementationOnce(async (opts) => {
+    for (const path of ["ledger.ts", "account.ts"]) {
+      opts.fileSnapshots?.push({ path, existed: false });
+      opts.touchedPaths?.push(path);
+      await opts.projectInformationChanges!.before(path);
+      await writeFile(join(root, path), "export {};\n");
+      opts.projectInformationChanges!.after(path, "export {};\n");
+    }
+    opts.onProjectInformationMaintenanceReady?.({} as ModelRef, opts.userMessage);
+    return { history: [user, { role: "assistant", content: "已完成", turnId }], assistantText: "已完成", presentChanges: review };
+  });
+  const ctx = {
+    sessionId: sid, text: user.content, turnId, runtime, workspaceRoot: root, workflow: BUILTIN_WORKFLOW, checkpointEnabled,
+    attachments: [], abortController: new AbortController(), askUser,
+    onEvent: (event: Parameters<NonNullable<AgentTurnContext["onEvent"]>>[0]) => events.push(event.type),
+  } as unknown as AgentTurnContext;
+  await executeAgentTurn(ctx);
+  const host = {
+    workspaceRoot: () => root, sessionWorkspaceRoot: () => root, rtOpt: () => runtime,
+    persist: async () => {}, index: { invalidate: vi.fn() },
+  } as unknown as PlansHost;
+  return { runtime, host, file, seed, events, askUser, confirm: () => answer?.() };
+}
+
+it("自动保留时先交付回合，不等待资料确认，也不依赖检查点开关", async () => {
+  const { runtime, file, seed, events, askUser, confirm } = await runModifiedTurn(false, false);
+  expect(runtime.lastCheckpointId).toBeNull();
+  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
+  expect(events.indexOf("turn_complete")).toBeLessThan(events.indexOf("ask"));
+  await expect(readFile(file, "utf8")).resolves.toBe(seed);
+  confirm();
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
+});
+
+it("人工保留全部后才起草，重复保留不会重复请求", async () => {
+  const { host, file, askUser, confirm } = await runModifiedTurn(true);
+  expect(chatCompletion).not.toHaveBeenCalled();
+  await keepAllChanges(host, sid);
+  await keepAllChanges(host, sid);
+  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
+  confirm();
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：account.ts"));
+});
+
+it("人工审阅先保留一项、再撤销另一项，只用最终保留的证据", async () => {
+  const { host, file, askUser, confirm } = await runModifiedTurn(true);
+  vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
+    updates: [{ directory: "", locations: ["ledger.ts"] }],
+  }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
+  await keepChange(host, "ledger.ts", sid);
+  expect(chatCompletion).not.toHaveBeenCalled();
+  await undoChange(host, "account.ts", sid);
+  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
+  const input = vi.mocked(chatCompletion).mock.calls[0]![1][1]?.content;
+  expect(input).toContain("ledger.ts");
+  expect(input).not.toContain("account.ts");
+  confirm();
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
 });

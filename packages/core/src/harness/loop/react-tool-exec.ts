@@ -72,6 +72,8 @@ function recordSameFileCapSkippedCall(ctx: ReActLoopContext, call: ParsedToolCal
   ctx.opts.onEvent?.({ type: "tool_end", id, name: call.name, ok: true, skipped: true, output });
 }
 
+const STOPPED_TOOL_RESULT = { ok: false, output: "操作已停止" };
+
 /** 单轮工具执行的临时状态（替代原循环体内的闭包变量）。 */
 interface ToolExecIterationState {
   askUserExecutedInBatch: boolean;
@@ -100,7 +102,9 @@ async function runOne(
   calls: ParsedToolCall[],
   openaiCalls: ToolCall[],
   ti: number,
-): Promise<{ call: ParsedToolCall; id: string; result: Awaited<ReturnType<typeof executeTool>> }> {
+): Promise<{ call: ParsedToolCall; id: string; result: Awaited<ReturnType<typeof executeTool>> } | undefined> {
+  const signal = ctx.opts.signal ?? ctx.toolCtx.signal;
+  if (signal?.aborted) return;
   const call = calls[ti]!;
   const id = openaiCalls[ti]!.id;
   const toolSpanId = ctx.tracer.startSpan(`tool_${call.name}`, "tool_call", {
@@ -108,11 +112,21 @@ async function runOne(
     iteration: i,
   });
   ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
+  const invoke = async () => {
+    try {
+      return await executeTool({ ...ctx.toolCtx, signal }, { ...call, id });
+    } catch (error) {
+      if (signal?.aborted) return STOPPED_TOOL_RESULT;
+      throw error;
+    }
+  };
   let result: Awaited<ReturnType<typeof executeTool>>;
   // 硬拦截：ReAct 执行阶段禁止派发 Planner 子代理（不能只靠提示词软约束）。
   // Planner 的唯一合法派发入口是任务分解阶段的 runAgentPlanner（planner.ts → executeTool），
   // 不经过本执行路径；此处拒绝产生工具级错误交回 LLM 纠错，不打断循环。
-  if (call.name === SPEC_TASK_OUTCOME_TOOL) {
+  if (signal?.aborted) {
+    result = STOPPED_TOOL_RESULT;
+  } else if (call.name === SPEC_TASK_OUTCOME_TOOL) {
     const report = ctx.opts.singleSpecTask && ctx.currentTask?.id === ctx.opts.currentTaskId
       ? parseSpecTaskSubmission(call.rawArguments) : undefined;
     if (report) {
@@ -136,12 +150,15 @@ async function runOne(
       };
     } else {
       exec.askUserExecutedInBatch = true;
-      result = await executeTool({ ...ctx.toolCtx, signal: ctx.opts.signal ?? ctx.toolCtx.signal }, { ...call, id });
+      result = await invoke();
     }
   } else {
-    result = await executeTool({ ...ctx.toolCtx, signal: ctx.opts.signal ?? ctx.toolCtx.signal }, { ...call, id });
+    result = await invoke();
   }
-  if (!result.ok) {
+  const aborted = signal?.aborted;
+  if (aborted) {
+    result = STOPPED_TOOL_RESULT;
+  } else if (!result.ok) {
     const recovery = classifyRecoveryError(result.output);
 
     ctx.opts.onEvent?.({
@@ -164,7 +181,11 @@ async function runOne(
     // 工具失败（含权限/用户决策类、整文件超限等）已写入 tool result，
     // 一律交回 LLM 自行纠错或改路径，不得因此打断 react 循环。
   }
-  ctx.tracer.endSpan(toolSpanId, result.ok ? "ok" : "error");
+  if (aborted) {
+    ctx.tracer.endSpan(toolSpanId, "unset", { aborted: true });
+  } else {
+    ctx.tracer.endSpan(toolSpanId, result.ok ? "ok" : "error");
+  }
   ctx.opts.onEvent?.({
     type: "tool_end",
     id,
@@ -195,7 +216,9 @@ function recordResult(
   };
   ctx.messages.push(toolMessage);
 
-  const historySummary = summarizeToolResultForHistory(r.call, r.result);
+  const historySummary = r.result === STOPPED_TOOL_RESULT
+    ? r.result.output
+    : summarizeToolResultForHistory(r.call, r.result);
   ctx.history.push({
     role: "tool",
     id: r.id,
@@ -204,6 +227,8 @@ function recordResult(
     // 任务结束后界面改用 history，必须保留与 tool_start 同一调用的参数。
     toolArgs: r.call.arguments,
   });
+  // 取消时只保留已启动工具的历史，不再用结果推进循环或工作流。
+  if ((ctx.opts.signal ?? ctx.toolCtx.signal)?.aborted) return;
   ctx.memory.addToolOutput(r.call.name, historySummary);
 
   if (r.result.ok && READ_INVALIDATING_TOOLS.has(r.call.name)) {
@@ -381,14 +406,16 @@ export async function executeIterationTools(
   finishReason: string | null,
   responseUsage: NormalizedUsage,
 ): Promise<ToolExecutionOutcome> {
-  // 本轮执行了工具：若下一轮模型只输出纯文本，nudge 才有依据。
-  ctx.prevIterHadToolCalls = true;
+  const signal = ctx.opts.signal ?? ctx.toolCtx.signal;
   const openaiCalls: ToolCall[] = calls.map((c, idx) => ({
     id: c.id || `call_${ctx.stageId}_${i}_${idx}`,
     type: "function" as const,
     function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
   }));
+  if (signal?.aborted) return { executedToolResults: [], openaiCalls, nextTi: 0 };
 
+  // 本轮执行了工具：若下一轮模型只输出纯文本，nudge 才有依据。
+  ctx.prevIterHadToolCalls = true;
   ctx.totalToolCalls += calls.length;
   applyRunEvent(ctx, {
     type: "tool_completed",
@@ -516,7 +543,7 @@ export async function executeIterationTools(
   let skippedReadonlyCap = false;
   let ti = 0;
   while (ti < calls.length) {
-    if (ctx.handoffRequested || ctx.submittedToolName || ctx.specTaskReport) break;
+    if (signal?.aborted || ctx.handoffRequested || ctx.submittedToolName || ctx.specTaskReport) break;
     // 连续只读硬上限：maxConsecutiveReadonlyIters <= 0 表示「不限制」（默认）。
     // 只有显式配置正整数时才机械拦截，避免把正常的多轮证据收集误判为失控。
     if (
@@ -558,16 +585,24 @@ export async function executeIterationTools(
         ti++;
       }
       if (batch.length === 1) {
-        recordResult(ctx, exec, await runOne(ctx, exec, i, calls, openaiCalls, batch[0]!));
+        const result = await runOne(ctx, exec, i, calls, openaiCalls, batch[0]!);
+        if (result) recordResult(ctx, exec, result);
       } else {
-        const results = await Promise.all(batch.map((idx) => runOne(ctx, exec, i, calls, openaiCalls, idx)));
-        for (const r of results) recordResult(ctx, exec, r);
+        const results = await Promise.allSettled(batch.map((idx) => runOne(ctx, exec, i, calls, openaiCalls, idx)));
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed && !signal?.aborted) throw failed.reason;
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value) recordResult(ctx, exec, result.value);
+        }
       }
     } else {
-      recordResult(ctx, exec, await runOne(ctx, exec, i, calls, openaiCalls, ti));
+      const result = await runOne(ctx, exec, i, calls, openaiCalls, ti);
+      if (result) recordResult(ctx, exec, result);
       ti++;
     }
   }
+
+  if (signal?.aborted) return { executedToolResults: exec.executedToolResults, openaiCalls, nextTi: ti };
 
   if (skippedExploration) {
     ctx.messages.push({

@@ -91,7 +91,10 @@ export interface AskUserRequestDto {
   placeholder?: string;
   /** Owning chat session id; null when unknown. */
   sessionId: string | null;
+  afterTurn?: boolean;
 }
+
+export type AskUserEventDto = AskUserRequestDto | { requestId: string; sessionId: string | null; dismissed: true };
 
 /** MessagePart - 结构化消息部件 DTO（镜像后端类型） */
 export type MessagePartDto =
@@ -565,7 +568,7 @@ export interface DesktopApi {
   readRule: (name: string) => Promise<string>;
   writeRule: (name: string, content: string) => Promise<RuleFileDto>;
   deleteRule: (name: string) => Promise<boolean>;
-  getCombinedRules: () => Promise<string>;
+
   restoreProjectContext: () => Promise<{ rules: number; memories: number }>;
   listSkills: () => Promise<SkillSummaryDto[]>;
   readSkill: (name: string) => Promise<SkillDetailDto>;
@@ -655,6 +658,7 @@ export interface DesktopApi {
     | {
         ok: false;
         error: string;
+        aborted?: boolean;
         history: ChatTurnDto[];
         sessionId: string | null;
         sessionTitle: string | null;
@@ -665,7 +669,7 @@ export interface DesktopApi {
   onDangerousCommandRequest: (handler: (request: DangerousCommandRequestDto) => void) => () => void;
   /** Return the user's answer (selected option value or free text; empty = cancelled) for an ask_user prompt. */
   respondAskUser: (requestId: string, answer: string) => void;
-  onAskUserRequest: (handler: (request: AskUserRequestDto) => void) => () => void;
+  onAskUserRequest: (handler: (request: AskUserEventDto) => void) => () => void;
   onWorkspaceRestored: (
     handler: (ev: { root: string; name: string; sessionRestored: boolean }) => void,
   ) => () => void;
@@ -758,7 +762,7 @@ const api: DesktopApi = {
   readRule: (name) => ipcRenderer.invoke("rules:read", name),
   writeRule: (name, content) => ipcRenderer.invoke("rules:write", name, content),
   deleteRule: (name) => ipcRenderer.invoke("rules:delete", name),
-  getCombinedRules: () => ipcRenderer.invoke("rules:combined"),
+
   restoreProjectContext: () => ipcRenderer.invoke("project:restoreContext"),
   listSkills: () => ipcRenderer.invoke("skills:list"),
   readSkill: (name) => ipcRenderer.invoke("skills:read", name),
@@ -851,7 +855,7 @@ const api: DesktopApi = {
     ipcRenderer.send("ask:response", requestId, answer);
   },
   onAskUserRequest: (handler) => {
-    const listener = (_: Electron.IpcRendererEvent, request: AskUserRequestDto) => handler(request);
+    const listener = (_: Electron.IpcRendererEvent, request: AskUserEventDto) => handler(request);
     ipcRenderer.on("ask:request", listener);
     return () => ipcRenderer.removeListener("ask:request", listener);
   },

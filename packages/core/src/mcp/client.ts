@@ -28,7 +28,7 @@ type JsonRpcId = number;
 
 interface Pending {
   resolve: (v: unknown) => void;
-  reject: (e: Error) => void;
+  reject: (e: unknown) => void;
 }
 
 export class McpStdioClient {
@@ -36,7 +36,7 @@ export class McpStdioClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private buf = "";
   private nextId = 1;
-  private pending = new Map<JsonRpcId, Pending>();
+  private pending = new Map<JsonRpcId, Pending>(); // 请求 ID → 各请求的结清回调
   private tools: McpToolDef[] = [];
   private ready = false;
 
@@ -68,13 +68,19 @@ export class McpStdioClient {
     this.proc.stderr.on("data", () => {
       /* ignore noisy stderr */
     });
+    const proc = this.proc;
+    proc.stdin.on("error", (error) => {
+      if (this.proc !== proc) return;
+      this.ready = false;
+      for (const pending of this.pending.values()) pending.reject(error);
+    });
     this.proc.on("exit", () => {
       this.ready = false;
       this.proc = null;
       for (const [, p] of this.pending) {
         p.reject(new Error(`MCP server exited: ${this.config.id}`));
       }
-      this.pending.clear();
+
     });
 
     await this.request("initialize", {
@@ -114,14 +120,15 @@ export class McpStdioClient {
     return this.tools;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
     const result = (await this.request("tools/call", {
       name,
       arguments: args,
-    })) as {
+    }, signal)) as {
       content?: Array<{ type?: string; text?: string }>;
       isError?: boolean;
     };
+    signal?.throwIfAborted();
     const texts = (result.content ?? [])
       .filter((c) => c.type === "text" || c.text)
       .map((c) => c.text ?? "")
@@ -136,17 +143,37 @@ export class McpStdioClient {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.write({ jsonrpc: "2.0", id, method, params });
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`MCP timeout: ${method}`));
+      const cleanup = () => {
+        if (!this.pending.delete(id)) return false;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const pending: Pending = {
+        resolve: (value) => { if (cleanup()) resolve(value); },
+        reject: (error) => { if (cleanup()) reject(error); },
+      };
+      const onAbort = () => {
+        if (!signal || !this.pending.has(id)) return;
+        pending.reject(signal.reason);
+        try {
+          this.notify("notifications/cancelled", { requestId: id });
+        } catch {
+          // 连接可能已关闭；通知失败不改变本地取消结果。
         }
-      }, 30_000);
+      };
+      const timer = setTimeout(() => pending.reject(new Error(`MCP timeout: ${method}`)), 30_000);
+      this.pending.set(id, pending);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        this.write({ jsonrpc: "2.0", id, method, params });
+      } catch (error) {
+        pending.reject(error);
+      }
     });
   }
 
@@ -197,12 +224,9 @@ export class McpStdioClient {
     } catch {
       return;
     }
-    if (msg.id !== undefined && this.pending.has(msg.id)) {
-      const p = this.pending.get(msg.id)!;
-      this.pending.delete(msg.id);
-      if (msg.error) p.reject(new Error(msg.error.message || "MCP error"));
-      else p.resolve(msg.result);
-    }
+    const pending = msg.id === undefined ? undefined : this.pending.get(msg.id);
+    if (msg.error) pending?.reject(new Error(msg.error.message || "MCP error"));
+    else pending?.resolve(msg.result);
   }
 }
 
@@ -244,7 +268,8 @@ export class McpManager {
     return out;
   }
 
-  async call(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
+  async call(qualifiedName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const m = /^mcp__([^_]+)__(.+)$/.exec(qualifiedName) || /^mcp__([^_]+)_(.+)$/.exec(qualifiedName);
     // Format: mcp__{serverId}__{toolName} — serverId may contain underscores; use split after mcp__
     const rest = qualifiedName.startsWith("mcp__") ? qualifiedName.slice(5) : "";
@@ -255,7 +280,7 @@ export class McpManager {
     void m;
     const client = this.clients.get(serverId);
     if (!client?.isReady) throw new Error(`MCP server not ready: ${serverId}`);
-    return client.callTool(toolName, args);
+    return client.callTool(toolName, args, signal);
   }
 
   async stopAll(): Promise<void> {

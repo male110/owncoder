@@ -12,6 +12,8 @@ import type { ThinkingEffort } from "@owncoder/llm";
 import type { AgentLoopOpts } from "../types.ts";
 import type { SchedulerState, StageHandler, StageHandlerContext } from "./types.ts";
 import { requireAgentPlanApproval } from "./planner.ts";
+import { allPlanTasksCompleted } from "../../../plans.ts";
+import { READ_CHILD_PROJECT_INFORMATION_TOOL, READ_CHILD_PROJECT_INFORMATION_TOOL_DEF } from "../../enhanced-tools/read-tools.ts";
 
 export function resolveReactThinkingEffort(opts: Pick<AgentLoopOpts, "workflow">): ThinkingEffort | undefined {
   if (!opts.workflow.harness.separateStageModels) {
@@ -91,14 +93,32 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     };
   }
 
+  const planPath = opts.mode === "agent" && !opts.singleSpecTask && !opts.readOnly && node.type === "execute_tools"
+    ? enrichedOpts.activePlan?.path : undefined;
+  let completedTasks: typeof enrichedOpts.activeTasks;
+  if (planPath) {
+    const onTaskUpdate = enrichedOpts.onTaskUpdate;
+    let startedPlanTask = false;
+    enrichedOpts = { ...enrichedOpts, onTaskUpdate: async (tasks, nextId) => {
+      startedPlanTask ||= tasks.some((task) => task.status === "in_progress");
+      const snapshot = startedPlanTask && allPlanTasksCompleted(tasks) ? structuredClone(tasks) : undefined;
+      await onTaskUpdate?.(tasks, nextId, planPath);
+      completedTasks = snapshot;
+    } };
+  }
+
+  const canReadChildInformation = !!toolCtx.visibleProjectInformationIndex?.length
+    && (!opts.allowedTools?.length || opts.allowedTools.includes(READ_CHILD_PROJECT_INFORMATION_TOOL));
   const reactThinkingEffort = resolveReactThinkingEffort(opts);
   const reactResult = await resolveLoopStrategy(loopParams.loopStrategy).run({
     opts: enrichedOpts,
     model: stageModel,
     messages,
     history,
-    toolsFinal,
-    toolCtx,
+    toolsFinal: canReadChildInformation ? [...toolsFinal, READ_CHILD_PROJECT_INFORMATION_TOOL_DEF] : toolsFinal,
+    toolCtx: canReadChildInformation && toolCtx.availableTools
+      ? { ...toolCtx, availableTools: new Set([...toolCtx.availableTools, READ_CHILD_PROJECT_INFORMATION_TOOL]) }
+      : toolCtx,
     maxIter,
     stageId: node.id,
     reasoningTrace,
@@ -120,6 +140,10 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     thinking: reactThinkingEffort ? { effort: reactThinkingEffort } : undefined,
   });
 
+  if (planPath) {
+    state.executedPlan = reactResult.taskRunState?.phase === "completed" && completedTasks
+      ? { path: planPath, tasks: completedTasks } : undefined;
+  }
   tracer.endSpan(loopSpanId, reactResult.aborted ? "error" : "ok");
   state.lastAssistant = reactResult.lastAssistant;
   state.correctionCount = reactResult.correctionCount;

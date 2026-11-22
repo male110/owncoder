@@ -26,7 +26,7 @@ const { applySearchReplace } = await import(dist("core", "harness/tools/search-r
 const { isPlanPath, writePlanFile } = await import(dist("core", "plans.js"));
 const { compactHistory } = await import(dist("core", "history-compact.js"));
 const { looksDangerous } = await import(dist("core", "harness/terminal.js"));
-const { writeRule, loadCombinedRules, listRules } = await import(dist("core", "rules.js"));
+const { writeRule, listRules } = await import(dist("core", "rules.js"));
 const { createSessionFile, saveSessionById, loadSessionById } = await import(
   dist("core", "session-store.js")
 );
@@ -295,13 +295,10 @@ console.log("— project rules —");
     await writeRule(dir, "testing.md", "# Test\nRun pnpm test.\n");
     const listed = await listRules(dir);
     assert.equal(listed.length, 2);
-    const combined = await loadCombinedRules(dir);
-    assert.ok(combined.includes("TypeScript"));
-    assert.ok(combined.includes("pnpm test"));
-
     const s = cs();
     await s.openWorkspace(dir, "rules");
-    assert.ok(s.getProjectRulesText().includes("TypeScript"));
+    assert.match(await s.readRule("00-style.md"), /TypeScript/);
+    assert.match(await s.readRule("testing.md"), /pnpm test/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

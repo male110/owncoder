@@ -519,6 +519,7 @@ export async function toolAskUser(
   allowFreeText: boolean,
   placeholder: string,
 ): Promise<ToolResult> {
+  ctx.signal?.throwIfAborted();
   if (!question.trim()) return fail("question required: state what you need the user to decide");
   if (!ctx.askUser) return fail("ask_user is not available in this context; state the question in your reply instead");
   const fingerprint = normalizeAskUserQuestion(question);
@@ -541,11 +542,14 @@ export async function toolAskUser(
       options: cleanOptions,
       allowFreeText: freeTextEnabled,
       placeholder: placeholder || (freeTextEnabled && cleanOptions.length > 0 ? "或输入自定义回答…" : undefined),
+      signal: ctx.signal,
     });
+    ctx.signal?.throwIfAborted();
     const normalized = answer && answer.trim() ? answer.trim() : "(用户未提供回答)";
     ctx.askUserTurnCache?.set(fingerprint, normalized);
     return ok(normalized);
   } catch (e) {
+    ctx.signal?.throwIfAborted();
     return fail(e instanceof Error ? e.message : String(e));
   }
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
@@ -52,6 +52,44 @@ test("bash file redaction uses the same output for model results and terminal ev
     assert.ok(!completed.stdout?.includes("hunter2"));
     assert.ok(!completed.stdout?.includes("alice@example.com"));
     assert.ok(result.output.includes(`stdout:\n${completed.stdout}`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bash: 等待危险命令确认期间取消，迟到的批准不会启动命令", async () => {
+  const root = await mkdtemp(join(tmpdir(), "owncoder-bash-cancel-"));
+  const controller = new AbortController();
+  const terminal: TerminalEntry[] = [];
+  try {
+    let approve!: (allowed: boolean) => void;
+    const confirmation = new Promise<boolean>((resolve) => { approve = resolve; });
+    const ctx: ToolContext = {
+      workspaceRoot: root,
+      mode: "agent",
+      workflow: {
+        ...BUILTIN_WORKFLOW,
+        modes: {
+          ...BUILTIN_WORKFLOW.modes,
+          agent: { ...BUILTIN_WORKFLOW.modes.agent, autoApproveBash: false, dangerousBashConfirm: true },
+        },
+      },
+      index: stubIndex(),
+      readSet: new Set(),
+      maxOutputChars: 24_000,
+      bashMaxChars: 10_000,
+      onTerminal: (entry) => terminal.push(entry),
+      signal: controller.signal,
+      confirmDangerousBash: () => confirmation,
+    };
+
+    const execution = toolBash(ctx, "echo marker > should-not-exist.txt");
+    assert.deepEqual(terminal.map((entry) => entry.status), ["pending_confirm"]);
+    controller.abort();
+    approve(true);
+    await assert.rejects(execution, { name: "AbortError" });
+    assert.deepEqual(terminal.map((entry) => entry.status), ["pending_confirm", "denied"]);
+    assert.deepEqual(await readdir(root), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

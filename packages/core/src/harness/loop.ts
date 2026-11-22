@@ -17,7 +17,7 @@ import { allEnhancedTools } from "./enhanced-tools.ts";
 import { OS_LOCALE } from "./tools/shared.ts";
 import { BudgetLedger } from "./budget-ledger.ts";
 import { EvidenceStore } from "./evidence-store.ts";
-import { assertSessionArtifactPath, readPlanFile } from "../plans.ts";
+import { assertSessionArtifactPath, completePlannerPlan, readPlanFile } from "../plans.ts";
 import { publicPhaseRel, readFeatureState } from "../specs.ts";
 import {
   isSpecDesignReview, isSpecRequirementsReview,
@@ -87,6 +87,7 @@ import { stampTurnEvent, type AgentLoopOpts, type AgentLoopResult, type TurnEven
 import { resolveMidStages, resolveStageModel } from "./loop/stages.ts";
 import { runPipelineScheduler, type SchedulerContext, type SchedulerState } from "./loop/pipeline-scheduler.ts";
 import { resumeAgentPlan } from "./loop/stage-handlers/planner.ts";
+import { prepareTurnProjectInformation } from "./loop/project-information-preflight.ts";
 import {
   selectedSpecTask, SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_OUTCOME_TOOL_DEF,
   SPEC_TASK_REPORT_REQUIRED, SPEC_TASK_WORKFLOW_TOOLS,
@@ -341,7 +342,8 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     currentFeature: opts.currentFeature,
     ...specReview,
     fileSnapshots: opts.fileSnapshots,
-    touchedPaths: opts.touchedPaths ?? (opts.singleSpecTask ? [] : undefined),
+    touchedPaths: opts.touchedPaths ?? (opts.singleSpecTask || opts.projectInformationChanges ? [] : undefined),
+    projectInformationChanges: opts.readOnly ? undefined : opts.projectInformationChanges,
     confirmDangerousBash: opts.confirmDangerousBash,
     autoApproveDangerousBash: opts.autoApproveDangerousBash,
     askUser: opts.askUser,
@@ -351,7 +353,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     onEvent: (ev) => opts.onEvent?.(ev as TurnEvent),
 
     mcp: opts.mcp,
-    projectRules: opts.projectRules,
+
     skills: opts.skills,
     llmApiKey: opts.llmApiKey,
     signal: opts.signal,
@@ -427,6 +429,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   const presentNode = presentNodes[presentNodes.length - 1];
 
 
+  let completedPlanPath: string | undefined;
   const finish = (assistantText: string): AgentLoopResult => {
     const autoKeep = presentNode?.params?.autoKeepChanges === true;
     updateTraceStats(reasoningTrace, estimateTokens(messages.map((m: ChatMessage) => m.content ?? "").join("")), 0, 0);
@@ -490,6 +493,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
     return {
       ...(specTaskOutcome && { specTaskOutcome }),
+      ...(completedPlanPath && { completedPlanPath }),
       history,
       assistantText,
       // 完整 LLM 消息转录：父循环为 Explore 子代理注册续接线程用。
@@ -503,7 +507,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       snapshotRef: state.snapshotRef ?? undefined,
       reasoningTrace,
       traceSummary,
-      taskRunState: state.taskRunState ?? opts.taskRunState ?? null,
+      taskRunState: state.taskRunState,
       successRejected: state.successRejected === true || state.postVerifyFailed === true,
       // 透传硬限制（迭代/工具调用/成本上限）终态，供 Explore 子智能体标注部分结果。
       blocked: state.blocked === true,
@@ -697,6 +701,15 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       state.blockedReason = "Single Spec task execution requires one selected runnable task, an Agent execution stage, and the outcome tools.";
       state.lastAssistant = state.blockedReason;
     }
+    if (!opts.signal?.aborted && !state.aborted && !state.blocked && !state.awaitingUserConfirmation) {
+      const canWrite = hasExecute && toolsFinal.some(({ function: { name } }) => name === "apply_patch" || name === "write_file" || name === "append_file");
+      await prepareTurnProjectInformation(schedulerCtx.opts, model, canWrite, {
+        requested: state.planRequested === true,
+        approved: state.planApproval === "approved" ? state.approvedAgentPlan : undefined,
+      });
+
+    }
+    if (opts.signal?.aborted) state.aborted = true;
     if (!state.aborted && !state.blocked && !state.awaitingUserConfirmation) {
       await runPipelineScheduler(midStages, schedulerCtx);
     }
@@ -717,6 +730,14 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         if (last?.role === "assistant") last.content = state.lastAssistant;
         opts.onEvent?.({ type: "assistant_delta", text: `\n\n${notice}` });
       }
+    }
+    const executedPlan = state.executedPlan;
+    if (executedPlan && !state.aborted && !opts.signal?.aborted && !state.blocked
+      && !state.awaitingUserConfirmation && !state.handoffRequested && !state.successRejected && !state.postVerifyFailed) {
+      if (state.planApproval === "approved" && state.plannerPlan?.path === executedPlan.path) {
+        await completePlannerPlan(opts.workspaceRoot, sessionId, state.plannerPlan, executedPlan.tasks);
+      }
+      completedPlanPath = executedPlan.path;
     }
     console.log(ts(`scheduler done`));
   } catch (stageError) {
@@ -845,6 +866,14 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   });
 
 
+  const ready = opts.onProjectInformationMaintenanceReady;
+  if (ready && !opts.readOnly && !opts.signal?.aborted && !state.blocked && !state.postVerifyFailed
+    && !state.awaitingUserConfirmation && !state.handoffRequested && !state.successRejected) {
+    const changes = await toolCtx.projectInformationChanges?.collect();
+    if (changes?.length && !opts.signal?.aborted) {
+      ready(model, (state.planApproval === "approved" ? state.approvedAgentPlan : undefined) ?? opts.userMessage);
+    }
+  }
   return finishWithRoundsPersist(state.lastAssistant);
 }
 

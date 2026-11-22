@@ -1,6 +1,8 @@
 import { type ParsedToolCall } from "./parser.ts";
 import { relative, resolve } from "node:path";
 import { assertSessionArtifactPath } from "../plans.ts";
+import { readChildProjectInformation } from "../project-information.ts";
+import { READ_CHILD_PROJECT_INFORMATION_TOOL } from "./enhanced-tools/read-tools.ts";
 import type { ToolContext, ToolResult } from "./tools/types.ts";
 import { redactSecrets, isRedactionEnabled } from "./redact.ts";
 import { bool, fail, num, ok, str } from "./tools/shared.ts";
@@ -121,51 +123,42 @@ export async function executeTool(ctx: ToolContext, call: ParsedToolCall): Promi
     } as TerminalEntry);
   }
 
+  let result: ToolResult;
   try {
+    ctx.signal?.throwIfAborted();
     const rawResult = await runTool(ctx, call);
-    // If the underlying operation completed just after cancellation, do not
-    // allow its result to drive another model iteration.
-    const result = ctx.signal?.aborted
-      ? fail("操作已停止")
-      : {
-          ...rawResult,
-          output: redactToolOutput(ctx, rawResult.output),
-        };
+    ctx.signal?.throwIfAborted();
     // 工具出口保留完整脱敏结果，供模型消息、事件和历史使用。
-    if (status && ctx.onTerminal) {
-      ctx.onTerminal({
-        id: termId,
-        command: status.command,
-        status: result.ok ? "ok" : "error",
-        stderr: result.ok ? undefined : result.output.slice(0, 4000),
-        at: new Date().toISOString(),
-      } as TerminalEntry);
-    }
-    return result;
+    result = { ...rawResult, output: redactToolOutput(ctx, rawResult.output) };
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    writeEventLog({
-      category: "tool_error",
-      message: `工具 ${name} 执行抛出未捕获异常: ${message}`,
-      details: {
-        sessionId: ctx.sessionId,
-        tool: name,
-        args,
-        error: message,
-        stack: e instanceof Error ? e.stack : undefined,
-      },
-    });
-    if (status && ctx.onTerminal) {
-      ctx.onTerminal({
-        id: termId,
-        command: status.command,
-        status: "error",
-        stderr: message,
-        at: new Date().toISOString(),
-      } as TerminalEntry);
+    if (ctx.signal?.aborted) {
+      result = fail("操作已停止");
+    } else {
+      const message = e instanceof Error ? e.message : String(e);
+      writeEventLog({
+        category: "tool_error",
+        message: `工具 ${name} 执行抛出未捕获异常: ${message}`,
+        details: {
+          sessionId: ctx.sessionId,
+          tool: name,
+          args,
+          error: message,
+          stack: e instanceof Error ? e.stack : undefined,
+        },
+      });
+      result = fail(message);
     }
-    return fail(message);
   }
+  if (status && ctx.onTerminal) {
+    ctx.onTerminal({
+      id: termId,
+      command: status.command,
+      status: result.ok ? "ok" : "error",
+      stderr: result.ok ? undefined : result.output.slice(0, 4000),
+      at: new Date().toISOString(),
+    } as TerminalEntry);
+  }
+  return result;
 }
 
 /**
@@ -236,6 +229,18 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
           }
         }
         return await toolRead(ctx, args.file_path, num(args.offset, 0), num(args.limit, 0));
+      }
+      case READ_CHILD_PROJECT_INFORMATION_TOOL: {
+        if (typeof args.project_id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(args.project_id)
+          || Object.keys(args).some((key) => key !== "project_id")) {
+          return fail("参数错误：只接受本轮可见索引中的子项目标识 project_id，不接受路径。");
+        }
+        const entry = ctx.visibleProjectInformationIndex?.find(({ id }) => id === args.project_id);
+        if (!entry) return fail("子项目未出现在本轮可见索引中。请直接依据相关代码继续，不要扫描全量资料。");
+        const result = await readChildProjectInformation(ctx.workspaceRoot, entry.directory);
+        return result.status === "available"
+          ? ok(result.text || "该子项目没有可用的已确认条目。")
+          : fail(`子项目信息不可用（${result.status}）：${result.reason}。请直接依据相关代码继续。`);
       }
       case "read_symbol":
         return await toolReadSymbol(ctx, str(args.file_path), str(args.symbol), num(args.padding, 12));
@@ -467,6 +472,7 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
       default:
         if (name.startsWith("mcp__") && ctx.mcp) {
           try {
+            ctx.signal?.throwIfAborted();
             if (mcpToolNeedsConfirmation(name)) {
               if (!ctx.workflow.modes.agent.dangerousBashConfirm || !ctx.confirmDangerousBash) {
                 return fail(
@@ -474,12 +480,15 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
                 );
               }
               const allowed = await ctx.confirmDangerousBash(`MCP tool: ${name}\nArguments: ${JSON.stringify(args)}`);
+              ctx.signal?.throwIfAborted();
               if (!allowed) return fail(`MCP tool denied by user: ${name}`);
             }
-            const out = await ctx.mcp.call(name, args as Record<string, unknown>);
+            const out = await ctx.mcp.call(name, args as Record<string, unknown>, ctx.signal);
+            ctx.signal?.throwIfAborted();
             // MCP 原始输出在统一出口脱敏；不在工具执行阶段裁剪。
             return ok(out);
           } catch (e) {
+            if (ctx.signal?.aborted) return fail("操作已停止");
             const err = e instanceof Error ? e.message : String(e);
             writeEventLog({
               category: "tool_error",
@@ -499,6 +508,7 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         );
     }
   } catch (e) {
+    if (ctx.signal?.aborted) return fail("操作已停止");
     const err = e instanceof Error ? e.message : String(e);
     writeEventLog({
       category: "tool_error",

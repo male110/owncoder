@@ -191,6 +191,116 @@ describe("子代理结构性收口（submit_plan / submit_report）", () => {
   });
 });
 
+describe("ReAct 工具取消", () => {
+  beforeEach(() => vi.resetAllMocks());
+
+  function batch(ctx: ReActLoopContext, ...names: string[]) {
+    return executeIterationTools(
+      ctx, 0,
+      names.map((name, index) => ({ id: `tool-${index}`, name, arguments: {}, rawArguments: "{}" })),
+      "", "tool_calls", { promptTokens: 0, completionTokens: 0, totalTokens: 0, source: "provider" },
+    );
+  }
+
+  it.each([false, true])("已取消时不启动任何工具：并行=%s", async (parallel) => {
+    const { ctx, events } = makeContext();
+    const controller = new AbortController();
+    ctx.toolCtx.signal = controller.signal;
+    ctx.toolExecParallel = parallel;
+    controller.abort();
+
+    const outcome = await batch(ctx, "read_file", "read_file");
+    expect(outcome.nextTi).toBe(0);
+    expect(executeTool).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it("串行工具取消后收口，不启动后续工具或报告恢复", async () => {
+    const { ctx, events } = makeContext();
+    const controller = new AbortController();
+    ctx.opts.signal = controller.signal;
+    vi.mocked(executeTool).mockImplementationOnce(async ({ signal }) => {
+      controller.abort(new Error("用户停止"));
+      signal?.throwIfAborted();
+      return { ok: true, output: "不会返回" };
+    });
+
+    const outcome = await batch(ctx, "ask_user", "read_file");
+    expect(outcome.nextTi).toBe(1);
+    expect(outcome.executedToolResults).toEqual([]);
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect(events).toMatchObject([
+      { type: "tool_start", id: "tool-0" },
+      { type: "tool_end", id: "tool-0", output: "操作已停止" },
+    ]);
+    expect(ctx.tracer.endSpan).toHaveBeenCalledWith("span", "unset", { aborted: true });
+    expect(ctx.history.filter((turn) => turn.role === "tool")).toMatchObject([{ id: "tool-0" }]);
+    expect(ctx.memory.addToolOutput).not.toHaveBeenCalled();
+    expect(ctx.decisionSummaries).toEqual([]);
+  });
+
+  it("正常并行批次按调用顺序记录，而不是按完成顺序", async () => {
+    const { ctx, events } = makeContext();
+    ctx.toolExecParallel = true;
+    let finishFirst!: () => void;
+    const firstExit = new Promise<void>((resolve) => { finishFirst = resolve; });
+    vi.mocked(executeTool)
+      .mockImplementationOnce(async () => {
+        await firstExit;
+        return { ok: true, output: "第一个" };
+      })
+      .mockResolvedValueOnce({ ok: true, output: "第二个" });
+
+    const pending = batch(ctx, "read_file", "read_file");
+    try {
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "tool_end", id: "tool-1" })));
+    } finally {
+      finishFirst();
+    }
+    const outcome = await pending;
+    expect(outcome.executedToolResults.map(({ result }) => result)).toEqual(["第一个", "第二个"]);
+    expect(ctx.history.filter((turn) => turn.role === "tool").map((turn) => turn.id)).toEqual(["tool-0", "tool-1"]);
+  });
+
+  it("并行组等待已启动工具退出，保留原顺序，不启动下一工具", async () => {
+    const { ctx, events } = makeContext();
+    const controller = new AbortController();
+    ctx.opts.signal = controller.signal;
+    ctx.toolExecParallel = true;
+    let finishSlow!: () => void;
+    const slowExit = new Promise<void>((resolve) => { finishSlow = resolve; });
+    vi.mocked(executeTool)
+      .mockImplementationOnce(async () => {
+        await slowExit;
+        return { ok: true, output: "取消后才返回的数据" };
+      })
+      .mockImplementationOnce(({ signal }) => new Promise((_resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      }));
+
+    const pending = batch(ctx, "read_file", "read_file", "ask_user");
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    controller.abort(new Error("用户停止"));
+    try {
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "tool_end", id: "tool-1" })));
+      expect(settled).toBe(false);
+    } finally {
+      finishSlow();
+    }
+    const outcome = await pending;
+    expect(outcome.nextTi).toBe(2);
+    expect(outcome.executedToolResults).toEqual([]);
+    expect(executeTool).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.type === "tool_end")).toMatchObject([
+      { id: "tool-1", output: "操作已停止" },
+      { id: "tool-0", output: "操作已停止" },
+    ]);
+    expect(ctx.history.filter((turn) => turn.role === "tool").map((turn) => turn.id)).toEqual(["tool-0", "tool-1"]);
+    expect(events.some((event) => event.type === "recovery")).toBe(false);
+  });
+});
+
 /** react.ts 终态分支对剩余调用补记的占位文案（recordSkippedCall 的 planner 分支）。 */
 function skippedCallPlaceholder(ctx: ReActLoopContext): string {
   const before = ctx.messages.length;

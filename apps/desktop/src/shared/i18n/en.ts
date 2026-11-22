@@ -103,6 +103,11 @@ export const en = {
   "文件尚未保存，确定关闭？未保存的修改将丢失。":
     "This file has unsaved changes. Close it anyway? Unsaved changes will be lost.",
   "正在停止…": "Stopping…",
+  "停止失败，请再次点击停止。": "Could not stop. Click Stop to try again.",
+  "计划已批准，但没有可执行任务；请修订计划并补充具体实施步骤与验证要求。":
+    "The plan was approved but has no runnable tasks. Revise it to include concrete implementation steps and verification requirements.",
+  "计划没有可执行任务；请修订计划并补充具体实施步骤与验证要求。":
+    "The plan has no runnable tasks. Revise it to include concrete implementation steps and verification requirements.",
   "选择项目目录，输入任务描述开始": "Choose a project folder, then describe your task to begin",
   "拖动调整左侧宽度": "Drag to resize the left pane",
   "拖动调整右侧宽度": "Drag to resize the right pane",

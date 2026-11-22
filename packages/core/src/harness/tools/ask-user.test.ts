@@ -70,3 +70,25 @@ test("toolAskUser still prompts for a different question in the same turn", asyn
   assert.equal(second.output, "第二题");
   assert.equal(calls, 2);
 });
+
+
+test("toolAskUser 将取消传给宿主，且不缓存取消后的回答", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const ctx = makeCtx(({ signal }) => {
+    calls += 1;
+    assert.equal(signal, controller.signal);
+    return new Promise((resolve) => {
+      signal?.addEventListener("abort", () => resolve("迟到的回答"), { once: true });
+    });
+  });
+  ctx.signal = controller.signal;
+
+  const answer = toolAskUser(ctx, "继续吗？", [], true, "");
+  const rejection = assert.rejects(answer, { name: "AbortError" });
+  controller.abort();
+  await rejection;
+  assert.equal(ctx.askUserTurnCache?.size, 0);
+  await assert.rejects(toolAskUser(ctx, "继续吗？", [], true, ""), { name: "AbortError" });
+  assert.equal(calls, 1);
+});

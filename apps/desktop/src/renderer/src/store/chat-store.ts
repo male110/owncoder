@@ -163,6 +163,7 @@ export interface ChatSessionRuntime {
    * 用户行还没有 turnId，需要单独给出删除入口（正常发送中不显示删除）。
    */
   stopping: boolean;
+  stopFailed: boolean;
   /**
    * True 表示当前 in-flight 轮已被用户在「正在停止…」窗口请求删除。
    * 主进程此刻正在把该轮以 cancelled 落盘，渲染端乐观行还没有 turnId；
@@ -211,6 +212,7 @@ function emptyRuntime(): ChatSessionRuntime {
     llmRetry: null,
     decomposeFailureNotified: false,
     stopping: false,
+    stopFailed: false,
     pendingDelete: false,
   };
 }
@@ -443,6 +445,7 @@ export interface ChatState {
   decomposeFailureNotified: boolean;
   /** 与 bySession[focus].stopping/pendingDelete 同步的焦点镜像。 */
   stopping: boolean;
+  stopFailed: boolean;
   pendingDelete: boolean;
   status: SessionStatus;
 
@@ -473,6 +476,7 @@ export interface ChatActions {
   setSending: (v: boolean, sessionId?: string) => void;
   /** 标记「正在停止…」窗口：此窗口内允许删除尚无 turnId 的乐观用户行。 */
   setStopping: (v: boolean, sessionId?: string) => void;
+  setStopFailed: (v: boolean, sessionId?: string) => void;
   /**
    * 用户在「正在停止…」窗口删除本轮：立即本地移除乐观用户行与已流出的
    * liveEvents，并挂起 pendingDelete，待 sendChat 返回后物理删除落盘轮。
@@ -565,6 +569,7 @@ function readRuntime(s: ChatState & ChatActions, sid?: string): ChatSessionRunti
       decomposeFailureNotified: s.decomposeFailureNotified,
       status: s.status,
       stopping: s.stopping,
+      stopFailed: s.stopFailed,
       pendingDelete: s.pendingDelete,
     };
   }
@@ -604,6 +609,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
   llmRetry: null,
   decomposeFailureNotified: false,
   stopping: false,
+  stopFailed: false,
   pendingDelete: false,
   status: "idle",
 
@@ -638,6 +644,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
         llmRetry: rt.llmRetry,
         decomposeFailureNotified: rt.decomposeFailureNotified,
         stopping: rt.stopping,
+        stopFailed: rt.stopFailed,
         pendingDelete: rt.pendingDelete,
         status: rt.status,
         bySession: existing ? s.bySession : { ...s.bySession, [id]: rt },
@@ -743,12 +750,13 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
           patch.dangerousConfirmations = [];
         }
         if (rt.askRequests.length > 0) {
-          patch.askRequests = [];
+          patch.askRequests = rt.askRequests.filter((request) => request.afterTurn);
         }
       }
       return applyRuntime(s, sid, patch);
     }),
   setStopping: (stopping, sid) => set((s) => applyRuntime(s, sid, { stopping })),
+  setStopFailed: (stopFailed, sid) => set((s) => applyRuntime(s, sid, { stopFailed })),
 
   discardInflightTurn: (sid) =>
     set((s) => {
@@ -764,21 +772,20 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
         }
       }
       const history = start >= 0 ? rt.history.slice(0, start) : rt.history;
-      // 立即从界面清除：乐观输入、已流出的 liveEvents、状态与转圈全部清掉，
+      // 立即清除乐观输入和已流出的内容，但等所属 IPC 收尾后再恢复发送按钮；
       // 同时挂起 pendingDelete —— 待 sendChat 返回拿到持久化 turnId 后再
       // 由 applyChatResult 物理删除已落盘的 cancelled 轮，保证刷新无残留。
       return applyRuntime(s, sid, {
         history,
         liveEvents: [],
         liveStatus: "",
-        sending: false,
         stopping: true,
         pendingDelete: true,
       });
     }),
 
   clearPendingDelete: (sid) =>
-    set((s) => applyRuntime(s, sid, { pendingDelete: false, stopping: false })),
+    set((s) => applyRuntime(s, sid, { pendingDelete: false, stopping: false, stopFailed: false })),
 
   setQueuedMessages: (queuedMessages, sid) => set((s) => applyRuntime(s, sid, { queuedMessages })),
 
@@ -933,7 +940,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
         patch.dangerousConfirmations = [];
       }
       if (rt.askRequests.length > 0) {
-        patch.askRequests = [];
+        patch.askRequests = rt.askRequests.filter((request) => request.afterTurn);
       }
       return applyRuntime(s, sid, patch);
     }),

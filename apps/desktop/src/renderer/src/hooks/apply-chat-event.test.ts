@@ -260,6 +260,18 @@ describe("applyChatEvent streaming / turn_complete", () => {
     ]);
   });
 
+  it("回合完成清理回合内确认，但不清理交付后的资料确认", () => {
+    const store = useChatStore.getState();
+    const request = { sessionId: "s1", question: "确认？", options: [], allowFreeText: false };
+    store.setSending(true, "s1");
+    store.pushAskRequest({ ...request, requestId: "ordinary" }, "s1");
+    store.pushAskRequest({ ...request, requestId: "maintenance", afterTurn: true }, "s1");
+    apply({ type: "turn_complete", sessionId: "s1", parts: [], metadata: {} });
+    expect(useChatStore.getState().askRequests.map(({ requestId }) => requestId)).toEqual(["maintenance"]);
+    store.removeAskRequest("maintenance", "s1");
+    expect(useChatStore.getState().askRequests).toEqual([]);
+  });
+
   it("turn_complete keeps the final report and removes prior process events", () => {
     apply({
       type: "task_decomposition",
@@ -282,7 +294,7 @@ describe("applyChatEvent streaming / turn_complete", () => {
     });
 
     const next = useChatStore.getState();
-    expect(next.sending).toBe(false);
+    expect(next.sending).toBe(true);
     expect(next.liveEvents).toHaveLength(1);
     expect(next.liveEvents[0]).toMatchObject({ kind: "decompose" });
     expect(next.liveEvents.some((event) => event.kind === "text" || event.kind === "thinking" || event.kind === "structured")).toBe(false);

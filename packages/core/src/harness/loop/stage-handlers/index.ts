@@ -258,7 +258,7 @@ export async function doPlainCompletion(ctx: SchedulerContext): Promise<string> 
 
 // ── Additional Handlers ─────────────────────────────────────────────
 
-/** context_gather: assemble project context (rules, memories, tech stack, project size, anchors). */
+/** 收集回合快照中的项目信息，以及记忆、技术栈、项目规模和定位线索。 */
 const contextGatherHandler: StageHandler = {
   async run(ctx) {
     const { opts, memory, budgets, messages, state, node, anchorsNode } = ctx;
@@ -275,6 +275,10 @@ const contextGatherHandler: StageHandler = {
     state.contextControl = result.contextControl;
     state.fixedSegments = result.fixedSegments;
     state.tokenBudget = result.tokenBudget;
+    const snapshot = opts.projectInformationSnapshot;
+    ctx.toolCtx.visibleProjectInformationIndex = result.projectInformationShown && snapshot?.status === "available"
+      ? snapshot.visibleIndex
+      : undefined;
     memory.working.contextBudget = { used: result.budgetUsed, total: budgets.total };
   },
 };

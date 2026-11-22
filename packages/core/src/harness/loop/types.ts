@@ -327,6 +327,14 @@ export interface DocumentWorkflowState {
 export interface AgentLoopOpts {
   mode: AgentMode;
   workspaceRoot: string;
+  /** 门禁和项目资料前置流程结束后调用；同一回合复用首次结果。 */
+  loadProjectInformationSnapshot?: () => Promise<import("../../project-information.ts").ProjectInformationSnapshot>;
+  /** 调度前冻结，供本轮两条提示链共享。 */
+  projectInformationSnapshot?: import("../../project-information.ts").ProjectInformationSnapshot;
+  /** 门禁通过后，使用本轮绑定的确认通道起草；同一回合只尝试一次。 */
+  draftProjectInformation?: ReturnType<typeof import("../../project-information-draft.ts").createProjectInformationDraftCoordinator>;
+  projectInformationChanges?: import("../../project-information-maintenance.ts").ProjectInformationChanges;
+  onProjectInformationMaintenanceReady?: (model: ModelRef, effectiveInput: string) => void;
   /** Owning chat session id; required so every emitted event can be stamped. */
   sessionId: string;
   /** Durable conversation-store turn id for structured execution records. */
@@ -358,7 +366,7 @@ export interface AgentLoopOpts {
   /** Scoped guidance for a classified Spec review follow-up. */
   specReviewGuidance?: string;
   todoAnchor?: string | null;
-  projectRules?: string | null;
+
   /** Pre-formatted available-skills catalog injected into the system prompt. */
   skillsCatalog?: string | null;
   /** Skill loading API backing the use_skill tool. */
@@ -440,8 +448,8 @@ export interface AgentLoopOpts {
   singleSpecTask?: boolean;
   /** id of the task the agent must currently execute; null when none active. */
   currentTaskId?: string | null;
-  /** Called whenever task status/currentTaskId changes so the session can persist + notify UI. */
-  onTaskUpdate?: (tasks: TaskItem[], currentTaskId: string | null) => void | Promise<void>;
+  /** 任务列表是可变全量快照；仅采用计划的执行阶段绑定 planPath。 */
+  onTaskUpdate?: (tasks: TaskItem[], currentTaskId: string | null, planPath?: string) => void | Promise<void>;
   /** 从会话/任务快照恢复的统一运行状态；agent 模式可继续。 */
   taskRunState?: import("../../task-run.ts").TaskRunState | null;
 
@@ -512,6 +520,8 @@ export interface SpecTaskOutcome {
 export interface AgentLoopResult {
   /** Final outcome for singleSpecTask turns only. The turn executor owns persistence. */
   specTaskOutcome?: SpecTaskOutcome;
+  /** 本轮执行和验证均已完成的活动计划。 */
+  completedPlanPath?: string;
   history: ChatTurn[];
   assistantText: string;
   /**

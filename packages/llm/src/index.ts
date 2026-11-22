@@ -706,45 +706,31 @@ const LLM_TIMEOUT_MS = 120_000;
 const LLM_NONSTREAM_TIMEOUT_MS = 300_000;
 
 
-/**
- * Combine a user-supplied AbortSignal with a timeout into a single signal.
- *
- * `resetTimeout` is intended for retry/streaming calls: it turns the timeout
- * into an inactivity timeout once response bytes start arriving, and—crucially—
- * rebuilds the AbortController, because an aborted signal can never be reused
- * by a retried fetch. The caller's AbortSignal remains a hard cancellation
- * and is never reset.
- */
-function combinedSignal(
-  userSignal?: AbortSignal,
-  timeoutMs: number = LLM_TIMEOUT_MS,
-): { signal: AbortSignal; resetTimeout: () => void; cancel: () => void } {
-  let ac = new AbortController();
-  let timer = setTimeout(() => ac.abort(new LlmTimeoutError(timeoutMs)), timeoutMs);
-
-  const onAbort = () => ac.abort(userSignal?.reason);
-  if (userSignal?.aborted) onAbort();
-  else userSignal?.addEventListener("abort", onAbort, { once: true });
-
+/** 每次尝试独立持有 signal；响应头和字节到达只续期，不替换 fetch 的 signal。 */
+function combinedSignal(userSignal: AbortSignal | undefined, timeoutMs: number) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stopTimeout = () => clearTimeout(timer);
   const resetTimeout = () => {
-    clearTimeout(timer);
-    // AbortController 一旦 abort 不可逆；重试必须换新 signal，否则下一次
-    // fetch 会带着旧的 aborted 信号立即失败。
-    ac = new AbortController();
-    if (userSignal?.aborted) {
-      ac.abort(userSignal.reason);
-    } else {
-      timer = setTimeout(() => ac.abort(new LlmTimeoutError(timeoutMs)), timeoutMs);
+    stopTimeout();
+    if (!controller.signal.aborted) {
+      timer = setTimeout(() => controller.abort(new LlmTimeoutError(timeoutMs)), timeoutMs);
     }
   };
+  const onAbort = () => {
+    stopTimeout();
+    controller.abort(userSignal?.reason);
+  };
+  if (userSignal?.aborted) onAbort();
+  else userSignal?.addEventListener("abort", onAbort, { once: true });
+  resetTimeout();
 
   return {
-    get signal() {
-      return ac.signal;
-    },
+    signal: controller.signal,
     resetTimeout,
+    stopTimeout,
     cancel: () => {
-      clearTimeout(timer);
+      stopTimeout();
       userSignal?.removeEventListener("abort", onAbort);
     },
   };
@@ -872,27 +858,28 @@ export async function chatCompletion(
 
   const startTime = Date.now();
   const seq = ++logSeq;
-  const cs = combinedSignal(opts?.signal, opts?.timeout ?? LLM_NONSTREAM_TIMEOUT_MS);
-
   const maxRetries = 3;
   let lastError: Error | null = null;
 
-  try {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      // 每次尝试都获得完整的超时窗口，重试不被前次尝试消耗的时间挤压
-      cs.resetTimeout();
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const cs = combinedSignal(opts?.signal, opts?.timeout ?? LLM_NONSTREAM_TIMEOUT_MS);
+    try {
       try {
+        cs.signal.throwIfAborted();
         const res = await fetch(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, false),
           body: JSON.stringify(body),
           signal: cs.signal,
         });
+        cs.signal.throwIfAborted();
         // 响应头已到达：网关存活，重置不活跃计时器，给足读取响应体的时间
         cs.resetTimeout();
 
         if (!res.ok) {
           const text = await res.text().catch(() => "");
+          cs.signal.throwIfAborted();
+          cs.stopTimeout();
           const err = httpError(ref, res.status, text, opts?.apiKey);
           
           // 如果是可重试的错误且还有重试机会，则延迟后重试
@@ -931,6 +918,8 @@ export async function chatCompletion(
 
         // 先获取原始返回文本，记录日志后再解析 JSON
         const rawText = await res.text();
+        cs.signal.throwIfAborted();
+        cs.stopTimeout();
         let json: unknown;
         try {
           json = JSON.parse(rawText);
@@ -992,6 +981,7 @@ export async function chatCompletion(
         const reasoning = decoded.choices?.[0]?.message?.reasoning_content;
         if (opts?.onThinkingDelta && reasoning) {
           opts.onThinkingDelta(reasoning);
+          cs.signal.throwIfAborted();
         }
 
         writeCallLog({
@@ -1012,10 +1002,9 @@ export async function chatCompletion(
 
         return decoded;
       } catch (e) {
+        cs.stopTimeout();
         // 用户取消不重试
-        if (opts?.signal?.aborted) {
-          throw e;
-        }
+        opts?.signal?.throwIfAborted();
         const err = e instanceof Error ? e : new Error(String(e));
 
         // 响应体解码失败：服务端内容决定，重试无意义，立即抛出
@@ -1074,13 +1063,13 @@ export async function chatCompletion(
 
         throw err;
       }
+    } finally {
+      cs.cancel();
     }
-    
-    // 如果所有重试都失败了，抛出最后一个错误
-    throw lastError ?? new Error("Request failed after all retries");
-  } finally {
-    cs.cancel();
   }
+
+  // 如果所有重试都失败了，抛出最后一个错误
+  throw lastError ?? new Error("Request failed after all retries");
 }
 
 /**
@@ -1103,27 +1092,33 @@ export async function chatCompletionStream(
   const startTime = Date.now();
   const seq = ++logSeq;
   const streamTimeoutMs = opts?.timeout ?? LLM_TIMEOUT_MS;
-  const cs = combinedSignal(opts?.signal, streamTimeoutMs);
-
   const maxRetries = 3;
 
-  try {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      // 每次尝试都获得完整的不活跃窗口，重试不被前次尝试消耗的时间挤压
-      cs.resetTimeout();
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const cs = combinedSignal(opts?.signal, streamTimeoutMs);
+    try {
       let res: Response;
+      let errorBody = "";
       try {
+        cs.signal.throwIfAborted();
         res = await fetch(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, true),
           body: JSON.stringify(body),
           signal: cs.signal,
         });
+        cs.signal.throwIfAborted();
         // 响应头已到达：网关存活，重置不活跃计时器，等待首 token
         cs.resetTimeout();
+        if (!res.ok) {
+          errorBody = await res.text().catch(() => "");
+          cs.signal.throwIfAborted();
+          cs.stopTimeout();
+        }
       } catch (e) {
+        cs.stopTimeout();
         // 用户取消原样抛出；只有真正的流式不兼容才回退非流式。
-        if (opts?.signal?.aborted) throw e;
+        opts?.signal?.throwIfAborted();
         const err = e instanceof Error ? e : new Error(String(e));
 
         // 我方不活跃超时：退避重试；耗尽后记录日志并抛出（不回退非流式——
@@ -1177,7 +1172,7 @@ export async function chatCompletionStream(
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => "");
+        const text = errorBody;
         if (codec.shouldFallbackToNonStream(res.status, text)) {
           return chatCompletion(ref, messages, opts);
         }
@@ -1218,13 +1213,17 @@ export async function chatCompletionStream(
 
       const ctype = res.headers.get("content-type") ?? "";
       if (!ctype.includes("text/event-stream") && !ctype.includes("application/x-ndjson")) {
-        // Provider ignored stream → json body
+        // 供应商忽略流式参数，直接返回 JSON。
         try {
+          cs.signal.throwIfAborted();
           const json = await res.json();
+          cs.signal.throwIfAborted();
+          cs.stopTimeout();
           const decoded = codec.decodeResponse(json);
           if (decoded.choices?.length) {
             const content = decoded.choices[0]?.message?.content ?? "";
             if (content) opts?.onDelta?.(content);
+            cs.signal.throwIfAborted();
             writeCallLog({
               seq,
               timestamp: timestampStr(),
@@ -1242,39 +1241,68 @@ export async function chatCompletionStream(
             return decoded;
           }
         } catch {
-          /* fall through to fail */
+          opts?.signal?.throwIfAborted();
         }
         return chatCompletion(ref, messages, opts);
       }
 
       if (!res.body) {
+        opts?.signal?.throwIfAborted();
         return chatCompletion(ref, messages, opts);
       }
 
-      const reader = res.body.getReader();
+      const { signal } = cs;
       const decoder = new TextDecoder();
+      const guardDelta = (callback?: (text: string) => void) => callback && ((text: string) => {
+        signal.throwIfAborted();
+        callback(text);
+      });
       const parser = codec.createStreamParser({
-        onDelta: opts?.onDelta,
-        onThinkingDelta: opts?.onThinkingDelta,
+        onDelta: guardDelta(opts?.onDelta),
+        onThinkingDelta: guardDelta(opts?.onThinkingDelta),
       });
       const framer = createSseFramer((event) => {
+        signal.throwIfAborted();
         parser.feed(event);
       });
+      const reader = res.body.getReader();
+      const onAbort = () => {
+        // cancel 会解除挂起的 read；不等待底层清理，也不让清理错误覆盖取消原因。
+        try {
+          void reader.cancel(signal.reason).catch(() => {});
+        } catch {
+          // fetch 可能已经关闭了响应体。
+        }
+      };
 
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          // 任何字节到达都视为连接存活（含心跳注释、空事件、keep-alive），
-          // 重置不活跃计时器——只有字节真正停止到达才判定连接死亡。
-          // 连接活性语义：长思考静默期只要仍有心跳字节就不误判为断连。
-          if (value && value.length > 0) cs.resetTimeout();
-          framer.push(decoder.decode(value, { stream: true }));
+        try {
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+          signal.throwIfAborted();
+          while (true) {
+            const { done, value } = await reader.read();
+            signal.throwIfAborted();
+            if (done) break;
+            // 任何字节到达（包括心跳）都只续期，不更换本次 fetch 的 signal。
+            if (value && value.length > 0) cs.resetTimeout();
+            framer.push(decoder.decode(value, { stream: true }));
+            signal.throwIfAborted();
+          }
+          framer.flush();
+          signal.throwIfAborted();
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+          cs.stopTimeout();
+          try {
+            reader.releaseLock();
+          } catch {
+            // 清理失败不能覆盖取消或读取错误。
+          }
         }
-        framer.flush();
       } catch (e) {
         // 用户取消原样抛出
-        if (opts?.signal?.aborted) throw e;
+        opts?.signal?.throwIfAborted();
         const err = e instanceof Error ? e : new Error(String(e));
         const isTimeout = isLlmTimeoutError(err) || cs.signal.aborted;
 
@@ -1332,9 +1360,11 @@ export async function chatCompletionStream(
       }
 
       let response: ChatResponse;
+      signal.throwIfAborted();
       try {
         response = parser.finish();
       } catch (e) {
+        opts?.signal?.throwIfAborted();
         const empty = e instanceof Error && e.message === "empty stream";
         
         // 如果是空流错误且还有重试机会，则延迟后重试
@@ -1392,11 +1422,11 @@ export async function chatCompletionStream(
       });
 
       return response;
+    } finally {
+      cs.cancel();
     }
-    
-    // 所有重试都失败后，应该不会到达这里
-    throw new Error("Stream request failed after all retries");
-  } finally {
-    cs.cancel();
   }
+
+  // 所有重试都失败后，应该不会到达这里
+  throw new Error("Stream request failed after all retries");
 }

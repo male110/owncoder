@@ -160,11 +160,8 @@ export async function buildDecomposeContext(
         `### Saved user preferences\n${clipBlock(opts.memoriesBlock.trim(), limits.preferenceChars)}`,
       );
     }
-    if (opts.projectRules?.trim()) {
-      sections.push(
-        `### Project rules\n${clipBlock(opts.projectRules.trim(), limits.preferenceChars)}`,
-      );
-    }
+
+
 
     const planState = agentIntentContext(opts.activePlan, opts.activeTasks, opts.currentTaskId);
     if (planState) {
@@ -177,6 +174,13 @@ export async function buildDecomposeContext(
 
   const assemble = (lines: string[], summary: string) =>
     [sections[0], ...historySections(lines, summary), ...sections.slice(1)].filter(Boolean).join("\n\n");
+  const includeProjectInformation = (context: string) => {
+    const snapshot = opts.projectInformationSnapshot;
+    if (historyOnly || snapshot?.status !== "available" || !snapshot.text) return context;
+    const combined = `${context}\n\n${snapshot.text}`;
+    return estimateTokens(requestPrefix + combined) <= inputTokens ? combined : context;
+  };
+
   const fullContext = assemble(roundLines, olderSummary);
   const fullTokens = estimateTokens(requestPrefix + fullContext);
   if (compression && fullTokens >= triggerTokens && opts.sessionId) {
@@ -219,7 +223,7 @@ export async function buildDecomposeContext(
       if (estimateTokens(requestPrefix + compacted) > inputTokens) throw new Error("压缩后上下文仍超预算，请缩小当前输入或近期历史");
       const saved = await persistDecomposeHistory(opts.workspaceRoot, opts.sessionId, previousIndex, older[older.length - 1]!.index, nextSummary);
       if (!saved) throw new Error("历史检查点已变化，未提交语义摘要");
-      return compacted;
+      return includeProjectInformation(compacted);
     } catch (error) {
       if (opts.signal?.aborted) throw error;
       writeEventLog({ category: "stage_error", message: "历史语义压缩失败，保留原始历史和检查点", details: { error: String(error) } });
@@ -228,5 +232,5 @@ export async function buildDecomposeContext(
     }
   }
   if (fullTokens > inputTokens) throw new Error("历史上下文超预算且无法安全压缩，请缩小当前输入或近期历史");
-  return fullContext;
+  return includeProjectInformation(fullContext);
 }

@@ -205,7 +205,9 @@ export async function toolPatch(
   if (!external && ctx.fileSnapshots) {
     await snapshotFileBeforeWrite(ctx.workspaceRoot, rel, ctx.fileSnapshots);
   }
+  if (!external) await ctx.projectInformationChanges?.before(rel);
   await fs.writeFile(abs, editResult.text, "utf8");
+  if (!external) ctx.projectInformationChanges?.after(rel, editResult.text);
   if (!external) {
     ctx.touchedPaths?.push(rel);
     if (isPlanPath(rel)) ctx.lastPlanPath = rel;
