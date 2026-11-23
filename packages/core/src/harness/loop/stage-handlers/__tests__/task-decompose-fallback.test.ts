@@ -137,11 +137,10 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     expect(result.rawDecompose).toBeUndefined();
   });
 
-  it("下一轮批准已保存的计划后，完整计划重新进入任务分解并发布任务给 ReAct", async () => {
+  it("下一轮批准后直接发布全部已批准步骤，不重新分解或把验证编号当步骤", async () => {
     const call = { id: "call-1", type: "function", function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: "Planner", task: "只读制定计划" }) } };
-    mockedStream.mockResolvedValueOnce({ choices: [{ message: { content: "", tool_calls: [call] } }] } as never)
-      .mockResolvedValueOnce({ choices: [{ message: { content: decomposeJson() } }] } as never);
-    const report = ["## Final Report", "### 目标", "修复问题", "### 步骤", "1. 修复并测试", "### 相关文件", "src/auth.ts", "### 风险与不确定性", "无", "### 验证方式", "运行测试"].join("\n");
+    mockedStream.mockResolvedValueOnce({ choices: [{ message: { content: "", tool_calls: [call] } }] } as never);
+    const report = ["## Final Report", "### 目标", "修复问题", "### 步骤", "1. 修复登录", "（2）运行回归", "### 相关文件", "src/auth.ts", "### 风险与不确定性", "无", "### 验证方式", "1. 核对回归结果"].join("\n");
     const approval = vi.fn<NonNullable<AgentLoopOpts["askUser"]>>(async ({ options }) => options![0]!.value);
     const dispatch = vi.fn().mockResolvedValue(report);
     const ctx = {
@@ -166,11 +165,13 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     expect(approval).toHaveBeenCalledOnce();
     expect(next.state.approvedAgentPlan).toBe(`${report}\n`);
     expect(next.opts.userMessage).toBe(`${report}\n`);
-    expect(mockedStream).toHaveBeenCalledTimes(2);
-    expect(mockedStream.mock.calls[1]?.[1][1]?.content).toContain(report);
-    expect(mockedStream.mock.calls[1]?.[2]?.tools).toBeUndefined();
-    expect(next.state.rawDecompose?.tasks[0]?.id).toBe("t1");
-    expect(ctx.opts.onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "task_decomposition", tasks: [expect.objectContaining({ id: "t1" })] }));
+    expect(mockedStream).toHaveBeenCalledOnce();
+    const approvedTasks = [
+      expect.objectContaining({ id: "task_1", executionGuidance: "修复登录", dependsOn: [] }),
+      expect.objectContaining({ id: "task_2", executionGuidance: "运行回归", dependsOn: ["task_1"] }),
+    ];
+    expect(next.state.rawDecompose?.tasks).toEqual(approvedTasks);
+    expect(ctx.opts.onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "task_decomposition", tasks: approvedTasks }));
   });
 
   it("下一轮拒绝已保存的计划时不会重新分解或发布任务", async () => {
@@ -192,7 +193,8 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
       state: { ...ctx.state, awaitingUserConfirmation: false }, messages: [],
     };
     await resumeAgentPlan(next);
-    expect(next.state.blocked).toBe(true);
+    expect(next.state.shortCircuited).toBe(true);
+    expect(next.state.blocked).toBe(false);
     expect(next.state.planApproval).toBe("rejected");
     expect(next.opts.userMessage).toBe("拒绝计划");
     expect(next.state.rawDecompose).toBeUndefined();

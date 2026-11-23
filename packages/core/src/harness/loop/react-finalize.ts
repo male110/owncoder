@@ -13,7 +13,7 @@ import {
   taskRunPhaseLabel,
   taskRunTotalDurationMs,
 } from "../../task-run.ts";
-import { taskProgress, type TaskItem } from "../../plans.ts";
+import { allPlanTasksCompleted, taskProgress, type TaskItem } from "../../plans.ts";
 import { formatFinalTaskReports } from "./task-reports.ts";
 import type { ReactDecisionSummary } from "./types.ts";
 import type {
@@ -88,6 +88,17 @@ function withRunState(ctx: ReActLoopContext, result: Omit<ReActReturn, "taskRunS
 /** 最终成功路径：必须通过 canReportSuccess / sealTaskRunSuccess 门禁。 */
 export function finalizeSuccess(ctx: ReActLoopContext, result: FinalizeSuccessInput): ReActReturn {
   const originalAssistant = result.lastAssistant ?? "";
+  if (!result.awaitingUserConfirmation && !result.handoffRequested) {
+    const incomplete = incompletePlan(ctx);
+    if (incomplete) {
+      const lastAssistant = [originalAssistant, incomplete.reason].filter(Boolean).join("\n\n");
+      const last = ctx.history[ctx.history.length - 1];
+      if (last?.role === "assistant" && last.content === originalAssistant) last.content = lastAssistant;
+      else ctx.history.push({ role: "assistant", content: lastAssistant });
+      ctx.opts.onEvent?.({ type: "assistant_delta", text: originalAssistant ? `\n\n${incomplete.reason}` : incomplete.reason });
+      return finalizeTerminal(ctx, { ...result, lastAssistant, blocked: true, blockedReason: incomplete.reason }, incomplete.phase);
+    }
+  }
   const finalized = finalizeTaskSuccess({
     taskRunState: ctx.taskRunState,
     result,
@@ -138,7 +149,20 @@ export function finalizeTerminal(
     return withRunState(ctx, result);
 }
 
-/** task-driven 但没有任何可执行 pending/in_progress 任务：直接收尾，不要再进 LLM 循环。 */
+function incompletePlan(ctx: ReActLoopContext): { reason: string; phase: "failed" | "blocked" } | undefined {
+  if (!ctx.taskDriven || !ctx.opts.activePlan || ctx.opts.singleSpecTask || allPlanTasksCompleted(ctx.tasks)) return undefined;
+  const { done, total } = taskProgress(ctx.tasks);
+  const failed = ctx.tasks.filter((task) => task.status === "failed").map((task) => task.id);
+  const remaining = ctx.tasks.filter((task) => task.status !== "completed" && task.status !== "skipped" && task.status !== "failed").map((task) => task.id);
+  const reason = [
+    `计划未完成（${done}/${total}）`,
+    failed.length ? `失败步骤：${failed.join("、")}` : "",
+    remaining.length ? `剩余步骤：${remaining.join("、")}` : "",
+  ].filter(Boolean).join("；");
+  return { reason, phase: failed.length ? "failed" : "blocked" };
+}
+
+/** 没有下一项可以执行时，只有清单全部完成才允许成功收尾。 */
 export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActReturn> {
   await persistTaskUpdate(ctx, null);
   const { done, total } = taskProgress(ctx.tasks);
@@ -149,8 +173,8 @@ export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActRe
   }
   writeEventLog({
     category: "react_loop",
-    message: `ReAct loop 退出: 无 pending tasks (${done}/${total})，跳过循环`,
-    details: { stageId: ctx.stageId, done, total, taskDriven: true },
+    message: `ReAct loop 退出: 无可执行任务 (${done}/${total})`,
+    details: { stageId: ctx.stageId, done, total },
   });
   return finalizeSuccess(ctx, {
     lastAssistant: finalReport,

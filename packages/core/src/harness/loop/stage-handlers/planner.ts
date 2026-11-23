@@ -3,7 +3,9 @@ import type { AgentLoopOpts } from "../types.ts";
 import { executeTool } from "../../execute.ts";
 import type { ToolCall } from "@owncoder/llm";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
-import { approvePlannerPlan, completePlannerPlan, isActivePlanCompleted, readActiveMeta, readPlannerPlan, revisePlannerPlan, savePlannerPlan, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
+import { isPlanStart, planTurnIntent } from "../plan-intent.ts";
+import { pushCurrentUserMessageOnce } from "./history.ts";
+import { approvePlannerPlan, completePlannerPlan, isActivePlanCompleted, isPlannerPlanPath, parseApprovedPlanTasks, readActiveMeta, readPlannerPlan, revisePlannerPlan, savePlannerPlan, selectNextPendingTask, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
 
 // `toolCtx` 是必需成员：planner 交付计划走非工具路径（直接调 savePlannerPlan），
 // 不会经过 save-plan/write-file 等工具的 `ctx.lastPlanPath` 赋值点。若不在这里
@@ -30,7 +32,7 @@ function deliverPlan(ctx: PlanContext, plan: PlannerPlan, content: string): void
   ctx.state.lastAssistant = [
     `计划已保存：${plan.planId}，版本 v${plan.version}，摘要 ${plan.digest}。`,
     content.trim(),
-    "请打开计划查看；下一轮明确批准执行或提出修改意见。本轮未实施计划内容。",
+    "你可以批准、修订这份计划，也可以跳过它或提出其他任务。本轮未实施计划内容。",
   ].join("\n\n") + `\n\n<!--plan_saved:${plan.path}-->`;
   // 计划刚刚保存成功：把路径记到本轮 toolCtx 上，`AgentLoopResult.lastPlanPath`
   // 会随之带值返回渲染端，触发 plansBySession 的即时刷新，使计划卡片的
@@ -40,36 +42,40 @@ function deliverPlan(ctx: PlanContext, plan: PlannerPlan, content: string): void
   ctx.opts.onEvent?.({ type: "assistant_delta", text: ctx.state.lastAssistant });
 }
 
-/**
- * 计划待批准期间的普通对话（桌面 UI 有独立批准按钮）：不再重发计划卡片，
- * 而是注入历史后做一次无工具补全来回答用户。回答完仍保持待批准状态——
- * 不进入执行流水线，计划未批准不实施任何代码。
- * 从 "./index.js" 动态导入以避开循环依赖（index.ts 导入本模块）。
- */
-async function answerPlanPendingChat(
+async function answerPlanQuestion(
   ctx: Omit<StageHandlerContext, "node">,
   plan: PlannerPlan,
 ): Promise<void> {
   const { opts, state } = ctx;
   if (opts.signal?.aborted) { state.aborted = true; return; }
-  state.plannerPlan = plan;
-  state.planApproval = "pending_approval";
-  state.approvedAgentPlan = undefined;
+  const pending = plan.status === "pending_approval" || plan.status === "revising";
+  if (pending) state.planApproval = "pending_approval";
   const { injectHistoryAndUserMessage, doPlainCompletion } = await import("./index.js");
+  const { tagConversationHistory } = await import("../../message-tags.js");
+  const card = [...opts.history].reverse().find((turn) => turn.role === "assistant"
+    && turn.content.includes(`<!--plan_saved:${plan.path}-->`));
+  const recent = opts.history.filter((turn) => turn.role === "user" || turn.role === "assistant").slice(-4);
+  const context = [...(card && !recent.includes(card) ? [card] : []), ...recent]
+    .map((turn) => `${turn.role}: ${turn.content.slice(0, 2400)}`).join("\n\n");
+  const results = plan.completedTasks?.map((task) => `${task.id}（${task.status}）：${task.result ?? task.executionGuidance}`).join("\n").slice(0, 4000);
+  const background = [context, results && `计划归档结果：\n${results}`].filter(Boolean).join("\n\n");
+  if (background) ctx.messages.push({ role: "user", content: tagConversationHistory(background) });
   if (!state.userMessageInjected) {
     await injectHistoryAndUserMessage(ctx);
     state.userMessageInjected = true;
   }
-  // 明确本轮边界：只回答，不实施；批准由 UI 按钮或下一轮批准令牌完成。
+  const status = plan.status === "completed" ? "当前计划已完成"
+    : plan.status === "approved" ? "当前计划已批准，但未归档完成" : "当前有计划待批准";
   ctx.messages.push({
     role: "system",
-    content: `当前有计划待批准（${plan.path}，v${plan.version}）。本轮只需回答用户的问题或澄清计划内容，不要承诺或实施任何代码变更；批准后才会进入执行。`,
+    content: `${status}（${plan.path}，v${plan.version}）。本轮只回答问题或澄清意图，不要把询问或模糊回复视为批准，不要承诺或实施代码变更。`,
   });
   state.lastAssistant = await doPlainCompletion(ctx);
-  state.awaitingUserConfirmation = true;
+  if (pending) state.awaitingUserConfirmation = true;
+  else state.shortCircuited = true;
 }
 
-export async function requestAgentPlanApproval(ctx: PlanContext, planText: string): Promise<void> {
+export async function requestAgentPlanApproval(ctx: PlanContext, planText: string, supersede?: PlannerPlan): Promise<void> {
   const { opts, state } = ctx;
   if (opts.signal?.aborted) {
     state.aborted = true;
@@ -77,7 +83,7 @@ export async function requestAgentPlanApproval(ctx: PlanContext, planText: strin
   }
   try {
     if (opts.mode !== "agent") return;
-    const plan = await savePlannerPlan(opts.workspaceRoot, opts.sessionId, opts.mode, planText, state.plannerPlan, opts.userMessage);
+    const plan = await savePlannerPlan(opts.workspaceRoot, opts.sessionId, opts.mode, planText, state.plannerPlan, opts.userMessage, supersede);
     const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
     if (opts.signal?.aborted) {
       state.aborted = true;
@@ -98,34 +104,21 @@ export function needsAgentPlanApproval(
 
 /** 即使流水线省略任务分解，也在进入工具循环前重新校验磁盘版本和批准。 */
 export async function requireAgentPlanApproval(ctx: Pick<StageHandlerContext, "opts" | "state">): Promise<boolean> {
-  if (ctx.opts.mode !== "agent") return true;
+  const { opts, state } = ctx;
+  if (opts.mode !== "agent" || opts.singleSpecTask) return true;
+  const path = opts.activePlan?.path;
+  if (!state.planRequested && !state.plannerPlan && !state.approvedAgentPlan && !(path && isPlannerPlanPath(path))) return true;
   try {
-    const current = await readPlannerPlan(ctx.opts.workspaceRoot, ctx.opts.sessionId);
-    if (ctx.opts.singleSpecTask) {
-      // This task has its own approval. Do not adopt a Planner plan, but
-      // honor any unresolved Agent Planner approval in the same session.
-      if (current?.mode === "agent" && current.status !== "completed") {
-        await validatePlannerPlan(ctx.opts.workspaceRoot, ctx.opts.sessionId, current, true);
-      } else if (!current && ctx.opts.history.some((turn) =>
-        turn.role === "assistant" && turn.content.includes("<!--plan_saved:.owncoder/plans/"))) {
-        throw new Error("会话存在计划引用，但当前版本元数据缺失");
-      }
-      return true;
+    if (state.planApproval === "approved" && state.plannerPlan?.mode === opts.mode
+      && state.plannerPlan.path === path && state.approvedAgentPlan?.trim()) {
+      const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, state.plannerPlan, true);
+      if (content === state.approvedAgentPlan && content === opts.activePlan?.content) return true;
     }
-    if (ctx.state.plannerPlan && ctx.state.plannerPlan.sessionId !== ctx.opts.sessionId) throw new Error("计划不属于当前会话");
-    if ((!current || current.status === "completed") && !ctx.state.planRequested && !ctx.state.plannerPlan && !ctx.state.approvedAgentPlan
-      && (!current || ctx.opts.activePlan?.path !== current.path)) return true;
-    if (current && current.mode === ctx.opts.mode && ctx.state.planApproval === "approved"
-      && ctx.state.plannerPlan && ctx.state.approvedAgentPlan?.trim()) {
-      const content = await validatePlannerPlan(ctx.opts.workspaceRoot, ctx.opts.sessionId, ctx.state.plannerPlan, true);
-      if (content === ctx.state.approvedAgentPlan) return true;
-    }
-    throw new Error("复杂任务未完成当前版本的有效计划审批");
+    throw new Error("本轮选用的计划未完成当前版本的有效审批");
   } catch (error) {
-    ctx.state.planApproval = "unavailable";
-    ctx.state.blocked = true;
-    if (ctx.opts.singleSpecTask) ctx.state.specTaskApprovalBlocked = true;
-    ctx.state.blockedReason = `执行已暂停：${error instanceof Error ? error.message : String(error)}`;
+    state.planApproval = "unavailable";
+    state.blocked = true;
+    state.blockedReason = `执行已暂停：${error instanceof Error ? error.message : String(error)}`;
     return false;
   }
 }
@@ -145,16 +138,81 @@ async function generatePlanRevision(ctx: Omit<StageHandlerContext, "node">, plan
 }
 
 /** 从既有计划目录恢复；计划生成轮不调用此处的审批分支。 */
+async function bindApprovedAgentPlan(ctx: Omit<StageHandlerContext, "node">, plan: PlannerPlan, content: string): Promise<void> {
+  const { opts, state } = ctx;
+  const sameActivePlan = opts.activePlan?.path === plan.path;
+  if (!sameActivePlan) {
+    opts.activeTasks = undefined;
+    opts.currentTaskId = null;
+    opts.taskRunState = null;
+    state.taskRunState = null;
+  }
+  const tasks = opts.activeTasks?.length ? opts.activeTasks : parseApprovedPlanTasks(content);
+  const bound = await opts.bindApprovedPlan?.(plan, content, tasks);
+  if (opts.signal?.aborted) { state.aborted = true; return; }
+  if (bound) {
+    opts.activeTasks = bound.tasks;
+    opts.currentTaskId = bound.currentTaskId;
+  } else if (!opts.activeTasks?.length && tasks.length) {
+    opts.activeTasks = tasks;
+    opts.currentTaskId = selectNextPendingTask(tasks)?.id ?? null;
+  }
+  state.approvedAgentPlan = content;
+  state.planApproval = "approved";
+  state.plannerPlan = plan;
+  opts.activePlan = { path: plan.path, content };
+}
+
 export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): Promise<void> {
   const { opts, state } = ctx;
   if (opts.leanPipeline || opts.readOnly || opts.mode !== "agent") return;
+  const input = opts.userMessage.trim();
+  const intent = planTurnIntent(input);
+  const activePath = opts.activePlan?.path;
+  if (activePath && !isPlannerPlanPath(activePath) && intent === "resume") return;
+  if (intent === "direct_implementation") return;
+  const recordUser = () => pushCurrentUserMessageOnce(ctx.history, ctx.originalUserMessage ?? opts.userMessage, opts.attachments);
+  const replyWithoutExecution = (reply: string) => {
+    state.shortCircuited = true;
+    state.lastAssistant = reply;
+    ctx.history.push({ role: "assistant", content: reply });
+    opts.onEvent?.({ type: "assistant_delta", text: reply });
+  };
+  if (intent === "ignore") {
+    recordUser();
+    replyWithoutExecution("本轮不采用已有计划。你可以直接告诉我下一项要做什么。");
+    return;
+  }
+  if (intent === "new_request") {
+    if (opts.taskRunState?.phase === "completed") {
+      opts.taskRunState = null;
+      state.taskRunState = null;
+    }
+    return;
+  }
   try {
     const plan = await readPlannerPlan(opts.workspaceRoot, opts.sessionId);
+    const viewed = [...opts.history].reverse().find((turn) =>
+      turn.role === "assistant" && turn.content.includes("<!--plan_saved:"));
+
     if (!plan) {
-      if (opts.history.some((turn) => turn.role === "assistant" && turn.content.includes("<!--plan_saved:.owncoder/plans/"))) {
+      if (intent === "discuss") return;
+      if (activePath && !isPlannerPlanPath(activePath) && intent === "approve") return;
+      if (viewed || (activePath && isPlannerPlanPath(activePath))) {
         throw new Error("会话存在计划引用，但当前版本元数据缺失");
       }
+      if (intent !== "approve" && intent !== "resume") return;
+      recordUser();
+      replyWithoutExecution("当前没有可执行的计划。你可以直接告诉我这轮要做什么，或先生成一份计划。");
       return;
+    }
+    if (intent === "discuss") {
+      await answerPlanQuestion(ctx, plan);
+      return;
+    }
+
+    if (activePath && isPlannerPlanPath(activePath) && activePath !== plan.path && intent === "resume") {
+      throw new Error("活动计划不是当前版本，请在计划卡片上选用当前计划");
     }
     if (plan.mode === "agent" && plan.status === "approved") {
       const meta = await readActiveMeta(opts.workspaceRoot, opts.sessionId);
@@ -170,63 +228,49 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
         opts.activeTasks = undefined;
         opts.currentTaskId = null;
       }
-      // 文字批准没有活动清单，也不能让已结束的验证证据流入新任务。
+      // 已结束的验证证据不能流入新任务。
       if (matchesActivePlan || (!opts.activePlan && opts.taskRunState?.phase === "completed")) {
         opts.taskRunState = null;
         state.taskRunState = null;
       }
+      await answerPlanQuestion(ctx, plan);
       return;
+    }
+    if (plan.mode !== opts.mode) throw new Error("计划模式不匹配，请回到原模式处理；Spec 批准不授权代码实施");
+    const matchesCard = viewed?.content.includes(`<!--plan_saved:${plan.path}-->`)
+      && viewed.content.includes(plan.digest) && viewed.content.includes(plan.planId)
+      && viewed.content.includes(`v${plan.version}`);
+    const startsApprovedPlan = intent === "resume" && isPlanStart(input) && plan.status === "approved"
+      && viewed?.content.includes(`<!--plan_saved:${plan.path}-->`);
+    if (viewed && !matchesCard && !startsApprovedPlan && activePath !== plan.path) {
+      throw new Error("请求未对应当前展示的计划版本，请重新查看当前计划");
     }
     state.planRequested = true;
     state.plannerPlan = plan;
-    if (plan.mode !== opts.mode) throw new Error("计划模式不匹配，请回到原模式处理；Spec 批准不授权代码实施");
     const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan, false, true);
     if (opts.signal?.aborted) { state.aborted = true; return; }
-    const input = opts.userMessage.trim();
-    const approve = /^(?:approve|approved|批准(?:执行|计划)?|同意(?:执行|计划)?|实施|继续|开始执行|按计划执行|执行计划)[。！!\s]*$/i.test(input);
-    const revision = /修改|调整|补充|纠正|更正|改成|改为|增加|删除|修订|revise|change|update/i.test(input);
-    if (revision) {
+    if (intent === "revise") {
+      recordUser();
       await generatePlanRevision(ctx, plan, content, input);
       return;
     }
-    // Desktop approval is persisted before the follow-up execution turn. Restore that
-    // exact revision without requiring the user to repeat an approval phrase.
+    if (intent === "reject") {
+      recordUser();
+      await revisePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
+      state.planApproval = "rejected";
+      replyWithoutExecution("已放弃执行这份计划，旧批准已失效。你可以开始其他任务，或要求修订这份计划。");
+      return;
+    }
     if (plan.status === "approved") {
       const approvedContent = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan, true);
       if (opts.signal?.aborted) { state.aborted = true; return; }
-      state.approvedAgentPlan = approvedContent;
-      state.planApproval = "approved";
-      state.plannerPlan = plan;
-      if (opts.activePlan?.path !== plan.path) {
-        opts.activeTasks = undefined;
-        opts.currentTaskId = null;
-        opts.taskRunState = null;
-        state.taskRunState = null;
-      }
-      opts.activePlan = { path: plan.path, content: approvedContent };
-      opts.userMessage = !input || approve ? approvedContent : `${approvedContent.trimEnd()}\n\n本轮用户补充：\n${input}`;
+      await bindApprovedAgentPlan(ctx, plan, approvedContent);
+      if (state.aborted) return;
+      opts.userMessage = intent === "approve" || isPlanStart(input)
+        ? approvedContent : `${approvedContent.trimEnd()}\n\n本轮用户补充：\n${input}`;
       return;
     }
-    if (!approve) {
-      if (/^(?:reject|拒绝(?:计划)?|不同意|取消)[。！!\s]*$/i.test(input)) {
-        await revisePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
-        state.planApproval = "rejected";
-        state.blocked = true;
-        state.blockedReason = "用户拒绝计划，旧批准已失效；请提出修改要求";
-        state.lastAssistant = state.blockedReason;
-        ctx.history.push({ role: "assistant", content: state.lastAssistant });
-        opts.onEvent?.({ type: "assistant_delta", text: state.lastAssistant });
-      } else {
-        // 桌面 UI 有独立批准按钮：非批准/拒绝/修订的输入按普通对话回答，
-        // 不重发计划卡片，也不进入未批准计划的执行流水线。
-        await answerPlanPendingChat(ctx, plan);
-      }
-      return;
-    }
-    const viewed = [...opts.history].reverse().find((turn) => turn.role === "assistant");
-    if (plan.status === "revising" || !viewed?.content.includes(`<!--plan_saved:${plan.path}-->`)
-      || !viewed.content.includes(plan.digest) || !viewed.content.includes(plan.planId)
-      || !viewed.content.includes(`v${plan.version}`)) throw new Error("批准未对应当前展示的计划版本，请重新查看当前计划");
+    if (plan.status === "revising" || !matchesCard) throw new Error("批准未对应当前展示的计划版本，请重新查看当前计划");
     if (!opts.askUser) throw new Error("当前宿主未提供用户确认通道");
     const token = `approve:${encodeURIComponent(opts.sessionId)}:${plan.planId}:${plan.version}:${plan.digest}`;
     const answer = await opts.askUser({
@@ -239,6 +283,7 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
     });
     if (opts.signal?.aborted) { state.aborted = true; return; }
     if (answer !== token) {
+      recordUser();
       if (answer.trim() && answer !== "reject" && !/^(?:approve|approved|批准(?:执行|计划)?|同意)$/i.test(answer.trim())) {
         await generatePlanRevision(ctx, plan, content, answer);
         return;
@@ -253,17 +298,12 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
       opts.onEvent?.({ type: "assistant_delta", text: state.lastAssistant });
       return;
     }
-    state.approvedAgentPlan = await approvePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
-    state.planApproval = "approved";
-    state.plannerPlan = { ...plan, status: "approved", approval: { sessionId: opts.sessionId, planId: plan.planId, version: plan.version, path: plan.path, digest: plan.digest } };
-    if (opts.activePlan?.path !== plan.path) {
-      opts.activeTasks = undefined;
-      opts.currentTaskId = null;
-      opts.taskRunState = null;
-      state.taskRunState = null;
-    }
-    opts.activePlan = { path: plan.path, content: state.approvedAgentPlan };
-    opts.userMessage = state.approvedAgentPlan;
+    const approvedContent = await approvePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
+    const approved = { ...plan, status: "approved" as const, approval: {
+      sessionId: opts.sessionId, planId: plan.planId, version: plan.version, path: plan.path, digest: plan.digest,
+    } };
+    await bindApprovedAgentPlan(ctx, approved, approvedContent);
+    if (!state.aborted) opts.userMessage = approvedContent;
   } catch (error) {
     failPlan(ctx, error);
   }
@@ -280,6 +320,7 @@ export async function runAgentPlanner(ctx: Omit<StageHandlerContext, "node">, ca
     return;
   }
   let report: string;
+  let supersede: PlannerPlan | undefined;
   try {
     if (call.type !== "function" || call.function.name !== "dispatch_agent") throw new Error("只允许 dispatch_agent 工具调用");
     const args = JSON.parse(call.function.arguments) as Record<string, unknown>;
@@ -290,6 +331,10 @@ export async function runAgentPlanner(ctx: Omit<StageHandlerContext, "node">, ca
       throw new Error(`任务分解阶段只允许调用计划子代理（agent_type="${PLANNER_SUBAGENT_TYPE}"），不允许调用 "${String(args.agent_type)}"`);
     }
     if (typeof args.task !== "string" || !args.task.trim()) throw new Error("缺少计划任务");
+    if (!state.plannerPlan) {
+      // 新任务的计划使用新的 ID；调研期间若当前计划已换版，保存时拒绝覆盖。
+      supersede = (await readPlannerPlan(opts.workspaceRoot, opts.sessionId)) ?? undefined;
+    }
     const result = await executeTool({
       ...ctx.toolCtx,
       dispatchSubagent: ctx.toolCtx.dispatchSubagent
@@ -330,5 +375,5 @@ export async function runAgentPlanner(ctx: Omit<StageHandlerContext, "node">, ca
     : reportText;
   // 提前补上标题，避免写入器自动加标题后与保存时的摘要、回读校验不一致。
   const plan = content.startsWith("#") ? content : `## Final Report\n\n${content}`;
-  await requestAgentPlanApproval(ctx, plan);
+  await requestAgentPlanApproval(ctx, plan, supersede);
 }

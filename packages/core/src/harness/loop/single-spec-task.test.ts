@@ -129,16 +129,17 @@ describe("single Spec task execution", () => {
   });
 
 
-  it("does not activate a different task or bypass a pending Agent Planner approval", async () => {
+  it("只执行选中的 Spec 任务，不受另一份 Agent 计划待批状态影响", async () => {
     const invalid = options({ currentTaskId: "different" });
     expect((await runAgentLoop(invalid)).specTaskOutcome?.status).toBe("failed");
     expect(invalid.onTaskUpdate).not.toHaveBeenCalled();
-    const opts = options();
-    await savePlannerPlan(root, opts.sessionId, "agent", "# Unrelated Agent plan\n\nImplement a different task.");
-    expect((await runAgentLoop(opts)).specTaskOutcome?.status).toBe("blocked");
-    expect((await readPlannerPlan(root, opts.sessionId))?.status).toBe("pending_approval");
-    expect(opts.onTaskUpdate).not.toHaveBeenCalled();
     expect(model).not.toHaveBeenCalled();
+    const opts = options();
+    await savePlannerPlan(root, opts.sessionId, "agent", "# 另一份 Agent 计划\n\n实施不同的任务。");
+    model.mockResolvedValueOnce(respond("", [submission()]));
+    expect((await runAgentLoop(opts)).specTaskOutcome?.status).toBe("completed");
+    expect((await readPlannerPlan(root, opts.sessionId))?.status).toBe("pending_approval");
+    expect(model.mock.calls[0]?.[1].some((message) => message.content?.includes("另一份 Agent 计划"))).toBe(false);
   });
 
   it("does not resume or substitute an already approved Agent Planner plan", async () => {

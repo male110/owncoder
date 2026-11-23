@@ -23,7 +23,8 @@ describe("获批计划的普通任务执行", () => {
     const saved = await savePlannerPlan(root, "test-session", "agent", plan);
     const content = await approvePlannerPlan(root, "test-session", saved);
     const ctx = {
-      opts: { workspaceRoot: root, sessionId: "test-session", mode: "agent", workflow: BUILTIN_WORKFLOW, userMessage: plan, llmApiKey: "test-key" },
+      opts: { workspaceRoot: root, sessionId: "test-session", mode: "agent", workflow: BUILTIN_WORKFLOW, userMessage: plan, llmApiKey: "test-key",
+        activePlan: { path: saved.path, content } },
       node: builtinAgentPipeline().nodes.find((node) => node.type === "execute_tools"),
       state: {
         planRequested: true, planApproval: "approved", approvedAgentPlan: content, plannerPlan: saved,

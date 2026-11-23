@@ -446,6 +446,9 @@ export interface AgentLoopOpts {
   };
   /** Execute only the validated Spec task in Agent mode. Supply exactly one active task and its currentTaskId. */
   singleSpecTask?: boolean;
+  /** 将已校验的 Planner 版本绑定到会话任务快照；未提供时使用本轮的步骤清单。 */
+  bindApprovedPlan?: (plan: import("../../plans.ts").PlannerPlan, content: string, tasks: TaskItem[]) =>
+    Promise<Pick<import("../../plans.ts").ActivePlanMeta, "tasks" | "currentTaskId"> | undefined>;
   /** id of the task the agent must currently execute; null when none active. */
   currentTaskId?: string | null;
   /** 任务列表是可变全量快照；仅采用计划的执行阶段绑定 planPath。 */

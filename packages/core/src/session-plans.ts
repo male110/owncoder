@@ -24,6 +24,7 @@ import { isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecT
 import {
   extractTitle,
   isPlanPath,
+  isPlannerPlanPath,
   listPlans as listPlanFiles,
   readActiveMeta,
   readPlanFile,
@@ -344,9 +345,9 @@ export async function approvePlan(
   }
 
   let body = await readPlanFile(root, path, r.id);
-  const planner = await readPlannerPlan(root, r.id);
-  if (planner) {
-    if (planner.path !== path || planner.mode !== r.mode) throw new Error("批准必须对应当前会话、模式和计划版本");
+  if (isPlannerPlanPath(path)) {
+    const planner = await readPlannerPlan(root, r.id);
+    if (!planner || planner.path !== path || planner.mode !== r.mode) throw new Error("批准必须对应当前会话、模式和计划版本");
     if (planner.mode === "spec") throw new Error("Spec 计划仅授权只读设计，请在会话中批准");
     body = await approvePlannerPlan(root, r.id, planner);
   }
@@ -374,6 +375,7 @@ export async function approvePlan(
 
   r.activePlanPath = path;
   r.lastPlanPath = path;
+  r.taskRunState = null;
   r.mode = "agent";
   r.todoAnchor = null;
   if (r.id === host.focusSessionId()) {
@@ -382,7 +384,7 @@ export async function approvePlan(
 
   r.history.push({
     role: "assistant",
-    content: `✅ 计划已批准 → 已切换到 Agent 模式。\n\n📋 **活动计划**：${path}\n📊 **任务总数**：${tasks.length}\n\n💡 **下一步**：在下方输入框发送消息（如"开始执行"）即可触发 Agent 按顺序执行任务。`,
+    content: `✅ 计划已批准 → 已切换到 Agent 模式。\n\n📋 **活动计划**：${path}\n📊 **任务总数**：${tasks.length}\n\n💡 **下一步**：发送“开始执行”以采用这份计划，或发送其他请求处理新任务。`,
   });
 
   await host.persist(sessionId);

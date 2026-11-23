@@ -18,6 +18,7 @@ import { OS_LOCALE } from "./tools/shared.ts";
 import { BudgetLedger } from "./budget-ledger.ts";
 import { EvidenceStore } from "./evidence-store.ts";
 import { assertSessionArtifactPath, completePlannerPlan, readPlanFile } from "../plans.ts";
+import { planTurnIntent, usesPlanExecution } from "./loop/plan-intent.ts";
 import { publicPhaseRel, readFeatureState } from "../specs.ts";
 import {
   isSpecDesignReview, isSpecRequirementsReview,
@@ -140,6 +141,12 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       }
     } catch {
       opts = { ...opts, documentWorkflow: null };
+    }
+  }
+  if (opts.mode === "agent" && !opts.singleSpecTask && !opts.leanPipeline && !opts.readOnly) {
+    const intent = planTurnIntent(opts.userMessage);
+    if (intent === "direct_implementation" || (!usesPlanExecution(intent) && opts.activePlan)) {
+      opts = { ...opts, activePlan: null, activeTasks: undefined, currentTaskId: null, taskRunState: null };
     }
   }
   if (opts.activePlan) await readPlanFile(opts.workspaceRoot, opts.activePlan.path, sessionId);
@@ -672,6 +679,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
   const schedulerCtx: SchedulerContext = {
     opts: { ...opts },
+    originalUserMessage: opts.userMessage,
     messages,
     history,
     memory,
@@ -701,7 +709,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       state.blockedReason = "Single Spec task execution requires one selected runnable task, an Agent execution stage, and the outcome tools.";
       state.lastAssistant = state.blockedReason;
     }
-    if (!opts.signal?.aborted && !state.aborted && !state.blocked && !state.awaitingUserConfirmation) {
+    if (!opts.signal?.aborted && !state.aborted && !state.blocked && !state.awaitingUserConfirmation && !state.shortCircuited) {
       const canWrite = hasExecute && toolsFinal.some(({ function: { name } }) => name === "apply_patch" || name === "write_file" || name === "append_file");
       await prepareTurnProjectInformation(schedulerCtx.opts, model, canWrite, {
         requested: state.planRequested === true,
@@ -710,7 +718,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
     }
     if (opts.signal?.aborted) state.aborted = true;
-    if (!state.aborted && !state.blocked && !state.awaitingUserConfirmation) {
+    if (!state.aborted && !state.blocked && !state.awaitingUserConfirmation && !state.shortCircuited) {
       await runPipelineScheduler(midStages, schedulerCtx);
     }
     // Seal completion only after execution-grounded post_verify has run.

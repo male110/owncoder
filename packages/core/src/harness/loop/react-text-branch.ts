@@ -8,15 +8,16 @@
  */
 import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep, selectNextStep } from "../agent-reasoning.ts";
-import { selectNextPendingTask, taskProgress } from "../../plans.ts";
+import { selectNextPendingTask } from "../../plans.ts";
 import { resetOutputTrackingForNewTask, updateStateAfterResponse } from "./termination.ts";
 import { shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
 import { isExplorationComplete } from "./react-steps.ts";
-import { formatFinalTaskReports, isolateMessagesForNextTask, isFailureReport } from "./task-reports.ts";
+import { isolateMessagesForNextTask, isFailureReport } from "./task-reports.ts";
 import { buildUpstreamRelay } from "./upstream-relay.ts";
 import { lastAssistantSummaryFromHistory } from "./react-prompt.ts";
 import {
   activeInformationTask,
+  exitNoPendingTasks,
   finalizeSuccess,
   finalizeTerminal,
   persistTaskUpdate,
@@ -171,7 +172,7 @@ export async function handleTextResponse(
       timestamp: Date.now(),
     });
     const justDone = ctx.currentTask;
-    const next = selectNextPendingTask(ctx.tasks);
+    const next = failed && ctx.opts.activePlan ? null : selectNextPendingTask(ctx.tasks);
     ctx.currentTask = next;
     syncLoopTask(ctx);
 
@@ -211,33 +212,7 @@ export async function handleTextResponse(
       });
       return { kind: "continue" };
     }
-    await persistTaskUpdate(ctx, null);
-    const { done, total } = taskProgress(ctx.tasks);
-    const finalReport = formatFinalTaskReports(ctx.taskReports);
-    ctx.history.push({ role: "assistant", content: finalReport });
-    ctx.opts.onEvent?.({ type: "assistant_delta", text: finalReport });
-    writeEventLog({
-      category: "react_loop",
-      message: `ReAct loop 退出: 全部任务已处理 (${done}/${total})，iteration ${i}`,
-      details: {
-        stageId: ctx.stageId,
-        iteration: i,
-        done,
-        total,
-        lastTaskId: justDone.id,
-        finishReason,
-        reportCount: ctx.taskReports.length,
-      },
-    });
-    return {
-      kind: "return",
-      result: finalizeSuccess(ctx, {
-        lastAssistant: finalReport,
-        aborted: false,
-        correctionCount: ctx.correctionCount,
-        documentWorkflow: ctx.documentWorkflowUpdate,
-      }),
-    };
+    return { kind: "return", result: await exitNoPendingTasks(ctx) };
   }
 
   if (content.trim()) {

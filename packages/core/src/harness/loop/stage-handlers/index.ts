@@ -183,7 +183,7 @@ export async function injectHistoryAndUserMessage(ctx: SchedulerContext): Promis
     });
   }
 
-  pushCurrentUserMessageOnce(history, opts.userMessage, currentAttachments);
+  pushCurrentUserMessageOnce(history, ctx.originalUserMessage ?? outboundUserMessage, currentAttachments);
 }
 
 /**

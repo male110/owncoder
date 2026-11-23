@@ -237,13 +237,12 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // ── Hard step-driver state (approved plan tasks in agent mode) ──
   // taskDriven, tasks 已在上面定义
   if (ctx.taskDriven) {
-    const startId = opts.currentTaskId ?? ctx.tasks[0]?.id ?? null;
-    const selected = startId ? ctx.tasks.find((t) => t.id === startId) : undefined;
+    const selected = ctx.tasks.find((task) => task.id === opts.currentTaskId);
     ctx.currentTask = scopedTask
       ? ctx.tasks[0]!
-      : selected && (selected.status === "pending" || selected.status === "in_progress")
+      : selected?.status === "in_progress"
         ? selected
-        : selectNextPendingTask(ctx.tasks);
+        : selectNextPendingTask(selected ? [selected, ...ctx.tasks.filter((task) => task !== selected)] : ctx.tasks);
     if (ctx.currentTask) {
       ctx.currentTask.status = "in_progress";
       await persistTaskUpdate(ctx, ctx.currentTask.id);
@@ -321,6 +320,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     // ── LLM Call (with retry) ──
     const llmOutcome = await callModelForIteration(ctx, i);
     if (llmOutcome.kind === "exit") return llmOutcome.result;
+    if (opts.signal?.aborted) {
+      return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
+    }
     const response = llmOutcome.response;
     const content = llmOutcome.content;
     const finishReason = llmOutcome.finishReason;

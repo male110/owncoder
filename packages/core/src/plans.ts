@@ -314,11 +314,17 @@ export async function revisePlannerPlan(workspaceRoot: string, sessionId: string
   });
 }
 
-export async function savePlannerPlan(workspaceRoot: string, sessionId: string, mode: "agent" | "spec", content: string, expected?: PlannerPlanRef, originalRequest?: string): Promise<PlannerPlan> {
+export async function savePlannerPlan(workspaceRoot: string, sessionId: string, mode: "agent" | "spec", content: string, expected?: PlannerPlanRef, originalRequest?: string, supersede?: PlannerPlan): Promise<PlannerPlan> {
   return withPlannerLock(workspaceRoot, sessionId, async () => {
     const latest = await readPlannerPlan(workspaceRoot, sessionId);
-    const current = latest?.status === "completed" ? null : latest;
-    if ((current && (!expected || !samePlannerPlan(current, expected))) || (!current && expected)) throw new Error("保存时计划版本已变化");
+    if (expected) {
+      if (supersede || !latest || !samePlannerPlan(latest, expected) || latest.status === "completed") throw new Error("保存时计划版本已变化");
+    } else if (supersede) {
+      if (!latest || !samePlannerPlan(latest, supersede) || latest.status !== supersede.status) throw new Error("保存时计划版本或审批状态已变化");
+    } else if (latest && latest.status !== "completed") {
+      throw new Error("保存时计划版本已变化");
+    }
+    const current = expected ? latest : null;
     if (!content.trim()) throw new Error("不能保存空计划");
     const planId = current?.planId ?? randomUUID();
     const version = (current?.version ?? 0) + 1;
@@ -360,6 +366,10 @@ export async function completePlannerPlan(workspaceRoot: string, sessionId: stri
 }
 
 const PLANS_DIR = ".owncoder/plans";
+
+export function isPlannerPlanPath(path: string): boolean {
+  return /^\.owncoder\/plans\/sessions\/[a-f0-9]{64}\/[a-f0-9-]{36}-v[1-9]\d*\.md$/.test(path);
+}
 /** 会话标识摘要作为稳定目录名，避免路径穿越和命名歧义。 */
 export function sessionArtifactDir(kind: "plans" | "specs", sessionId: string): string {
   if (!sessionId?.trim()) throw new Error("文档缺少会话标识");
@@ -733,33 +743,59 @@ export function truncatePlanForContext(content: string, maxChars = 2500): string
   return `${content.slice(0, maxChars)}\n…[plan truncated for context]`;
 }
 
-/**
- * Heuristically extract structured tasks from a plan markdown body.
- * Recognises `- [ ]` / `- [x]` checkboxes and ordered list items `1. `.
- * Falls back to a single task wrapping the whole body when nothing matches.
- */
+/** 从获批正文提取步骤，避免把文件、风险或验证章节的编号当作任务。 */
+export function parseApprovedPlanTasks(content: string): TaskItem[] {
+  const headings = fromMarkdown(content).children.filter((node) => node.type === "heading");
+  const steps = headings.find((heading) => {
+    const label = heading.children.map((node) => node.type === "text" ? node.value : "").join("").trim();
+    return /^(?:\d+[.、)]\s*|[（(]\d+[）)]\s*)?(?:编号步骤|步骤|steps)\s*[:：]?$/i.test(label);
+  });
+  if (!steps) return parseStructuredTasks(content, false);
+  const end = headings.find((heading) => heading.position!.start.line > steps.position!.end.line
+    && heading.depth <= steps.depth);
+  return parseStructuredTasks(content.split(/\r?\n/)
+    .slice(steps.position!.end.line, end ? end.position!.start.line - 1 : undefined).join("\n"), false);
+}
+
+/** 从 Markdown 提取任务，旧版普通计划无结构化步骤时保留单任务兜底。 */
 export function parseTasksFromMarkdown(content: string, specDocument = false): TaskItem[] {
+  const tasks = specDocument ? parseStructuredTasks(content, true) : parseApprovedPlanTasks(content);
+  if (!specDocument && tasks.length === 0) {
+    const compact = content.trim().replace(/\n{2,}/g, "\n").slice(0, 400);
+    if (compact) {
+      tasks.push({
+        id: "task_1",
+        executionGuidance: compact,
+        status: "pending",
+        dependsOn: [],
+        retryCount: 0,
+        maxRetries: 2,
+      });
+    }
+  }
+  return tasks;
+}
+
+function parseStructuredTasks(content: string, specDocument: boolean): TaskItem[] {
   const lines = content.split(/\r?\n/);
   const tasks: TaskItem[] = [];
   const taskEntries: Array<{ index: number; title: string; marker: string }> = [];
   let fence: string | undefined;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (specDocument) {
-      const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
-      if (fence) {
-        if (marker && marker[1]!.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
-        continue;
-      }
-      if (marker) { fence = marker[1]; continue; }
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1]!.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
+      continue;
     }
+    if (marker) { fence = marker[1]; continue; }
     const checkbox = line.match(TASK_CHECKBOX_LINE);
     if (checkbox) {
       taskEntries.push({ index: i, title: checkbox[2]!.trim(), marker: checkbox[1]! });
       continue;
     }
-    // Compatibility with older plan files; newly saved Spec files still require checkboxes.
-    const ordered = specDocument ? null : line.match(/^\s*\d+[.、)]\s+(.+)$/);
+    // 普通计划允许编号动作，Spec 文件仍只识别复选框。
+    const ordered = specDocument ? null : line.match(/^\s*(?:\d+[.、)]\s+|[（(]\d+[）)]\s*)(.+)$/);
     if (ordered) taskEntries.push({ index: i, title: ordered[1]!.trim(), marker: " " });
   }
 
@@ -830,19 +866,6 @@ export function parseTasksFromMarkdown(content: string, specDocument = false): T
     });
   }
 
-  if (!specDocument && tasks.length === 0) {
-    const compact = content.trim().replace(/\n{2,}/g, "\n").slice(0, 400);
-    if (compact) {
-      tasks.push({
-        id: "task_1",
-        executionGuidance: compact,
-        status: "pending",
-        dependsOn: [],
-        retryCount: 0,
-        maxRetries: 2,
-      });
-    }
-  }
   return tasks;
 }
 

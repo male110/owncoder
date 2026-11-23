@@ -28,11 +28,11 @@ afterEach(async () => {
 });
 
 /** 与 spec-task-turns.test.ts 同款的最小 AgentTurnContext（无 taskRef）。 */
-async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: (options: AgentLoopOpts) => Promise<void>, activePlanPath?: string) {
+async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: (options: AgentLoopOpts) => Promise<void>, activePlanPath?: string, text = "写一个长文件") {
   const runtime = createSessionRuntime(sid, "agent");
   if (activePlanPath) runtime.activePlanPath = activePlanPath;
   const turnId = "turn-abort-1";
-  const user = { role: "user" as const, content: "写一个长文件", turnId };
+  const user = { role: "user" as const, content: text, turnId };
   await beginTurn(root, sid, user, turnId);
   runtime.history.push(user);
   const abortController = new AbortController();
@@ -92,7 +92,19 @@ it.each(["approved", "completed"] as const)("任务回写只接受本轮采用�
       await writing;
       expect(await readActiveMeta(root, sid)).toMatchObject({ status: "executing", tasks: [{ id: oldTask.id, status: "in_progress" }] });
     }
-  }, saved.path);
+  }, saved.path, "开始执行");
+});
+
+it("独立任务不读取或回写旧活动计划，即使旧快照已丢失", async () => {
+  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
+  await runTurn(false, async ({ activePlan, activeTasks, taskRunState, onTaskUpdate }) => {
+    expect(activePlan).toBeNull();
+    expect(activeTasks).toBeUndefined();
+    expect(taskRunState).toBeNull();
+    await onTaskUpdate!([], null, saved.path);
+    expect(await readActiveMeta(root, sid)).toBeNull();
+  }, saved.path, "忽略旧计划，直接修复账单解析");
+  expect(runAgentLoop).toHaveBeenCalledTimes(1);
 });
 
 it.each(["completed", "failed"] as const)("归档前按同一路径复核磁盘任务快照：%s", async (status) => {

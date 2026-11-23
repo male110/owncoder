@@ -12,11 +12,12 @@ import type { SystemWorkflowConfig } from "@owncoder/settings";
 import type { CodemapImpact, CodemapSearchHit, IndexClient } from "@owncoder/index";
 import { runAgentLoop, type AgentLoopResult, type TurnEvent } from "./harness/loop.ts";
 import { stampTurnEvent, type AgentLoopOpts, type MessageMetadata } from "./harness/loop/types.ts";
+import { planTurnIntent, usesPlanExecution } from "./harness/loop/plan-intent.ts";
 import type { AskUserRequest } from "./harness/tools/types.ts";
 import { appendTurnEvent, completeTurn } from "./conversation-store.ts";
 import { saveSessionById } from "./session-store.ts";
 import { newCheckpointId, persistCheckpoint, type FileSnapshot } from "./harness/checkpoint.ts";
-import { allPlanTasksCompleted, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, writeActiveMeta, type TaskItem } from "./plans.ts";
+import { allPlanTasksCompleted, extractTitle, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, validatePlannerPlan, writeActiveMeta, type TaskItem } from "./plans.ts";
 import { assertSpecTaskReady, isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import { applyTaskEvent, taskRunMetricsSnapshot, taskRunPhaseLabel, taskRunTotalDurationMs } from "./task-run.ts";
 import type { McpManager } from "./mcp/client.ts";
@@ -132,10 +133,15 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     return enqueueSessionPersist(r, run);
   };
 
+  const initialActivePlanPath = r.activePlanPath;
+  const planIntent = planTurnIntent(trimmed);
+
   let activePlan: { path: string; content: string } | null = null;
   let activeTasks: TaskItem[] | undefined;
   let currentTaskId: string | null | undefined;
   const taskRef = ctx.taskRef;
+  // 会话仍保留旧计划的运行态供显式续接；独立回合不读取或覆盖该槽位。
+  const skipActivePlan = r.mode === "agent" && Boolean(initialActivePlanPath) && !taskRef && !usesPlanExecution(planIntent);
   let completedActivePlan = false;
 
 
@@ -231,9 +237,9 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   let reviewCheckpointId: string | undefined;
   try {
     ctx.abortController.signal.throwIfAborted();
-    if (r.mode === "agent" && r.activePlanPath && !taskRef && !isSpecTaskPath(r.activePlanPath)) {
+    if (r.mode === "agent" && initialActivePlanPath && !taskRef && planIntent === "resume" && !isSpecTaskPath(initialActivePlanPath)) {
       try {
-        const path = r.activePlanPath;
+        const path = initialActivePlanPath;
         const meta = await readActiveMeta(workspaceRoot, sessionId);
         if (meta?.path !== path) throw new Error("活动计划与任务快照不匹配");
         completedActivePlan = isActivePlanCompleted(meta);
@@ -263,14 +269,13 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       loadProjectInformationSnapshot: createProjectInformationSnapshotLoader(workspaceRoot),
       projectInformationChanges,
       onProjectInformationMaintenanceReady: projectInformationChanges ? (model, input) => {
-        const notify = (message: string) => onEvent?.(stampTurnEvent({ type: "warning", message }, sessionId));
         startMaintenance = (retained) => {
           void maintainProjectInformation({ workspaceRoot, sessionId, turnId, signal: ctx.abortController.signal,
-            askUser: ctx.askUser, llmApiKey: ctx.llmApiKey }, model, input, projectInformationChanges, notify, retained)
+            askUser: ctx.askUser, llmApiKey: ctx.llmApiKey }, model, input, projectInformationChanges, retained)
             .catch((error: unknown) => console.error("[project-information] 维护失败", error));
         };
       } : undefined,
-      draftProjectInformation: r.mode === "agent" && !taskRef ? createProjectInformationDraftCoordinator({
+      draftProjectInformation: r.mode === "agent" ? createProjectInformationDraftCoordinator({
         workspaceRoot, sessionId: r.id, turnId, signal: ctx.abortController.signal, askUser: ctx.askUser, llmApiKey: ctx.llmApiKey,
       }) : undefined,
 
@@ -313,6 +318,32 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       activeTasks,
       currentTaskId,
       onTaskUpdate,
+      bindApprovedPlan: taskRef ? undefined : (plan, content, tasks) => ctx.enqueueActivePlanUpdate(async () => {
+        ctx.abortController.signal.throwIfAborted();
+        if (plan.sessionId !== sessionId || plan.mode !== "agent"
+          || await validatePlannerPlan(workspaceRoot, sessionId, plan, true) !== content) {
+          throw new Error("批准的计划与执行快照不匹配");
+        }
+        let meta = await readActiveMeta(workspaceRoot, sessionId);
+        if ((r.activePlanPath !== initialActivePlanPath && r.activePlanPath !== plan.path)
+          || (r.activePlanPath && meta?.path !== r.activePlanPath)) {
+          throw new Error("活动计划已切换，拒绝接管过期的执行回合");
+        }
+        if (meta?.path !== plan.path || !meta.tasks.length) {
+          if (!tasks.length) return undefined;
+          meta = {
+            path: plan.path, sessionId, approvedAt: new Date().toISOString(), title: extractTitle(content, plan.path),
+            tasks, currentTaskId: selectNextPendingTask(tasks)?.id ?? null, status: "approved",
+          };
+          ctx.abortController.signal.throwIfAborted();
+          await writeActiveMeta(workspaceRoot, meta, sessionId);
+        }
+        if (isActivePlanCompleted(meta)) throw new Error("计划已完成，不可重复执行");
+        r.activePlanPath = plan.path;
+        r.lastPlanPath = plan.path;
+        activePlan = { path: plan.path, content };
+        return { tasks: meta.tasks, currentTaskId: meta.currentTaskId };
+      }),
       todoAnchor: r.mode === "agent" ? r.todoAnchor : null,
       currentFeature: r.currentFeature ?? undefined,
 
@@ -320,7 +351,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       skills: ctx.skills,
       documentWorkflow: r.documentWorkflow,
       singleSpecTask: Boolean(taskRef),
-      taskRunState: taskRef || completedActivePlan ? null : r.taskRunState,
+      taskRunState: taskRef || skipActivePlan || completedActivePlan || planIntent === "direct_implementation" ? null : r.taskRunState,
 
       fileSnapshots: checkpointEnabled ? fileSnapshots : undefined,
       touchedPaths: checkpointEnabled ? touchedPaths : undefined,
@@ -463,7 +494,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     if (outcome.compacted) {
       r.history = outcome.history;
       compactedHistory = true;
-      if (r.taskRunState && sessionId) {
+      if (!skipActivePlan && r.taskRunState && sessionId) {
         r.taskRunState = applyTaskEvent(r.taskRunState, {
           type: "observability",
           taskId: r.taskRunState.taskId,
@@ -526,7 +557,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   if (result.documentWorkflow !== undefined) {
     r.documentWorkflow = result.documentWorkflow;
   }
-  if (result.taskRunState !== undefined) {
+  if (!skipActivePlan && result.taskRunState !== undefined) {
     r.taskRunState = result.taskRunState;
   }
 
@@ -575,7 +606,8 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
   }
   const outcome = taskRef ? result.specTaskOutcome : undefined;
   const terminal = outcome?.status === "cancelled" ? "cancelled"
-    : outcome && outcome.status !== "completed" && outcome.status !== "partial" ? "failed" : undefined;
+    : outcome && outcome.status !== "completed" && outcome.status !== "partial" ? "failed"
+    : !taskRef && activePlan && result.blocked && result.taskRunState?.phase === "failed" ? "failed" : undefined;
   try {
     await timed("completeTurn", () => completeTurn(capturedRoot, sessionId, turnId, result, terminal));
     if (outcome && specTaskStarted) {

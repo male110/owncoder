@@ -213,6 +213,64 @@ describe("版本化计划保存与审批", () => {
     expect(ctx.history.filter((turn) => turn.role === "assistant" && turn.content.includes("<!--plan_saved:")).length).toBe(1);
   });
 
+  it("先忽略或查看，再明确批准时仍绑定同一版本", async () => {
+    const first = makeContext();
+    await runAgentPlanner(first, call);
+    const plan = first.state.plannerPlan!;
+    const ignored = makeContext(first.history, "忽略这份计划");
+    await resumeAgentPlan(ignored);
+    expect(ignored.state.shortCircuited).toBe(true);
+    expect(ignored.opts.askUser).not.toHaveBeenCalled();
+    expect(await readPlannerPlan(root, "session-a")).toMatchObject({ path: plan.path, status: "pending_approval" });
+
+    const viewed = makeContext(ignored.history, "这个计划的进度如何？");
+    await resumeAgentPlan(viewed);
+    expect(viewed.opts.askUser).not.toHaveBeenCalled();
+    const approved = makeContext(viewed.history, "同意这份计划，执行");
+    await resumeAgentPlan(approved);
+    expect(approved.opts.askUser).toHaveBeenCalledOnce();
+    expect(approved.opts.activePlan?.path).toBe(plan.path);
+    expect(await requireAgentPlanApproval(approved)).toBe(true);
+  });
+
+  it("要求按待批计划直接改代码仍需版本令牌，不等于跳过计划", async () => {
+    const first = makeContext();
+    await runAgentPlanner(first, call);
+    const ctx = makeContext(first.history, "按这份计划直接改代码");
+    ctx.opts.askUser = vi.fn(async () => "reject");
+    await resumeAgentPlan(ctx);
+    expect(ctx.opts.askUser).toHaveBeenCalledOnce();
+    expect(ctx.state.planApproval).toBe("rejected");
+    expect(ctx.opts.activePlan).toBeNull();
+    expect(await requireAgentPlanApproval(ctx)).toBe(false);
+  });
+
+  it("当前计划换版后，不把旧清单的续接静默改为执行新计划", async () => {
+    const first = makeContext();
+    await runAgentPlanner(first, call);
+    const old = first.state.plannerPlan!;
+    const current = await savePlannerPlan(root, "session-a", "agent", "# 新任务", undefined, "规划新任务", old);
+    await approvePlannerPlan(root, "session-a", current);
+    const ctx = makeContext(first.history, "开始执行");
+    ctx.opts.activePlan = { path: old.path, content: report };
+    await resumeAgentPlan(ctx);
+    expect(ctx.state.blocked).toBe(true);
+    expect(ctx.state.approvedAgentPlan).toBeUndefined();
+    expect(ctx.opts.askUser).not.toHaveBeenCalled();
+  });
+
+  it("新计划调研期间若旧计划已被批准，不覆盖刚写入的批准", async () => {
+    const old = await savePlannerPlan(root, "session-a", "agent", report);
+    const ctx = makeContext([], "先为账单迁移生成新计划");
+    vi.mocked(ctx.toolCtx.dispatchSubagent!).mockImplementationOnce(async () => {
+      await approvePlannerPlan(root, "session-a", old);
+      return "# 迁移计划";
+    });
+    await runAgentPlanner(ctx, call);
+    expect(ctx.state.blocked).toBe(true);
+    expect(await readPlannerPlan(root, "session-a")).toMatchObject({ path: old.path, status: "approved" });
+  });
+
   it("非版本令牌批准无效，缺少确认通道也阻断", async () => {
     const first = makeContext(); await runAgentPlanner(first, call);
     const ctx = makeContext(first.history); ctx.opts.askUser = vi.fn().mockResolvedValue("approve");

@@ -109,6 +109,8 @@ export interface SchedulerState {
 
 export interface SchedulerContext {
   opts: AgentLoopOpts;
+  /** 原始聊天输入；执行计划时 opts.userMessage 可能包含仅供模型使用的计划正文。 */
+  readonly originalUserMessage?: string;
   messages: ChatMessage[];
   history: ChatTurn[];
   memory: MemoryManager;

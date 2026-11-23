@@ -53,6 +53,10 @@ export function formatFinalTaskReports(reports: readonly TaskReport[]): string {
 const NEGATED_MENTION =
   /(?:\b(?:no|none|without|never|didn'?t|did\s+not|doesn'?t|does\s+not|isn'?t|is\s+not|was\s+not|cannot\s+find|cannot\s+locate)\b|未|没有|无)[\s\w\p{Script=Han}-]{0,16}?(?:\b(?:error|errors|failure|failures|failed|incomplete|unable|block|blocks|blocked)\b|失败)/giu;
 
+// 计数、配额说明里的“失败”描述的是规则，不是当前任务的结果。
+const FAILURE_ACCOUNTING_MENTION =
+  /(?:失败(?:的(?:尝试|调用|请求|操作))?\s*(?:(?:也|均|仍|都|一并)\s*)?(?:计入|计数|计为|计作|算入|纳入|占用)|\b(?:failed\s+(?:attempts?|calls?|requests?|operations?)|failures?)\s+(?:(?:are|also|still|all)\s+)*(?:count(?:s|ed)?|included)\b)/giu;
+
 /** 报告正文的失败信号（中英双语）。 */
 const FAILURE_SIGNAL =
   /\b(?:failed|failure|unable\s+to|cannot|could\s+not|can'?t|not\s+possible|blocked|incomplete)\b|失败|无法|未能|未完成|不能完成|做不了|无法继续/i;
@@ -65,6 +69,6 @@ const FAILURE_SIGNAL =
  * 失败。中英文报告都覆盖。
  */
 export function isFailureReport(content: string): boolean {
-  const verdict = content.replace(NEGATED_MENTION, " ");
+  const verdict = content.replace(FAILURE_ACCOUNTING_MENTION, " ").replace(NEGATED_MENTION, " ");
   return FAILURE_SIGNAL.test(verdict);
 }

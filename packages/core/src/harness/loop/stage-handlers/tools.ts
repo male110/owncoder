@@ -72,7 +72,7 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
   });
 
   const loopParams = node.params ?? {};
-  let enrichedOpts = opts.singleSpecTask ? opts : withDecomposeHistory(opts, state);
+  let enrichedOpts = opts.singleSpecTask || opts.activePlan ? opts : withDecomposeHistory(opts, state);
 
   // Task decomposition feeds the normal sequential ReAct task driver.
   if (!opts.singleSpecTask && !enrichedOpts.activeTasks?.length && state.rawDecompose?.tasks?.length) {

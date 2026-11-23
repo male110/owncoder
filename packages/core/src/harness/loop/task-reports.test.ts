@@ -96,3 +96,9 @@ test("isFailureReport does not flag negated mentions of error words", () => {
   assert.equal(isFailureReport("The fix works: did not encounter the error again."), false);
   assert.equal(isFailureReport("没有失败用例，全部通过。"), false);
 });
+
+test("isFailureReport distinguishes quota accounting from a failed task", () => {
+  assert.equal(isFailureReport("已完成第 1 步。工具尝试限制为 15 次（失败也计入）。测试覆盖失败计入配额。"), false);
+  assert.equal(isFailureReport("Done. Failed attempts also count toward the quota."), false);
+  assert.equal(isFailureReport("失败也计入配额，但验证失败：实际没有限制调用次数。"), true);
+});

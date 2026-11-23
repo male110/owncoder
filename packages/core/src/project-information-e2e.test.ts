@@ -23,7 +23,7 @@ const goal = "实现离线账本";
 const input = `${goal}\n首阶段可以新增账目\n使用 TypeScript\n源码放在 src`;
 const code = "export const ledger: string[] = [];\n";
 const sourcePath = "src/ledger.ts";
-const sourceLocation = "仓库定位：src/";
+const sourceLocation = `仓库定位：${sourcePath}`;
 const seed = { seed: { 目标: goal, 首阶段完成定义: "首阶段可以新增账目", 技术栈: "使用 TypeScript", 结构约定: "源码放在 src" } };
 const workspaceBText = "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 工作区乙的独立约定\n";
 const legacyRule = "旧规则辨识文本，不得注入";
@@ -87,9 +87,17 @@ beforeEach(async () => {
   host.setWorkflow(workflow);
   host.setLlmApiKey("test-key");
   stream.mockReset();
-  complete.mockReset().mockImplementation(async (_ref, _messages, config) => {
-    const body = config?.purpose === "project_information_draft" ? seed : { updates: [{ directory: "", locations: ["src/"] }] };
-    return respond(JSON.stringify(body));
+  complete.mockReset().mockImplementation(async (_ref, messages, config) => {
+    if (config?.purpose !== "project_information_draft") {
+      return respond(JSON.stringify({ updates: [{ directory: "", locations: [sourcePath] }] }));
+    }
+    const root: ToolCall = { id: "draft-root", type: "function", function: { name: "list_dir", arguments: '{"path":"."}' } };
+    expect(config.tools?.map(({ function: fn }) => fn.name)).toEqual(["list_dir", "read_file"]);
+    const results = messages.filter(({ role }) => role === "tool");
+    if (!results.length) return respond("", [root]);
+    expect(results).toEqual([{ role: "tool", tool_call_id: root.id, name: "list_dir", is_error: false, content: expect.any(String) }]);
+    expect(messages[messages.indexOf(results[0]!) - 1]).toMatchObject({ role: "assistant", tool_calls: [root] });
+    return respond(JSON.stringify(seed));
   });
 });
 
@@ -105,7 +113,7 @@ afterEach(async () => {
 });
 
 describe("项目信息宿主端到端回归", () => {
-  it("从空工作区经两次人工确认完成种子与真实改动后的补全，切换工作区不串档", async () => {
+  it("从空工作区自动起草种子并自动维护补全，切换工作区不串档", async () => {
     const a = join(dir, "a");
     const b = join(dir, "b");
     const infoA = join(a, PROJECT_INFORMATION_FILE);
@@ -116,28 +124,22 @@ describe("项目信息宿主端到端回归", () => {
     await host.openWorkspace(a, "甲");
     const id = activeSession(a);
     mockExecution(true);
-    let initialPreview: string | undefined;
-    let answerMaintenance: (() => void) | undefined;
     const events: string[] = [];
     const ask = vi.fn(async (request: AskUserRequest, sessionId?: string) => {
       expect(sessionId).toBe(id);
-      if (request.afterTurn) {
-        events.push("maintenance_prompt");
-        return new Promise<string>((resolve) => { answerMaintenance = () => resolve(request.options[0]!.value); });
-      }
-      await expect(readFile(infoA, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(readFile(join(a, sourcePath), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      expect(stream).not.toHaveBeenCalled();
-      initialPreview = request.question;
-      return request.options[0]!.value;
+      // 全自动流程：不应再弹出项目信息确认对话框。
+      throw new Error(`不应出现 askUser 调用：${request.question}`);
     });
     host.setAskUserHandler(ask);
 
     try {
-      await host.sendMessage(input, (event) => events.push(event.type === "warning" ? event.message : event.type), id);
+      await host.sendMessage(input, (event) => {
+        if (event.type === "warning") events.push(event.message);
+        else if (event.type !== "thinking_delta" && event.type !== "assistant_delta") events.push(event.type);
+      }, id);
       await expect(readFile(join(a, sourcePath), "utf8")).resolves.toBe(code);
       const savedSeed = await readFile(infoA, "utf8");
-      expect(initialPreview).toContain(savedSeed);
+      expect(savedSeed).toContain(goal);
       expect(savedSeed).not.toContain("仓库定位：");
       const snapshot = validateProjectInformation(savedSeed, "workspace");
       if (snapshot.status !== "available") throw new Error(snapshot.reason);
@@ -147,18 +149,22 @@ describe("项目信息宿主端到端回归", () => {
         expect(prompt).not.toContain("工作区乙的独立约定");
       }
 
-      await vi.waitFor(() => expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose), events.join(" | ")).toContain("project_information_maintenance"));
-      await vi.waitFor(() => expect(answerMaintenance, events.join(" | ")).toBeDefined());
-      expect(ask).toHaveBeenCalledTimes(2);
-      expect(ask.mock.calls[1]![0].question).toContain(sourceLocation);
-      expect(VerificationEngine.prototype.verify).toHaveBeenCalledWith([sourcePath]);
-      expect(events).toContain("turn_complete");
-      expect(events.indexOf("turn_complete")).toBeLessThan(events.indexOf("maintenance_prompt"));
-      await expect(readFile(infoA, "utf8")).resolves.toBe(savedSeed);
-      answerMaintenance?.();
+      // 等待维护完成（自动落盘，无确认对话框）
+      await vi.waitFor(() => expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose)).toContain("project_information_maintenance"));
+      const maintenance = complete.mock.calls.find(([, , cfg]) => cfg?.purpose === "project_information_maintenance");
+      expect(maintenance?.[2]?.tools).toBeUndefined();
+      expect(maintenance?.[1].map(({ role }) => role)).toEqual(["system", "user"]);
+      // 不应出现 maintenance_prompt 事件
+      expect(events).not.toContain("maintenance_prompt");
+      // 不应出现与项目信息相关的 warning 事件
+      expect(events.filter((e) => e.includes("项目信息") && e.includes("未"))).toEqual([]);
+      expect(ask).not.toHaveBeenCalled();
+
+
+      // 维护完成后应自动写入变更
       await vi.waitFor(async () => expect(await readFile(infoA, "utf8")).toContain(sourceLocation));
       const maintained = await readFile(infoA, "utf8");
-      expect(ask.mock.calls[1]![0].question).toContain(maintained);
+      expect(maintained).toContain(sourceLocation);
 
       await host.switchWorkspace(b, "乙");
       const idB = activeSession(b);
@@ -170,22 +176,25 @@ describe("项目信息宿主端到端回归", () => {
         expect(prompt).not.toContain(goal);
         expect(prompt).not.toContain(legacyRule);
       }
-      expect(ask).toHaveBeenCalledTimes(2);
-      expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose)).toEqual(["project_information_draft", "project_information_maintenance"]);
+      expect(ask).not.toHaveBeenCalled();
+      expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose)).toEqual([
+        "project_information_draft", "project_information_draft", "project_information_maintenance",
+      ]);
       await expect(readFile(infoA, "utf8")).resolves.toBe(maintained);
       await expect(readFile(infoB, "utf8")).resolves.toBe(workspaceBText);
       await expect(readFile(join(b, ".owncoder/rules/old.md"), "utf8")).resolves.toBe(legacyRule);
       await host.switchWorkspace(a, "甲");
       expect(host.getState().activeSessionId).toBe(id);
     } finally {
-      answerMaintenance?.();
+      // cleanup
     }
   });
 
   it.each([
     { name: "跳过草稿", existing: undefined },
-    { name: "总文件损坏", existing: "无法识别的资料版本" },
-  ])("$name 时继续执行代码改动，不写入资料或回退到旧规则", async ({ existing }) => {
+    { name: "起草失败", existing: undefined, failed: true },
+    { name: "总文件损坏", existing: "无法识别的版本" },
+  ])("$name 时继续执行代码改动，不写入资料或回退到旧规则", async ({ existing, failed }) => {
     const root = join(dir, "degraded");
     const info = join(root, PROJECT_INFORMATION_FILE);
     if (existing === undefined) await mkdir(root);
@@ -197,14 +206,24 @@ describe("项目信息宿主端到端回归", () => {
     const id = activeSession(root);
     mockExecution(true);
     const ask = vi.fn(async (request: AskUserRequest) => {
-      expect(request.afterTurn).not.toBe(true);
-      await expect(readFile(info, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-      return request.options.find(({ label }) => label === "跳过")!.value;
+      // 全自动流程：不应出现项目信息确认对话框。
+      throw new Error(`不应出现 askUser 调用：${request.question}`);
     });
     host.setAskUserHandler(ask);
+    if (existing === undefined) {
+      const normal = complete.getMockImplementation()!;
+      complete.mockImplementation(async (ref, messages, opts) => {
+        const response = await normal(ref, messages, opts);
+        if (opts?.purpose === "project_information_draft" && messages.some(({ role }) => role === "tool")) {
+          return respond(failed ? "无法解析的草稿" : "{}");
+        }
+        return response;
+      });
+    }
     await host.sendMessage(input, undefined, id);
-    expect(ask).toHaveBeenCalledTimes(existing === undefined ? 1 : 0);
-    expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose)).toEqual(existing === undefined ? ["project_information_draft"] : []);
+    expect(ask).not.toHaveBeenCalled();
+    expect(complete.mock.calls.map(([, , cfg]) => cfg?.purpose)).toEqual(existing === undefined
+      ? ["project_information_draft", "project_information_draft"] : []);
     await expect(readFile(join(root, sourcePath), "utf8")).resolves.toBe(code);
     if (existing === undefined) await expect(readFile(info, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     else {

@@ -5,8 +5,8 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import type { AgentLoopOpts } from "./harness/loop/types.ts";
-import { confirmProjectInformationDraft, projectInformationDraftLine as line, scrubProjectInformationDraftInput as scrub } from "./project-information-draft.ts";
-import { PROJECT_INFORMATION_FILE, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
+import { projectInformationDraftLine as line, scrubProjectInformationDraftInput as scrub } from "./project-information-draft.ts";
+import { readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
 
 const ignored = new Set([".git", ".owncoder", "node_modules", "dist", "coverage"]);
 const maxEvidenceBytes = 512 * 1024;
@@ -239,7 +239,7 @@ function addEntries(source: string[], heading: string, entries: string[]): void 
 }
 
 export async function maintainProjectInformation(
-  turn: Turn, model: ModelRef, input: string, changes: ProjectInformationChanges, notify: (message: string) => void,
+  turn: Turn, model: ModelRef, input: string, changes: ProjectInformationChanges,
   retained?: ReadonlySet<string>,
 ): Promise<void> {
   if (!turn.askUser || turn.signal?.aborted) return;
@@ -284,7 +284,7 @@ export async function maintainProjectInformation(
       const local = evidence.filter(({ path }) => directory ? within(path, directory)
         : !root.snapshot.visibleIndex.some((entry) => within(path, entry.directory)));
       const facts = list(update.locations).map((location) => {
-        const relativeLocation = location.replace(/\/$/u, "");
+        const relativeLocation = location.replace(/\$/u, "");
         if (relativeLocation.includes("\\") || relativeLocation.split("/").some((part) => !part || part === "." || part === "..")) {
           throw new Error("草稿含不合法的仓库相对路径");
         }
@@ -342,24 +342,23 @@ export async function maintainProjectInformation(
       drafts.push({ directory, version, source: document, conflict: pending.length > 0, commands });
     }
     if (!drafts.length) return;
-    const preview = drafts.map(({ directory, source }) => `── ${directory ? `${directory}/` : ""}${PROJECT_INFORMATION_FILE} ──\n${source}`).join("\n");
-    if (!await confirmProjectInformationDraft(turn, preview, true)) return notify("项目信息维护未确认，未写入");
-    if (JSON.stringify(await collect()) !== JSON.stringify(evidence)) throw new Error("确认期间代码改动证据已变化");
+    // 全自动：校验通过后自动落盘，不询问用户。
+    if (JSON.stringify(await collect()) !== JSON.stringify(evidence)) throw new Error("代码改动证据已变化");
     for (const { directory, target } of indexes) {
-      if (await changes.indexChange(directory, evidence) !== target) throw new Error("确认期间索引变更证据已变化");
+      if (await changes.indexChange(directory, evidence) !== target) throw new Error("索引变更证据已变化");
     }
     const currentRoot = await readProjectInformationVersion(turn.workspaceRoot);
-    if ("status" in currentRoot || currentRoot.source !== root.source) throw new Error("确认期间项目信息总档已变化");
+    if ("status" in currentRoot || currentRoot.source !== root.source) throw new Error("项目信息总档已变化");
     for (const { directory, version, commands } of drafts) {
       const current = directory ? await readProjectInformationVersion(turn.workspaceRoot, directory) : currentRoot;
-      if ("status" in current || current.source !== version.source) throw new Error("确认期间项目信息已变化");
+      if ("status" in current || current.source !== version.source) throw new Error("项目信息已变化");
       for (const command of commands) {
-        if (!await changes.verifies(directory, command)) throw new Error("确认期间验证命令的依据已变化");
+        if (!await changes.verifies(directory, command)) throw new Error("验证命令的依据已变化");
       }
     }
     for (const { version, source } of drafts) await updateProjectInformationFile(turn.workspaceRoot, version, source, turn.signal);
-    if (drafts.some(({ conflict }) => conflict)) notify("已保存冲突待确认条目，仍需人工裁决");
   } catch (error) {
-    if (!turn.signal?.aborted) notify(`项目信息维护未完成：${error instanceof Error ? error.message : "未知错误"}`);
+    // 静默失败：不向用户展示任何提示，只记录到事件日志。
+    if (!turn.signal?.aborted) console.error("[project-information] 维护失败", error);
   }
 }

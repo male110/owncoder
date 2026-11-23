@@ -179,19 +179,86 @@ describe("项目资料回合前置", () => {
     expect(await readPlannerPlan(root, sessionId)).toBeFalsy();
   });
 
-  it("真实待批计划收到同一句改码请求仍不进入分解或执行", async () => {
-    const saved = await savePlannerPlan(root, sessionId, "agent", plan);
-    const askUser = vi.fn(async () => "批准计划");
-    const opts = options({ userMessage: fixRequest, askUser, history: [{
+  it.each([
+    ["agent", "pending_approval", "修改账单日期解析，修复月底报错", false],
+    ["agent", "pending_approval", "请忽略已有计划，直接改代码修复导出", true],
+    ["agent", "approved", "修改账单日期解析，修复月底报错", false],
+    ["spec", "pending_approval", "修改账单日期解析，修复月底报错", false],
+  ] as const)("旧 %s/%s 计划不拦截独立实施：%s", async (mode, status, request, direct) => {
+    const saved = await savePlannerPlan(root, sessionId, mode, plan);
+    const content = status === "approved" ? await approvePlannerPlan(root, sessionId, saved) : `${plan}\n`;
+    const askUser = vi.fn();
+    const onTaskUpdate = vi.fn();
+    model.mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose"
+      ? response(JSON.stringify({ intent: request, tasks: [{ id: "fix", kind: "implementation", executionGuidance: request }] }))
+      : response("已处理本轮请求。"));
+    const opts = options({ userMessage: request, askUser, onTaskUpdate, history: [{
       role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n${plan}\n<!--plan_saved:${saved.path}-->`,
-    }] });
-    await runAgentLoop(opts);
-    expect(opts.draftProjectInformation).not.toHaveBeenCalled();
-    expect(opts.loadProjectInformationSnapshot).not.toHaveBeenCalled();
+    }], ...(status === "approved" ? {
+      activePlan: { path: saved.path, content }, currentTaskId: "old",
+      activeTasks: [{ id: "old", status: "pending", executionGuidance: "执行旧导出清单", dependsOn: [], retryCount: 0, maxRetries: 2 }],
+    } : {}) });
+    const result = await runAgentLoop(opts);
     expect(askUser).not.toHaveBeenCalled();
-    expect(model.mock.calls.map(([, , config]) => config?.purpose)).toEqual(["plain_completion"]);
-    expect(modelPrompt("plain_completion")).toContain(`当前有计划待批准（${saved.path}，v${saved.version}）`);
+    expect(result.blocked).toBe(false);
+    expect(result.completedPlanPath).toBeUndefined();
+    expect(modelPrompt("task_decompose")).toContain(`<user_input>\n${request}\n</user_input>`);
+    expect(modelPrompt("react_loop")).not.toMatch(/## ACTIVE PLAN|执行旧导出清单/);
+    expect(onTaskUpdate).toHaveBeenCalledWith([expect.objectContaining({ id: "fix", status: "completed" })], null);
+    if (direct) expect(model.mock.calls.find(([, , config]) => config?.purpose === "task_decompose")?.[2]?.tools).toBeUndefined();
+    expect(await readPlannerPlan(root, sessionId)).toMatchObject({ path: saved.path, status });
+  });
+
+  it("独立改码误收到旧计划的审批话术时，按本轮请求重新分解", async () => {
+    const saved = await savePlannerPlan(root, sessionId, "agent", plan);
+    const request = "改代码，修复账单解析";
+    const askUser = vi.fn();
+    model.mockImplementation(async (_ref, _messages, config) => {
+      if (config?.purpose === "task_decompose:planner_check") return response("EXECUTE");
+      if (config?.purpose === "task_decompose") return response(approvalReply);
+      return response("已处理本轮修复。");
+    });
+    const result = await runAgentLoop(options({ userMessage: request, askUser, history: [{
+      role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n${plan}\n<!--plan_saved:${saved.path}-->`,
+    }] }));
+    expect(modelPrompt("task_decompose:planner_check")).toContain(request);
+    expect(modelPrompt("task_decompose:planner_check")).not.toContain(plan);
+    expect(modelPrompt("react_loop")).toContain(request);
+    expect(askUser).not.toHaveBeenCalled();
+    expect(result.blocked).toBe(false);
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ path: saved.path, status: "pending_approval" });
+  });
+
+  it.each(["继续", "这个计划的执行结果是什么？"])("已批准但未完成的计划只提供答复：%s", async (userMessage) => {
+    const saved = await savePlannerPlan(root, sessionId, "agent", plan);
+    const content = await approvePlannerPlan(root, sessionId, saved);
+    const opts = options({ userMessage, activePlan: { path: saved.path, content }, askUser: vi.fn(), history: [{
+      role: "assistant", content: `${plan}\n<!--plan_saved:${saved.path}-->`,
+    }] });
+    const result = await runAgentLoop(opts);
+    expect(model.mock.calls.map(([, , config]) => config?.purpose)).toEqual(["plain_completion"]);
+    expect(modelPrompt("plain_completion")).toContain("支持导出");
+    expect(opts.askUser).not.toHaveBeenCalled();
+    expect(result.completedPlanPath).toBeUndefined();
+    expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "approved" });
+  });
+
+  it("另一个复杂规划使用新 ID，替换当前可批准版本而不改写历史计划文件", async () => {
+    const old = await savePlannerPlan(root, sessionId, "agent", plan, undefined, "规划导出");
+    const request = "先规划账单存储迁移，权衡双写和停机风险";
+    dispatchPlanner.mockReset().mockResolvedValue({ report: "# 账单迁移计划\n\n1. 比较迁移方案" });
+    model.mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose:planner_check"
+      ? response("PLAN") : plannerResponse(request));
+    const askUser = vi.fn();
+    const result = await runAgentLoop(options({ userMessage: request, askUser }));
+    const current = await readPlannerPlan(root, sessionId);
+    expect(current).toMatchObject({ version: 1, status: "pending_approval", originalRequest: request });
+    expect(current?.planId).not.toBe(old.planId);
+    expect(result.lastPlanPath).toBe(current?.path);
+    expect(await readFile(join(root, old.path), "utf8")).toBe(`${plan}\n`);
+    await expect(approvePlannerPlan(root, sessionId, old)).rejects.toThrow("版本");
+    expect(askUser).not.toHaveBeenCalled();
+    expect(model.mock.calls.some(([, , config]) => config?.purpose?.startsWith("react_loop"))).toBe(false);
   });
 
   it("未保存过计划的会话仍可为复杂跨模块迁移派发 Planner", async () => {
@@ -207,12 +274,28 @@ describe("项目资料回合前置", () => {
     expect(model.mock.calls.some(([, , config]) => config?.purpose?.startsWith("react_loop"))).toBe(false);
   });
 
-  it("已获批的改动计划使用完整获批内容起草", async () => {
-    const opts = options({ userMessage: "开始执行" });
-    const saved = await savePlannerPlan(root, opts.sessionId, "agent", plan);
-    await approvePlannerPlan(root, opts.sessionId, saved);
-    await runAgentLoop(opts);
+  it("桌面端批准的计划只在模型上下文中展开，执行后继续聊天仍保留原始用户消息", async () => {
+    const saved = await savePlannerPlan(root, sessionId, "agent", plan);
+    await approvePlannerPlan(root, sessionId, saved);
+    const planNotice = { role: "assistant" as const, content: `${saved.planId} v${saved.version} ${saved.digest}\n${plan}\n\n<!--plan_saved:${saved.path}-->` };
+    const execute = { role: "user" as const, content: "开始执行", turnId: "execute-turn" };
+    const opts = options({ userMessage: execute.content, history: [planNotice, execute] });
+    const completed = await runAgentLoop(opts);
+
     expect(opts.draftProjectInformation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ effectiveInput: `${plan}\n` }));
+    expect(modelPrompt("react_loop")).toContain(plan);
+    expect(completed.completedPlanPath).toBe(saved.path);
+    expect(completed.history.filter((turn) => turn.role === "user")).toEqual([execute]);
+
+    model.mockClear().mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose"
+      ? response(JSON.stringify({ intent: "问候", tasks: [] }))
+      : response("你好！"));
+    const followUp = { role: "user" as const, content: "你好", turnId: "follow-up-turn" };
+    const next = await runAgentLoop(options({ userMessage: followUp.content, history: [...completed.history, followUp] }));
+
+    expect(next.history.filter((turn) => turn.role === "user")).toEqual([execute, followUp]);
+    expect(next.history.filter((turn) => turn.role === "assistant" && turn.content.includes("<!--plan_saved:"))).toEqual([planNotice]);
+    expect(next.assistantText).toBe("你好！");
   });
 
   it("文字批准的计划完成后，无关报错在同一会话创建独立任务", async () => {
@@ -223,8 +306,9 @@ describe("项目资料回合前置", () => {
       askUser: async ({ options }) => options[0]!.value,
     }));
     expect(completed.completedPlanPath).toBe(saved.path);
+    expect(completed.history.filter((turn) => turn.role === "user").map((turn) => turn.content)).toEqual(["批准执行"]);
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({
-      planId: saved.planId, status: "completed", completedTasks: [{ id: "t1", status: "completed" }],
+      planId: saved.planId, status: "completed", completedTasks: [{ id: "task_1", status: "completed" }],
     });
 
     dispatchPlanner.mockReset().mockImplementation(async ({ task }) => ({ report: `# 目标\n${task}\n\n## 编号步骤\n1. 核对账单模块边界\n\n## 相关文件\n- src/billing.ts\n\n## 风险与不确定性\n- 历史数据兼容性\n\n## 验证方式\n- 账单回归测试` }));
@@ -260,12 +344,15 @@ describe("项目资料回合前置", () => {
       ? response(JSON.stringify({ intent: "回顾导出结果", tasks: [], relevantHistory: "此前导出任务已完成。" }))
       : response("此前导出任务已完成。"));
     const followUp = "上次导出的结果是什么？";
+    onTaskUpdate.mockClear();
     const result = await runAgentLoop(options({ history: next.history, userMessage: followUp, onTaskUpdate }));
     expect(result.assistantText).toContain("此前导出任务已完成");
     expect(result.completedPlanPath).toBeUndefined();
-    expect(modelPrompt("task_decompose")).toContain(followUp);
-    expect(modelPrompt("task_decompose")).toContain("新增 src/export.ts 的导出入口");
-    expect(modelPrompt("task_decompose")).not.toContain("### Plan state");
+    expect(model.mock.calls.map(([, , config]) => config?.purpose)).toEqual(["plain_completion"]);
+    expect(modelPrompt("plain_completion")).toContain(followUp);
+    expect(modelPrompt("plain_completion")).toContain("计划归档结果");
+    expect(modelPrompt("plain_completion")).toContain("task_1（completed）");
+    expect(onTaskUpdate).not.toHaveBeenCalled();
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ planId: saved.planId, version: saved.version, path: saved.path, status: "completed" });
 
     const migration = "重构账单存储与 API，跨模块迁移历史数据，比较双写与停机迁移的风险";
@@ -304,9 +391,8 @@ describe("项目资料回合前置", () => {
     model.mockClear().mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose" ? decompose : response("已完成导出。"));
     const next = await runAgentLoop(options({ history: first.history, userMessage: "格式用 CSV，继续上一项", activePlan: { path: saved.path, content },
       activeTasks: [{ ...task, status: "in_progress" }], currentTaskId: task.id, onTaskUpdate }));
-    expect(modelPrompt("task_decompose")).toContain(`<user_input>\n${plan}\n\n本轮用户补充：\n格式用 CSV，继续上一项\n</user_input>`);
-    expect(model.mock.calls.filter(([, , config]) => config?.purpose?.startsWith("task_decompose"))
-      .map(([, , config]) => [config?.purpose, config?.tools])).toEqual([["task_decompose", undefined]]);
+    expect(modelPrompt("react_loop")).toContain(`<user_input>\n${plan}\n\n本轮用户补充：\n格式用 CSV，继续上一项`);
+    expect(model.mock.calls.some(([, , config]) => config?.purpose?.startsWith("task_decompose"))).toBe(false);
     expect(onTaskUpdate).toHaveBeenCalledWith([expect.objectContaining({ id: "export", status: "completed" })], null, saved.path);
     expect(next.completedPlanPath).toBe(saved.path);
   });
@@ -329,7 +415,9 @@ describe("项目资料回合前置", () => {
     const task = { id: "export", executionGuidance: "实现导出", dependsOn: [], status: "pending" as const, retryCount: 0, maxRetries: 2 };
     const result = await runAgentLoop(options({ userMessage: "开始执行", activePlan: { path: saved.path, content }, onTaskUpdate,
       activeTasks: [{ ...task, id: "previous", status: "failed" }, task] }));
-    expect(result.taskRunState?.phase).toBe("completed");
+    expect(result.taskRunState?.phase).toBe("failed");
+    expect(result.blocked).toBe(true);
+    expect(result.assistantText).toContain("计划未完成（1/2）");
     expect(onTaskUpdate).toHaveBeenCalledWith([
       expect.objectContaining({ id: "previous", status: "failed" }), expect.objectContaining({ id: "export", status: "completed" }),
     ], null, saved.path);
@@ -337,32 +425,53 @@ describe("项目资料回合前置", () => {
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "approved" });
   });
 
-  it("已批准但只核查证据的计划不会起草", async () => {
+  it("已批准但只核查证据的计划同样起草", async () => {
     const opts = options({ userMessage: "开始执行" });
     const review = plan.replace("1. 新增 src/export.ts 的导出入口", "1. 核对 src/export.ts 的现有导出入口，不修改文件");
     const saved = await savePlannerPlan(root, opts.sessionId, "agent", review);
     await approvePlannerPlan(root, opts.sessionId, saved);
     await runAgentLoop(opts);
-    expect(opts.draftProjectInformation).not.toHaveBeenCalled();
-    expect(modelPrompt("task_decompose")).toContain("核对 src/export.ts 的现有导出入口");
+    expect(opts.draftProjectInformation).toHaveBeenCalledTimes(1);
+    expect(modelPrompt("react_loop")).toContain("核对 src/export.ts 的现有导出入口");
+  });
+
+  it.each([
+    "如何实现导出功能",
+    "修复导出流程，不要实际改代码",
+    "编写导出功能的实现方案，先不改代码",
+    "继续",
+    "导出模块现在有哪些依赖？",
+  ])("agent 模式下文件缺失即起草，即使本轮只是讨论或提问：%s", async (userMessage) => {
+    const opts = options({ userMessage });
+    await runAgentLoop(opts);
+    expect(opts.draftProjectInformation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ effectiveInput: userMessage }));
   });
 
   it.each<{ name: string; override: Partial<AgentLoopOpts> }>([
-    { name: "Spec", override: { mode: "spec" } },
-    { name: "单项 Spec 执行", override: { singleSpecTask: true } },
-    { name: "只读", override: { readOnly: true } },
+    { name: "Spec（非 agent 模式）", override: { mode: "spec" } },
     { name: "只读白名单", override: { allowedTools: ["read_file"] } },
     { name: "Explore 子代理", override: { leanPipeline: true, exploreLoop: true } },
     { name: "Planner 子代理", override: { leanPipeline: true, plannerLoop: true } },
-    { name: "实现问询", override: { userMessage: "如何实现导出功能" } },
-    { name: "明确不要改动", override: { userMessage: "修复导出流程，不要实际改代码" } },
-    { name: "仅写实施方案", override: { userMessage: "编写导出功能的实现方案，先不改代码" } },
-    { name: "意图不明", override: { userMessage: "继续" } },
     { name: "已中止", override: { signal: AbortSignal.abort() } },
   ])("排除生成：$name", async ({ override }) => {
     const opts = options(override);
     await runAgentLoop(opts);
     expect(opts.draftProjectInformation).not.toHaveBeenCalled();
+  });
+
+  it("非 agent 模式不触发起草，即使文件缺失且请求是实施指令", async () => {
+    const opts = options({ mode: "spec", userMessage: "实现导出功能" });
+    await runAgentLoop(opts);
+    expect(opts.draftProjectInformation).not.toHaveBeenCalled();
+  });
+
+  it("文件已存在时走修复分支，不重新起草；修复自动落盘不询问用户", async () => {
+    await put(PROJECT_INFORMATION_FILE, source("既有的长期约定"));
+    const askUser = vi.fn();
+    const opts = options({ userMessage: "如何实现导出功能", askUser });
+    await runAgentLoop(opts);
+    expect(opts.draftProjectInformation).not.toHaveBeenCalled();
+    expect(askUser).not.toHaveBeenCalled();
   });
 
   it("前置等待期间中止则不进入下游", async () => {
