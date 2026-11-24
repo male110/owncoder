@@ -49,9 +49,11 @@ describe("任务分解失败事件", () => {
     const messages = vi.mocked(chatCompletionStream).mock.calls[0][1];
     const instructions = String(messages[0]?.content);
     expect(instructions).toContain("even if the current turn delivers only a design, proposal, or execution plan and does not edit code");
-    expect(instructions).toContain("cross-file core change, architectural adjustment, complex migration, or other high-impact change");
-    expect(instructions).toContain("needs repository evidence and separate user approval before implementation");
+    expect(instructions).toContain("complex, high-impact change: a core change spanning multiple modules or files, an architectural adjustment, a complex migration");
+    expect(instructions).toContain("must be weighed and separately approved by the user before implementation");
+    expect(instructions).toContain("Pure questions, status inquiries, and confirmations");
     expect(instructions).toContain("ordinary conceptual discussion or explanation, a small single-file change");
+    expect(instructions).toContain("ordinary script or migration-file writing, creating a new database table or table-creation script");
     expect(instructions).toContain("already clear edit site that needs no separate approval");
     expect(instructions).toContain("submit_plan tool with the full plan text — 目标, numbered 步骤, 相关文件 backed by actual code paths and line or symbol ranges, 风险与不确定性, 验证方式");
     expect(instructions).toContain("never start editing before approval");
