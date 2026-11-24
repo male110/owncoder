@@ -57,7 +57,8 @@ Put all history information relevant to the current task into \`relevantHistory\
 - From the history's \`[file changes]\` and \`[tool calls]\` entries, find every tool call that performed a write, edit, patch, or undo operation, and collect the paths they involve; after deduplication, order them newest round first, and record for each path its operation and the round it belongs to.
 
 ## 4. Generate a plan
-If the current change is fairly complex, you may first generate a plan: invoke the plan-generating subagent (Planner), and pass the relevant history to it.
+Plan generation is a strict exception path reserved only for very complex, large changes: a core change spanning multiple modules or files, an architectural adjustment, a complex migration, or an approach with several possible implementation paths whose scope, risk, and impact must be weighed and separately approved by the user before implementation. Only when the current request itself is such a change, invoke the plan-generating subagent (Planner) and pass the relevant history to it.
+Never generate a plan otherwise. Pure questions and status inquiries (asking what was changed, whether a previous change was made, or how current code works), discussions, acknowledgments, ordinary script or migration-file writing, creating a new database table or table-creation script, single-file edits, local fixes, small features, and any task with an already clear implementation path or obvious edit site all answer or execute directly through the usual task JSON — no Planner, no new plan.
 
 # Output requirements
 *Return only the JSON object in the following format.*

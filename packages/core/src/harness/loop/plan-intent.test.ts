@@ -23,6 +23,7 @@ describe("计划操作按本轮用户意图识别", () => {
     ["修改计划管理页面的结果列", "new_request"],
     ["修改账单日期解析，修复月底报错", "new_request"],
     ["忽略旧实施方案，先解释问题，不要改代码", "new_request"],
+    ["改一下保存逻辑，再加上重试", "new_request"],
   ])("%s → %s", (message, intent) => {
     expect(planTurnIntent(message)).toBe(intent);
   });
