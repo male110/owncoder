@@ -13,6 +13,7 @@ import type { AgentLoopOpts } from "../types.ts";
 import type { SchedulerState, StageHandler, StageHandlerContext } from "./types.ts";
 import { requireAgentPlanApproval } from "./planner.ts";
 import { allPlanTasksCompleted } from "../../../plans.ts";
+import { hasCompletedPlanTaskOutcome, PLAN_TASK_OUTCOME_TOOL, PLAN_TASK_OUTCOME_TOOL_DEF, usesPlanTaskOutcome } from "../plan-task-outcome.ts";
 import { READ_CHILD_PROJECT_INFORMATION_TOOL, READ_CHILD_PROJECT_INFORMATION_TOOL_DEF } from "../../enhanced-tools/read-tools.ts";
 
 export function resolveReactThinkingEffort(opts: Pick<AgentLoopOpts, "workflow">): ThinkingEffort | undefined {
@@ -95,13 +96,21 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
 
   const planPath = opts.mode === "agent" && !opts.singleSpecTask && !opts.readOnly && node.type === "execute_tools"
     ? enrichedOpts.activePlan?.path : undefined;
+  const planOutcomeEnabled = node.type === "execute_tools" && usesPlanTaskOutcome(enrichedOpts);
+  if (planOutcomeEnabled && planPath && state.executedPlan?.path === planPath) {
+    tracer.endSpan(loopSpanId, "ok");
+    emitStage(opts.onEvent, "done", node);
+    return;
+  }
   let completedTasks: typeof enrichedOpts.activeTasks;
   if (planPath) {
     const onTaskUpdate = enrichedOpts.onTaskUpdate;
     let startedPlanTask = false;
     enrichedOpts = { ...enrichedOpts, onTaskUpdate: async (tasks, nextId) => {
       startedPlanTask ||= tasks.some((task) => task.status === "in_progress");
-      const snapshot = startedPlanTask && allPlanTasksCompleted(tasks) ? structuredClone(tasks) : undefined;
+      const ready = planOutcomeEnabled ? tasks.length > 0 && tasks.every(hasCompletedPlanTaskOutcome)
+        : startedPlanTask && allPlanTasksCompleted(tasks);
+      const snapshot = ready ? structuredClone(tasks) : undefined;
       await onTaskUpdate?.(tasks, nextId, planPath);
       completedTasks = snapshot;
     } };
@@ -110,15 +119,31 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
   const canReadChildInformation = !!toolCtx.visibleProjectInformationIndex?.length
     && (!opts.allowedTools?.length || opts.allowedTools.includes(READ_CHILD_PROJECT_INFORMATION_TOOL));
   const reactThinkingEffort = resolveReactThinkingEffort(opts);
+  if (planOutcomeEnabled && !allPlanTasksCompleted(enrichedOpts.activeTasks ?? [])
+    && opts.allowedTools?.length && !opts.allowedTools.includes(PLAN_TASK_OUTCOME_TOOL)) {
+    state.blocked = true;
+    state.lastAssistant = state.blockedReason = `当前执行配置未允许 ${PLAN_TASK_OUTCOME_TOOL}，无法安全记录计划任务结果。`;
+    tracer.endSpan(loopSpanId, "error");
+    emitStage(opts.onEvent, "done", node);
+    return;
+  }
+  if (planOutcomeEnabled) toolCtx.touchedPaths ??= [];
+  const availableTools = toolCtx.availableTools && (planOutcomeEnabled || canReadChildInformation)
+    ? new Set(toolCtx.availableTools) : undefined;
+  if (planOutcomeEnabled) availableTools?.delete("add_tasks");
+  if (canReadChildInformation) availableTools?.add(READ_CHILD_PROJECT_INFORMATION_TOOL);
+  const loopTools = [
+    ...(planOutcomeEnabled ? toolsFinal.filter((tool) => tool.function.name !== "add_tasks") : toolsFinal),
+    ...(canReadChildInformation ? [READ_CHILD_PROJECT_INFORMATION_TOOL_DEF] : []),
+    ...(planOutcomeEnabled ? [PLAN_TASK_OUTCOME_TOOL_DEF] : []),
+  ];
   const reactResult = await resolveLoopStrategy(loopParams.loopStrategy).run({
     opts: enrichedOpts,
     model: stageModel,
     messages,
     history,
-    toolsFinal: canReadChildInformation ? [...toolsFinal, READ_CHILD_PROJECT_INFORMATION_TOOL_DEF] : toolsFinal,
-    toolCtx: canReadChildInformation && toolCtx.availableTools
-      ? { ...toolCtx, availableTools: new Set([...toolCtx.availableTools, READ_CHILD_PROJECT_INFORMATION_TOOL]) }
-      : toolCtx,
+    toolsFinal: loopTools,
+    toolCtx: availableTools ? { ...toolCtx, availableTools } : toolCtx,
     maxIter,
     stageId: node.id,
     reasoningTrace,
@@ -141,8 +166,9 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
   });
 
   if (planPath) {
-    state.executedPlan = reactResult.taskRunState?.phase === "completed" && completedTasks
-      ? { path: planPath, tasks: completedTasks } : undefined;
+    state.executedPlan = completedTasks && (planOutcomeEnabled || reactResult.taskRunState?.phase === "completed")
+      ? { path: planPath, tasks: completedTasks, ...(planOutcomeEnabled ? { requiresPlanSeal: true } : {}) } : undefined;
+    state.planPostVerify = undefined;
   }
   tracer.endSpan(loopSpanId, reactResult.aborted ? "error" : "ok");
   state.lastAssistant = reactResult.lastAssistant;

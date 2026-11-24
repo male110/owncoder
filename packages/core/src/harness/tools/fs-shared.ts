@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { extname, isAbsolute } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
@@ -63,10 +64,21 @@ export function okMutation(output: string, ...paths: string[]): ToolResult {
   };
 }
 
+/** 无法读取时不把未知内容当成“文件不存在”。 */
+export async function fileFingerprint(path: string): Promise<string | null | undefined> {
+  try {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    return hash.digest("hex");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+  }
+}
+
 export function resolveEditPath(ctx: ToolContext, path: string): { abs: string; rel: string; external: boolean } {
   const abs = toAbs(ctx.workspaceRoot, normalizeInputPath(path));
   const rel = normalizeRel(ctx.workspaceRoot, abs);
-  const external = isAbsolute(path) && (rel === ".." || rel.startsWith("../") || isAbsolute(rel));
+  const external = rel === ".." || rel.startsWith("../") || isAbsolute(rel);
   return { abs, rel: external ? abs : rel, external };
 }
 

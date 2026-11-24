@@ -5,7 +5,7 @@ import type { ToolCall } from "@owncoder/llm";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
 import { isPlanStart, planTurnIntent } from "../plan-intent.ts";
 import { pushCurrentUserMessageOnce } from "./history.ts";
-import { approvePlannerPlan, completePlannerPlan, isActivePlanCompleted, isPlannerPlanPath, parseApprovedPlanTasks, readActiveMeta, readPlannerPlan, revisePlannerPlan, savePlannerPlan, selectNextPendingTask, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
+import { approvePlannerPlan, isPlannerPlanPath, parseApprovedPlanTasks, readPlannerPlan, revisePlannerPlan, savePlannerPlan, selectNextPendingTask, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
 
 // `toolCtx` 是必需成员：planner 交付计划走非工具路径（直接调 savePlannerPlan），
 // 不会经过 save-plan/write-file 等工具的 `ctx.lastPlanPath` 赋值点。若不在这里
@@ -83,6 +83,7 @@ export async function requestAgentPlanApproval(ctx: PlanContext, planText: strin
   }
   try {
     if (opts.mode !== "agent") return;
+    parseApprovedPlanTasks(planText, true);
     const plan = await savePlannerPlan(opts.workspaceRoot, opts.sessionId, opts.mode, planText, state.plannerPlan, opts.userMessage, supersede);
     const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
     if (opts.signal?.aborted) {
@@ -131,7 +132,7 @@ async function generatePlanRevision(ctx: Omit<StageHandlerContext, "node">, plan
   await runAgentPlanner(ctx, {
     id: `revise-${plan.planId}-${plan.version}`, type: "function",
     function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: PLANNER_SUBAGENT_TYPE, task: [
-      "只读修改下列完整计划，融合用户修改要求，返回完整新版而非增量。保留目标、编号步骤、相关文件与证据、风险与不确定性、验证方式五段结构。不得实施计划。",
+      "只读修改下列完整计划，融合用户修改要求，返回完整新版而非增量。按成果契约填写全部字段，保留目标、编号步骤、相关文件与证据、风险与不确定性、验证方式五段结构。不得实施计划。",
       `当前计划 v${plan.version}：\n${content}`, `用户修改要求：\n${feedback}`,
     ].join("\n\n") }) },
   });
@@ -147,7 +148,8 @@ async function bindApprovedAgentPlan(ctx: Omit<StageHandlerContext, "node">, pla
     opts.taskRunState = null;
     state.taskRunState = null;
   }
-  const tasks = opts.activeTasks?.length ? opts.activeTasks : parseApprovedPlanTasks(content);
+  const tasks = parseApprovedPlanTasks(content);
+  if (!tasks.length) throw new Error("计划没有可执行内容，请重新生成");
   const bound = await opts.bindApprovedPlan?.(plan, content, tasks);
   if (opts.signal?.aborted) { state.aborted = true; return; }
   if (bound) {
@@ -214,13 +216,7 @@ export async function resumeAgentPlan(ctx: Omit<StageHandlerContext, "node">): P
     if (activePath && isPlannerPlanPath(activePath) && activePath !== plan.path && intent === "resume") {
       throw new Error("活动计划不是当前版本，请在计划卡片上选用当前计划");
     }
-    if (plan.mode === "agent" && plan.status === "approved") {
-      const meta = await readActiveMeta(opts.workspaceRoot, opts.sessionId);
-      if (meta?.path === plan.path && isActivePlanCompleted(meta)) {
-        await completePlannerPlan(opts.workspaceRoot, opts.sessionId, plan, meta.tasks);
-        plan.status = "completed";
-      }
-    }
+
     if (plan.status === "completed") {
       const matchesActivePlan = opts.activePlan?.path === plan.path;
       if (matchesActivePlan) {
@@ -369,10 +365,7 @@ export async function runAgentPlanner(ctx: Omit<StageHandlerContext, "node">, ca
     state.blockedReason = `只读 Planner 未完成计划，执行已暂停${detail ? `（${detail.slice(1, -1)}）` : ""}`;
     return;
   }
-  const reportText = report.trim();
-  const content = !reportText || /^## Final Report$/i.test(reportText)
-    ? "Planner 未提供计划正文；批准后将按原任务要求继续。"
-    : reportText;
+  const content = report.trim();
   // 提前补上标题，避免写入器自动加标题后与保存时的摘要、回读校验不一致。
   const plan = content.startsWith("#") ? content : `## Final Report\n\n${content}`;
   await requestAgentPlanApproval(ctx, plan, supersede);

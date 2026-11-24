@@ -11,6 +11,7 @@ import { withRetry } from "../model-coordinator.ts";
 import { normalizeUsage, type NormalizedUsage } from "../observability.ts";
 import { formatCurrentTaskContext, formatIterationBudgetHint } from "./react-prompt.ts";
 import { applyStreamSnapshot } from "./streaming-snapshot.ts";
+import { PLAN_TASK_OUTCOME_TOOL } from "./plan-task-outcome.ts";
 import { applyRunEvent, finalizeTerminal } from "./react-finalize.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
 
@@ -42,6 +43,7 @@ export async function callModelForIteration(
   // Import message tagging utilities for semantic wrapping
   const { tagCurrentTask } = await import("../message-tags.js");
 
+  const requiresPlanTaskOutcome = ctx.toolsFinal.some((tool) => tool.function.name === PLAN_TASK_OUTCOME_TOOL);
   const currentTaskMsg: ChatMessage | null = ctx.currentTask
     ? {
         role: "system",
@@ -54,6 +56,7 @@ export async function callModelForIteration(
             // 分解阶段遗留的只读类约束与计划正文不得再注入执行上下文，
             // 否则执行 agent 只朗读计划而不实施。
             Boolean(ctx.opts.activePlan),
+            requiresPlanTaskOutcome,
           ),
         ),
       }
@@ -83,6 +86,8 @@ export async function callModelForIteration(
       ctx.terminationConfig.maxIterations,
       ctx.opts.singleSpecTask
         ? "single_spec_task"
+        : requiresPlanTaskOutcome
+        ? "plan_task"
         : ctx.opts.plannerLoop === true
         ? "planner"
         : ctx.opts.exploreLoop === true

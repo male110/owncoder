@@ -10,6 +10,7 @@ import type { ChatTurn } from "./types.ts";
 import type { ToolResultMetadata } from "../tools/types.ts";
 import { USER_FACING_WRITE_TOOLS } from "./react-steps.ts";
 import { SPEC_TASK_OUTCOME_TOOL } from "./single-spec-task.ts";
+import { PLAN_TASK_OUTCOME_TOOL } from "./plan-task-outcome.ts";
 
 const SPEC_DOC_LABEL: Record<string, string> = {
   save_spec: "Requirements spec",
@@ -75,11 +76,14 @@ export const EXPLORE_WRAP_UP_TURNS = 6;
 export function formatIterationBudgetHint(
   current: number,
   max: number,
-  mode: "executor" | "planner" | "explore" | "single_spec_task" = "executor",
+  mode: "executor" | "planner" | "explore" | "single_spec_task" | "plan_task" = "executor",
 ): string {
   const remaining = Math.max(0, max - current);
   if (remaining === 0 && mode === "single_spec_task") {
     return `Final iteration. Call ${SPEC_TASK_OUTCOME_TOOL} or report_blocker now. Do not make any other tool calls.`;
+  }
+  if (remaining === 0 && mode === "plan_task") {
+    return `最后一轮：只调用 ${PLAN_TASK_OUTCOME_TOOL} 提交当前任务结果，或调用 report_blocker 交还用户。`;
   }
   if (remaining === 0 && mode === "planner") {
     return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 0 次。这是最后一次迭代：停止调研，必须立即调用 submit_plan 提交完整计划（目标/编号步骤/相关文件/风险与不确定性/验证方式五段）；无法确认的点写入风险与不确定性。不得只输出文本或调用其他工具。`;
@@ -123,6 +127,7 @@ export function formatCurrentTaskContext(
   singleSpecTask = false,
   upstreamRelay?: string,
   executingApprovedPlan = false,
+  requiresPlanTaskOutcome = false,
 ): string {
   // 计划已获批准并进入执行时，任务分解阶段产出的 `userConstraints` 与
   // `relevantHistory` 属于「待审批」语境：它们往往写着"本轮不得实施计划内容、
@@ -145,16 +150,22 @@ export function formatCurrentTaskContext(
     "- Before dispatch_agent with agent_type=\"Explore\", write a self-contained exploration brief from the current request, task guidance, reusable history, and evidence already gathered: the concrete deliverable or decision, confirmed file paths and classes/methods/fields or line ranges, conclusions and their evidence, the specific unknowns to resolve, preferred entry points, the limited call chains to trace, areas and anchors that must not be read or explored again, relevant boundaries and failure paths, and the file paths, symbols, and line ranges the Explore report must return. If only a module-level entry is known, name that module and the symbols to locate and why; if no repository evidence exists, describe the behavior to find and the most likely layer without guessing paths or method names. Never send only broad requests such as \"explore the relevant code\", \"find the implementation\", or \"investigate further\", and never ask Explore to relocate anchors already confirmed in history.",
     "- When the evidence is sufficient, stop dispatching explorations immediately and edit, verify, report, or state the blocker.",
     `ID: ${task.id}`,
+    requiresPlanTaskOutcome && task.planDeliverable ? `成果：${task.planDeliverable}` : "",
+    requiresPlanTaskOutcome && task.planWriteFiles ? `声明的写入文件：${task.planWriteFiles.join("、") || "无"}` : "",
     upstreamRelay ? `### Upstream results (verified; do not re-verify)\n${upstreamRelay}` : "",
     `Execution guidance (how to carry out this task): ${task.executionGuidance}`,
     task.dependsOn.length > 0 ? `Depends on: ${task.dependsOn.join(", ")}` : "",
     task.acceptance ? `Acceptance criteria: ${task.acceptance}` : "",
+    requiresPlanTaskOutcome && task.verificationCommands?.length
+      ? `规定的前台验收命令（完成最后一次写入后，通过 bash 逐条原样执行，退出码须为 0）：\n${task.verificationCommands.join("\n")}` : "",
     task.progressStatus ? `Progress status: ${task.progressStatus}` : "",
     !executingApprovedPlan && formatTaskConstraints(task),
     !executingApprovedPlan && formatPackedHistory(task),
     singleSpecTask
       ? `Do not execute another task or change the plan/task list. After doing the work and checking acceptance, call ${SPEC_TASK_OUTCOME_TOOL} with completed or failed and the result. If user action is needed, call report_blocker. Plain text cannot complete the task.`
-      : "Use tools to execute this task. When done, stop calling tools and report the result concisely.",
+      : requiresPlanTaskOutcome
+        ? `只实施当前任务；完整批准正文是范围和兼容约束，不授权实施其他任务。实际完成并通过当前任务规定验证后，单独调用 ${PLAN_TASK_OUTCOME_TOOL}，提交当前 taskId、completed、result 和 verification；相关门禁未通过则如实提交 failed。与验收无关且有基线证据的既有失败放入 existingFailures，不覆盖任务结果。需要用户处理时调用 report_blocker。纯文本不是完成结果。`
+        : "Use tools to execute this task. When done, stop calling tools and report the result concisely.",
     "Final response format (unless the user explicitly requests a different format):",
     "- For multi-point analysis or reports, use Markdown headings (## / ###), short paragraphs separated by blank lines, and bullet or numbered lists for distinct findings, evidence, changes, and verification results as applicable.",
     "- Put code, SQL, configuration, or multi-line commands in fenced code blocks with a language tag when needed; keep identifiers and file paths in inline code.",

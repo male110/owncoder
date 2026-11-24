@@ -1,5 +1,5 @@
 import { type ParsedToolCall } from "./parser.ts";
-import { relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { assertSessionArtifactPath } from "../plans.ts";
 import { readChildProjectInformation } from "../project-information.ts";
 import { READ_CHILD_PROJECT_INFORMATION_TOOL } from "./enhanced-tools/read-tools.ts";
@@ -7,6 +7,7 @@ import type { ToolContext, ToolResult } from "./tools/types.ts";
 import { redactSecrets, isRedactionEnabled } from "./redact.ts";
 import { bool, fail, num, ok, str } from "./tools/shared.ts";
 import { statusEntry } from "./tools/shared.ts";
+import { fileFingerprint } from "./tools/fs-shared.ts";
 import type { TerminalEntry } from "./terminal.ts";
 import { writeEventLog } from "@owncoder/llm";
 import {
@@ -126,7 +127,16 @@ export async function executeTool(ctx: ToolContext, call: ParsedToolCall): Promi
   let result: ToolResult;
   try {
     ctx.signal?.throwIfAborted();
+    const editPath = ctx.onFileChange && typeof filePath === "string" && ["write_file", "append_file", "apply_patch"].includes(name)
+      ? resolve(ctx.workspaceRoot, filePath) : undefined;
+    const local = editPath ? relative(ctx.workspaceRoot, editPath).replaceAll("\\", "/") : undefined;
+    const baseline = editPath && local && local !== ".." && !local.startsWith("../") && !isAbsolute(local)
+      ? await fileFingerprint(editPath) : undefined;
+    ctx.signal?.throwIfAborted();
     const rawResult = await runTool(ctx, call);
+    if (rawResult.ok && rawResult.metadata?.kind === "file_mutation") {
+      for (const path of rawResult.metadata.paths) ctx.onFileChange?.("write", path, path === local ? baseline : undefined);
+    }
     ctx.signal?.throwIfAborted();
     // 工具出口保留完整脱敏结果，供模型消息、事件和历史使用。
     result = { ...rawResult, output: redactToolOutput(ctx, rawResult.output) };

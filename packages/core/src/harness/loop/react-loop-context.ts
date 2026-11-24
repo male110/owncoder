@@ -141,6 +141,10 @@ export interface ReActLoopContext {
   handoffRequested: boolean;
   handoffReport: string;
   specTaskReport?: SpecTaskReport;
+  planTaskOutcome?: import("./plan-task-outcome.ts").PlanTaskOutcome;
+  planTaskOutcomeReminded?: boolean;
+  /** 当前任务的验收命令 → 最后一次前台执行的退出码；写入或切换时清空。 */
+  planTaskCommandExits?: Map<string, number>;
   /**
    * 子代理已通过结构性收口工具提交最终交付物（Planner 的 submit_plan /
    * Explore 的 submit_report）：成功终态（区别于 handoff），剩余调用不再

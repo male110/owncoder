@@ -33,6 +33,7 @@ import {
   writeActiveMeta,
   writePlanFile,
   parseTasksFromMarkdown,
+  parseApprovedPlanTasks,
   normalizeTasks,
   selectNextPendingTask,
   activeMetaPath,
@@ -345,13 +346,15 @@ export async function approvePlan(
   }
 
   let body = await readPlanFile(root, path, r.id);
-  if (isPlannerPlanPath(path)) {
+  const versioned = isPlannerPlanPath(path);
+  if (versioned) {
     const planner = await readPlannerPlan(root, r.id);
     if (!planner || planner.path !== path || planner.mode !== r.mode) throw new Error("批准必须对应当前会话、模式和计划版本");
     if (planner.mode === "spec") throw new Error("Spec 计划仅授权只读设计，请在会话中批准");
     body = await approvePlannerPlan(root, r.id, planner);
   }
-  const tasks = normalizeTasks(opts?.tasks && opts.tasks.length > 0 ? opts.tasks : parseTasksFromMarkdown(body));
+  const tasks = versioned ? parseApprovedPlanTasks(body)
+    : normalizeTasks(opts?.tasks?.length ? opts.tasks : parseTasksFromMarkdown(body));
   const firstPending = selectNextPendingTask(tasks);
   const meta: ActivePlanMeta = {
     path,

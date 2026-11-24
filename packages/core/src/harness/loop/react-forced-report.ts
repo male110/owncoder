@@ -8,6 +8,7 @@
  * 该调用失败或仍无文本时，回退为拼接历史中已有的 assistant 文本。
  */
 import { chatCompletionStream, type ChatMessage } from "@owncoder/llm";
+import { parseApprovedPlanTasks } from "../../plans.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 
 export const PLANNER_BUDGET_DEGRADED_MARKER = "<!--planner-budget-degraded-->";
@@ -26,7 +27,7 @@ const FORCED_REPORT_INSTRUCTION = [
 export const PLANNER_FORCED_REPORT_INSTRUCTION = [
   "Your planning budget is exhausted. Stop researching now.",
   "Write the complete execution plan immediately in Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
-  "The plan must contain these five sections, each as its own markdown heading: `目标` (the goal, one or two sentences), `编号步骤` (numbered steps — each naming which file, which symbol, and what change to make), `相关文件` (workspace-relative paths with line or symbol evidence, one line of reason each), `风险与不确定性` (unknowns, assumptions, and anything that could not be verified — state them explicitly instead of guessing), `验证方式` (how to verify the change works).",
+  "按五段 Markdown 输出完整计划：目标 / 编号步骤 / 相关文件 / 风险与不确定性 / 验证方式。编号步骤按独立可验收的成果拆分，每项用缩进的列表行填写 `成果:`、`写入文件:`（逗号分隔的工作区相对路径，无则填无）、`依赖:`（无或 `task_N => 上游成果原文`）、`实现:`（文件、符号、动作、范围、兼容约束）、`验收:`（命令、预期结果、失败条件）。同一写入文件只能归属一个成果；仅当消费上游产物时才填依赖；若确实必须整图串行，在 `实现:` 引用前驱成果原文并说明用法。全局验证保留完整命令和预期结果；必须通过的前台 bash 命令用 `验证命令:` 逐行列出。",
   "Partial evidence is acceptable: unresolved points belong under 风险与不确定性. Returning no plan is not acceptable.",
 ].join(" ");
 
@@ -69,6 +70,9 @@ export async function forcedFinalReportWithStatus(
   instruction: string = FORCED_REPORT_INSTRUCTION,
 ): Promise<{ text: string; fromModel: boolean }> {
   const existing = ctx.lastAssistant.trim() || collectAssistantNotes(ctx);
+  const signal = ctx.opts.signal ?? ctx.toolCtx?.signal;
+  const planner = instruction === PLANNER_FORCED_REPORT_INSTRUCTION;
+  if (signal?.aborted) return { text: existing, fromModel: false };
   const callMessages: ChatMessage[] = [
     ...ctx.messages,
     { role: "user", content: instruction },
@@ -78,17 +82,22 @@ export async function forcedFinalReportWithStatus(
     const result = await chatCompletionStream(ctx.model, callMessages, {
       // 该轮机制上不给任何工具，模型只能输出文本。
       tools: [],
-      signal: ctx.opts.signal,
+      signal,
       apiKey: ctx.opts.llmApiKey,
       purpose: `react_loop#${ctx.stageId}#forced_final_report`,
       taskId: ctx.opts.sessionId,
       onDelta: (text: string) => ctx.opts.onEvent?.({ type: "assistant_delta", text }),
       onThinkingDelta: (text: string) => ctx.opts.onEvent?.({ type: "thinking_delta", text }),
     });
-    const text = result.choices[0]?.message?.content?.trim() ?? "";
-    if (text) return { text, fromModel: true };
+    if (signal?.aborted) return { text: existing, fromModel: false };
+    const choice = result.choices[0];
+    const text = choice?.message?.content?.trim() ?? "";
+    if (text && choice?.finish_reason !== "length") {
+      if (planner) parseApprovedPlanTasks(text, true);
+      return { text, fromModel: true };
+    }
   } catch (error) {
-    if (ctx.opts.signal?.aborted) {
+    if (signal?.aborted) {
       // 中止：保留已收集到的文本，不强行总结。
       return { text: existing, fromModel: false };
     }
@@ -97,7 +106,9 @@ export async function forcedFinalReportWithStatus(
   }
 
   return {
-    text: existing || `Explore reached the iteration limit (${reason}); no report text was produced.`,
+    text: existing || (planner
+      ? `Planner 未能生成完整的可批准计划（${reason}），未提交计划。`
+      : `Explore reached the iteration limit (${reason}); no report text was produced.`),
     fromModel: false,
   };
 }

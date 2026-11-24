@@ -556,10 +556,6 @@ export const taskDecomposeHandler: StageHandler = {
       return;
     }
     ctx.messages.push(...decomposeMessages);
-    if (approvedPlan && result.rawDecompose) {
-      result.rawDecompose.relevantHistory = [result.rawDecompose.relevantHistory, approvedPlan].filter(Boolean).join("\n\n");
-    }
-
     if (result.planToolCall) {
       ctx.state.planRequested = true;
       ctx.state.rawDecompose = result.rawDecompose;

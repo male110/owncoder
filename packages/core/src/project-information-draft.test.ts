@@ -6,7 +6,7 @@ import type { ModelRef } from "@owncoder/settings";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AskUserRequest } from "./harness/tools/types.ts";
 import { DRAFT_EXPLORATION_LIMITS as limits } from "./project-information-draft-exploration.ts";
-import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
+import { PROJECT_INFORMATION_DRAFT_LIMITS as draftLimits, createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
 import { PROJECT_INFORMATION_FILE, readWorkspaceProjectInformation } from "./project-information.ts";
 
 vi.mock("@owncoder/llm", () => ({ chatCompletion: vi.fn() }));
@@ -293,18 +293,17 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it.each([
-    { name: "显式跳过", final: respond("{}"), status: "skipped" },
-    { name: "空文本", final: respond(""), status: "skipped" },
-    { name: "非法格式", final: respond("无效 JSON"), status: "failed" },
-    { name: "仍请求工具", final: respond(null, [list(".", "late")]), status: "skipped" },
-  ])("不发布无工具收尾的$name 响应", async ({ final, status }) => {
-    const badBatch = Array.from({ length: 5 }, (_, i) => list(".", `too-many-${i}`));
-    steps(respond(null, [list()]), respond(JSON.stringify(defaultSeed), badBatch), final);
+    { name: "显式跳过", tail: [respond("{}")], status: "skipped", calls: 3 },
+    { name: "空文本", tail: [respond("")], status: "skipped", calls: 3 },
+    { name: "非法格式", tail: [respond("无效 JSON")], status: "failed", calls: 3 },
+    { name: "仍请求工具", tail: [respond(null, [list(".", "late")]), respond("{}")], status: "skipped", calls: 4 },
+  ])("工具轮内才评估最终稿：$name", async ({ tail, status, calls }) => {
+    const batch = Array.from({ length: 5 }, (_, i) => list(".", `too-many-${i}`));
+    steps(respond(null, [list()]), respond(null, batch), ...tail);
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status });
-    expect(complete).toHaveBeenCalledTimes(3);
-    expect(complete.mock.calls[2]?.[2]?.tools).toBeUndefined();
+    expect(complete).toHaveBeenCalledTimes(calls);
+    expect(complete.mock.calls.every(([, , opts]) => !!opts?.tools)).toBe(true);
     expect(opendir).toHaveBeenCalledOnce();
-    expect(JSON.stringify(complete.mock.calls[2]?.[1])).not.toContain("too-many");
     await expectMissing();
   });
 
@@ -331,39 +330,26 @@ describe("草拟工具协议、停止与发布", () => {
     expect(assistantIDs).toEqual(ids);
   });
 
-  it("失败工具也消耗 15 次总额度，之后只调用一次无工具收尾", async () => {
-    const failures = Array.from({ length: 14 }, (_, i) => call(`unknown-${i}`, "no_such_tool", {}));
-    const batches = [[list(), ...failures.slice(0, 3)], failures.slice(3, 7), failures.slice(7, 11), failures.slice(11)];
-    steps(...batches.map((batch) => respond(null, batch)), seed());
+  it("单批超过四个合法工具调用时全部执行，不截取也不拒绝", async () => {
+    const batch = [list(), ...Array.from({ length: 5 }, (_, i) => call(`unknown-${i}`, "unknown_tool", {}))];
+    steps(respond(null, batch), seed());
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
-    expect(complete).toHaveBeenCalledTimes(5);
-    expect(complete.mock.calls[4]?.[2]?.tools).toBeUndefined();
-    const tools = complete.mock.calls[4]?.[1].filter(({ role }) => role === "tool");
-    expect(tools).toHaveLength(limits.toolAttempts);
-    expect(tools?.filter(({ is_error }) => is_error)).toHaveLength(14);
+    expect(complete).toHaveBeenCalledTimes(2);
+    const tools = complete.mock.calls[1]?.[1].filter(({ role }) => role === "tool");
+    expect(tools).toHaveLength(6);
+    expect(tools?.filter(({ is_error }) => is_error)).toHaveLength(5);
   });
 
-  it("批次超过剩余额度时整批拒绝，不截取并执行其中一部分", async () => {
-    const failures = Array.from({ length: 13 }, (_, i) => call(`attempt-${i}`, "unknown_tool", {}));
-    const initial = [[list(), ...failures.slice(0, 3)], failures.slice(3, 7), failures.slice(7, 11), failures.slice(11)];
-    const rejected = [list("src", "would-list"), list(".", "would-repeat")];
-    await mkdir(join(workspaceRoot, "src"));
-    steps(...initial.map((batch) => respond(null, batch)), respond(null, rejected), respond("{}"));
+  it("累计工具尝试超过十五次仍继续，第三十二次模型调用保留给无工具收尾", async () => {
+    const batches = Array.from({ length: draftLimits.modelCalls - 1 }, (_, i) => respond(null, [call(`attempt-${i}`, "unknown_tool", {})]));
+    steps(...batches, respond("{}"));
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
-    expect(complete).toHaveBeenCalledTimes(6);
-    expect(complete.mock.calls[5]?.[2]?.tools).toBeUndefined();
-    expect(complete.mock.calls[5]?.[1].filter(({ role }) => role === "tool")).toHaveLength(14);
-    expect(opendir).toHaveBeenCalledOnce();
-  });
-
-  it("第八次模型调用保留给无工具收尾，拒绝第八轮的工具请求", async () => {
-    steps(respond(null, [list()]), ...Array.from({ length: 6 }, (_, i) => respond(null, [list(".", `repeat-${i}`)])),
-      respond(JSON.stringify(defaultSeed), [list(".", "final-tool")]));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
-    expect(complete).toHaveBeenCalledTimes(8);
-    expect(complete.mock.calls.map(([, , opts]) => !!opts?.tools)).toEqual([true, true, true, true, true, true, true, false]);
-    expect(opendir).toHaveBeenCalledOnce();
-    await expectMissing();
+    expect(complete).toHaveBeenCalledTimes(draftLimits.modelCalls);
+    expect(complete.mock.calls.map(([, , opts]) => !!opts?.tools))
+      .toEqual(Array.from({ length: draftLimits.modelCalls }, (_, i) => i < draftLimits.modelCalls - 1));
+    const tools = complete.mock.calls.at(-1)?.[1].filter(({ role }) => role === "tool");
+    expect(tools).toHaveLength(draftLimits.modelCalls - 1);
+    expect(tools?.every(({ is_error }) => is_error)).toBe(true);
   });
 
   it("无法解析的参数、未知工具与 I/O 失败只回送短错误", async () => {
@@ -415,16 +401,16 @@ describe("草拟工具协议、停止与发布", () => {
     await expectMissing();
   });
 
-  it("60 秒总时限适用于无工具收尾，超时不会发布", async () => {
+  it("总时限适用于无工具收尾，超时不会发布", async () => {
     const deadline = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
     try {
-      steps(respond(null, [list()]), respond(null, Array.from({ length: 5 }, (_, i) => list(".", `large-${i}`))), async () => {
+      steps(respond(null, [list()]), respond(null, [call("bad-name", "bad name", {})]), async () => {
         deadline.abort(new DOMException("超时", "TimeoutError"));
         return seed();
       });
       await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "failed", reason: "项目信息草拟超时", created: [] });
-      expect(timeout).toHaveBeenCalledWith(60_000);
+      expect(timeout).toHaveBeenCalledWith(draftLimits.timeoutMs);
       expect(complete.mock.calls[2]?.[2]?.tools).toBeUndefined();
       expect(link).not.toHaveBeenCalled();
       await expectMissing();
@@ -627,7 +613,7 @@ describe("有界只读工作区证据", () => {
     const reads = paths.map((path, i) => read(path, `file-${i}`, 1, long ? 2 : 1));
 
     const batches = long ? [[list()], dirsBatch, reads.slice(0, 4), reads.slice(4, 8)]
-      : [[list()], dirsBatch, reads.slice(0, 4), reads.slice(4, 8), reads.slice(8)];
+      : [[list()], dirsBatch, reads, [call("bad-name", "bad name", {})]];
     steps(...batches.map((batch) => respond(null, batch)), respond("{}"));
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
     const finalCall = complete.mock.calls.at(-1)!;

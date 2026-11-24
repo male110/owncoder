@@ -192,6 +192,8 @@ export async function toolRunScript(
   let toolCalls = 0;
   let timedOut = false;
   let aborted = false;
+  let closed = false;
+  const pendingFileOperations = new Set<Promise<ToolResult>>();
 
   // require 锚定工作区：三方包从用户项目 node_modules 解析；Node 内建
   // （含 node:fs 等）同样可导入——实现层不做限制（标准 Node 解析语义）。
@@ -223,7 +225,7 @@ export async function toolRunScript(
       throw new Error("tools.call 拒绝：run_script 不能递归调用自身");
     }
     if (timedOut) throw new ScriptTimeout();
-    if (aborted || ctx.signal?.aborted) throw new ScriptAborted();
+    if (closed || aborted || ctx.signal?.aborted) throw new ScriptAborted();
     if (toolCalls >= MAX_TOOL_CALLS) {
       throw new Error(
         `tools.call 预算耗尽：单次 run_script 最多 ${MAX_TOOL_CALLS} 次工具调用。`,
@@ -253,8 +255,17 @@ export async function toolRunScript(
       internalToolCall,
       availableTools: ctx.availableTools,
     };
-    const result = await executeTool(nestedCtx, call);
-    return { ok: result.ok, output: result.output };
+    const execution = executeTool(nestedCtx, call);
+    const tracked = ctx.onFileChange && [
+      "write_file", "append_file", "apply_patch", "undo_session_change", "save_experience", "save_spec", "save_design", "save_tasks",
+    ].includes(name);
+    if (tracked) pendingFileOperations.add(execution);
+    try {
+      const result = await execution;
+      return { ok: result.ok, output: result.output };
+    } finally {
+      if (tracked) pendingFileOperations.delete(execution);
+    }
   };
 
   const sandbox: Record<string, unknown> = {
@@ -519,7 +530,10 @@ export async function toolRunScript(
       `${collected}\n\n${note}\n\n_(run_script: ${toolCalls} 次工具调用, ${elapsed}ms)_`,
     );
   } finally {
+    if (ctx.onFileChange) closed = true;
     if (timer) clearTimeout(timer);
     if (onAbort) ctx.signal?.removeEventListener("abort", onAbort);
+    // 落盘中断后，先等已发出的文件操作就绪，再让 Planner 保存此次路径变更。
+    await Promise.allSettled(pendingFileOperations);
   }
 }

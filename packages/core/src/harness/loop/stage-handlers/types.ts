@@ -69,7 +69,9 @@ export interface SchedulerState {
   /** 仅在具体文件版本获批后设置的完整正文；执行前须再次校验。 */
   approvedAgentPlan?: string;
   /** 实际采用的计划及成功任务快照；后置验证通过后才能归档。 */
-  executedPlan?: { path: string; tasks: import("../../../plans.ts").TaskItem[] };
+  executedPlan?: { path: string; tasks: import("../../../plans.ts").TaskItem[]; requiresPlanSeal?: boolean };
+  /** 仅记录已满足的普通 Planner 后验契约；缺省时不能归档。 */
+  planPostVerify?: "passed" | "no_changed_files";
   /** 本轮统一任务运行状态（由 ReAct 回写）。 */
   taskRunState?: import("../../../task-run.ts").TaskRunState | null;
   specTaskSubmission?: import("../single-spec-task.ts").SpecTaskSubmission;

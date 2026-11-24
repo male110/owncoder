@@ -21,7 +21,12 @@ vi.mock("@owncoder/llm", async (importOriginal) => {
 
 const report = [
   "## Final Report", "### 目标", "实现登录重试", "### 步骤",
-  "1. 检查认证边界", "2. 修复登录重试并测试",
+  "1. 修复登录重试并测试",
+  "   - 成果: 可回归验证的登录重试",
+  "   - 写入文件: packages/auth/src/login.ts, packages/auth/src/login.test.ts",
+  "   - 依赖: 无",
+  "   - 实现: 在 login 函数中修复重试边界并补回归测试",
+  "   - 验收: 运行 login.test.ts，合法重试成功且次数不超限",
   "### 相关文件", "packages/auth/src/login.ts: 检索到入口",
   "### 风险与不确定性", "重试语义需要核对",
   "### 验证方式", "运行相关测试",
@@ -91,21 +96,15 @@ describe("版本化计划保存与审批", () => {
     expect(await requireAgentPlanApproval(ctx)).toBe(false);
   });
 
-  it("纯文本计划可以保存、批准并作为任务分解输入", async () => {
-    const plain = "先检查登录重试逻辑，再补回归测试。";
-    const saved = `## Final Report\n\n${plain}\n`;
-    const first = makeContext();
-    vi.mocked(first.toolCtx.dispatchSubagent!).mockResolvedValue(plain);
-    await runAgentPlanner(first, call);
-    expect(first.state.blocked).toBe(false);
-    expect(first.state.planApproval).toBe("pending_approval");
-    expect(first.state.awaitingUserConfirmation).toBe(true);
-    expect(await validatePlannerPlan(root, "session-a", first.state.plannerPlan!)).toBe(saved);
-
-    const approved = makeContext(first.history);
+  it("历史已落盘的纯文本计划仍可审批，作为完整的单项成果执行", async () => {
+    const body = `# 登录重试\n\n${"保留完整验证上下文。".repeat(100)}\n末尾的回归检查`;
+    const saved = await savePlannerPlan(root, "session-a", "agent", body);
+    const approved = makeContext([{ role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n<!--plan_saved:${saved.path}-->` }]);
     await resumeAgentPlan(approved);
     expect(approved.state.planApproval).toBe("approved");
-    expect(approved.opts.userMessage).toBe(saved);
+    expect(approved.opts.userMessage).toBe(`${body}\n`);
+    expect(approved.opts.activeTasks).toHaveLength(1);
+    expect(approved.opts.activeTasks?.[0]?.executionGuidance).toBe(body);
     expect(await requireAgentPlanApproval(approved)).toBe(true);
   });
 
@@ -143,7 +142,7 @@ describe("版本化计划保存与审批", () => {
     const approved = makeContext(first.history); await resumeAgentPlan(approved);
     const old = approved.state.plannerPlan!;
     const revision = makeContext(first.history, "请补充回滚方案");
-    const revised = report.replace("2. 修复登录重试并测试", "2. 修复登录重试并测试\n3. 补充回滚方案");
+    const revised = report.replace("重试语义需要核对", "重试语义需要核对；回滚时保留旧配置");
     vi.mocked(revision.toolCtx.dispatchSubagent!).mockResolvedValue(revised);
     await resumeAgentPlan(revision);
     const latest = (await readPlannerPlan(root, "session-a"))!;
@@ -325,14 +324,14 @@ describe("版本化计划保存与审批", () => {
     expect(await readPlannerPlan(root, "session-a")).toBeNull();
   });
 
-  it.each(["", "   \n\t  ", "## Final Report\n\n"])("正常返回但没有计划正文时，提交占位说明而不因格式暂停：%j", async (output) => {
+  it.each(["", "   \n\t  ", "## Final Report\n\n"])("没有有效计划正文时，拒绝保存占位说明：%j", async (output) => {
     const ctx = makeContext();
     vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue(output);
     await runAgentPlanner(ctx, call);
-    expect(ctx.state.blocked).toBe(false);
-    expect(ctx.state.planApproval).toBe("pending_approval");
-    const plan = (await readPlannerPlan(root, "session-a"))!;
-    expect(await validatePlannerPlan(root, "session-a", plan)).toContain("Planner 未提供计划正文");
+    expect(ctx.state.blocked).toBe(true);
+    expect(ctx.state.blockedReason).toContain("请重新生成完整计划");
+    expect(ctx.state.lastAssistant).not.toContain("<!--plan_saved:");
+    expect(await readPlannerPlan(root, "session-a")).toBeNull();
   });
 
   it("跨会话卡片、批准令牌和缓存执行状态不能复用", async () => {
@@ -422,17 +421,17 @@ describe("Planner 报告消费", () => {
 
 
   it.each([
-    ["## Final Report\n### 思路\n- 检查认证边界\n- 修复登录重试并测试", ""],
-    ["先检查登录重试逻辑，再补回归测试。", "## Final Report\n\n"],
-    ["先查现状。\n\n## Final Report\n\n- 补回归测试", "## Final Report\n\n"],
-  ])("不要求固定章节、标题或编号，并保留正文：%j", async (output, heading) => {
+    "## Final Report\n### 思路\n- 检查认证边界\n- 修复登录重试并测试",
+    "先检查登录重试逻辑，再补回归测试。",
+    report.replace(/   - 验收:.*\n/, ""),
+  ])("新生成计划不符合成果契约时重新生成，不交付审批卡：%j", async (output) => {
     const ctx = makeContext();
     vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue(` \n${output}\n `);
     await runAgentPlanner(ctx, call);
-    expect(ctx.state.blocked).toBe(false);
-    expect(ctx.state.planApproval).toBe("pending_approval");
-    const plan = (await readPlannerPlan(root, "session-a"))!;
-    expect(await validatePlannerPlan(root, "session-a", plan)).toBe(`${heading}${output}\n`);
+    expect(ctx.state.blocked).toBe(true);
+    expect(ctx.state.planApproval).toBe("unavailable");
+    expect(ctx.state.blockedReason).toContain("请重新生成完整计划");
+    expect(await readPlannerPlan(root, "session-a")).toBeNull();
   });
 
   it("向 Planner 调用转发分解阶段相关历史", async () => {

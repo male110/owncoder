@@ -20,7 +20,8 @@ vi.mock("../../../verification.ts", () => ({
   },
 }));
 
-import { runPostVerify, sealPostVerifyFailure } from "../verify.ts";
+import { postVerifyHandler, runPostVerify, sealPostVerifyFailure } from "../verify.ts";
+import type { StageHandlerContext } from "../types.ts";
 
 function failedResult(summary = "typecheck failed"): VerificationResult {
   return normalizeVerificationResult({
@@ -209,6 +210,30 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     expect(state.blockedReason).toMatch(/engine boom/);
     expect(state.taskRunState?.verification.checks[0]?.source).toBe("post_verify");
     expect(state.taskRunState?.verification.checks[0]?.blocking).toBe(true);
+  });
+});
+
+describe("普通 Planner 后验阶段", () => {
+  it.each([
+    { paths: ["src/plan.ts", "src/plan.ts"], enabled: true, expected: "passed" },
+    { paths: ["src/plan.ts"], enabled: false, expected: undefined },
+    { paths: [], enabled: true, expected: "no_changed_files" },
+    { paths: undefined, enabled: true, expected: undefined },
+  ])("仅以本版本路径确认后验：$expected，启用=$enabled", async ({ paths, enabled, expected }) => {
+    verifyMock.mockReset().mockResolvedValue(passedResult());
+    const toolCtx = makeToolCtx(["src/unrelated.ts"]);
+    const ctx = {
+      opts: makeOpts({ enableVerification: enabled }), toolCtx, messages: [], history: [], memory: makeMemory(), tracer: makeTracer(),
+      node: { id: "postverify", type: "post_verify" }, state: {
+        executedPlan: { path: "plan.md", requiresPlanSeal: true, tasks: [{ planChangedPaths: paths }] },
+        taskRunState: createTaskRunState("planner-post-verify"),
+      },
+    } as unknown as StageHandlerContext;
+    await postVerifyHandler.run(ctx);
+    expect(ctx.state.planPostVerify).toBe(expected);
+    expect(toolCtx.touchedPaths).toEqual(["src/unrelated.ts"]);
+    if (expected === "passed") expect(verifyMock).toHaveBeenCalledExactlyOnceWith(["src/plan.ts"]);
+    else expect(verifyMock).not.toHaveBeenCalled();
   });
 });
 

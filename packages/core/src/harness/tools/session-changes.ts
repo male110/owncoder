@@ -1,6 +1,7 @@
 import type { ChangeFile } from "../../changes.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
 import { fail, normalizeRel, ok, toAbs } from "./shared.ts";
+import { fileFingerprint } from "./fs-shared.ts";
 
 function formatPending(
   checkpointId: string | null,
@@ -113,6 +114,7 @@ export async function toolUndoSessionChange(
     }
   }
 
+  if (ctx.onFileChange) ctx.onFileChange("undo", rel, await fileFingerprint(toAbs(ctx.workspaceRoot, rel)));
   const after = await ctx.sessionChanges.getPendingChanges();
   const remaining =
     after.files.length === 0

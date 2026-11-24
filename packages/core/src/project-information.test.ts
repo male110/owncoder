@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CHILD_PROJECT_INFORMATION_LIMITS,
   createProjectInformationSnapshotLoader,
   PROJECT_INFORMATION_FILE,
   PROJECT_INFORMATION_LIMITS,
@@ -91,13 +92,14 @@ describe("项目信息格式和预算", () => {
     expect(result.visibleIndex.map((entry) => entry.id)).toEqual(["kept"]);
   });
 
-  it.each(["workspace", "child"] as const)("%s 渲染恰好 4096 字节时不省略，多一个字节则省略整条", (scope) => {
+  it.each(["workspace", "child"] as const)("%s 渲染恰好达到渲染预算时不省略，多一个字节则省略整条", (scope) => {
+    const limit = (scope === "child" ? CHILD_PROJECT_INFORMATION_LIMITS : PROJECT_INFORMATION_LIMITS).renderedBytes;
     const sample = validateProjectInformation(decisions("x"), scope);
     if (sample.status !== "available") throw new Error(sample.reason);
-    const body = "x".repeat(4096 - Buffer.byteLength(sample.text) + 1);
+    const body = "x".repeat(limit - Buffer.byteLength(sample.text) + 1);
     const exact = validateProjectInformation(decisions(body), scope);
     if (exact.status !== "available") throw new Error(exact.reason);
-    expect(Buffer.byteLength(exact.text)).toBe(4096);
+    expect(Buffer.byteLength(exact.text)).toBe(limit);
     expect(exact.omitted).toBe(false);
     const oversized = validateProjectInformation(decisions(body + "x"), scope);
     if (oversized.status !== "available") throw new Error(oversized.reason);
@@ -105,13 +107,27 @@ describe("项目信息格式和预算", () => {
     expect(oversized.text).not.toContain("xxx");
   });
 
-  it("接受 40 行及 8 KiB 的精确上限，但拒绝超出的整份资料", () => {
-    const fortyLines = decisions("长期决定") + "- 其他决定\n".repeat(36);
-    expect(validateProjectInformation(fortyLines, "workspace").status).toBe("available");
-    expect(validateProjectInformation(fortyLines + "- 超限\n", "workspace")).toMatchObject({ status: "invalid-format", reason: expect.stringContaining("40 行") });
+  it("接受文件行数与 8 KiB 的精确上限，但拒绝超出的整份资料", () => {
+    const fullLines = `${header}## 已确认决定\n` + "- 其他决定\n".repeat(PROJECT_INFORMATION_LIMITS.lines - 3);
+    expect(validateProjectInformation(fullLines, "workspace").status).toBe("available");
+    expect(validateProjectInformation(fullLines + "- 超限\n", "workspace")).toMatchObject({
+      status: "invalid-format", reason: expect.stringContaining(`${PROJECT_INFORMATION_LIMITS.lines} 行`),
+    });
     const exactBytes = decisions("x".repeat(8192 - Buffer.byteLength(decisions(""))));
     expect(validateProjectInformation(exactBytes, "workspace").status).toBe("available");
     expect(validateProjectInformation(exactBytes + "x", "workspace")).toMatchObject({ status: "invalid-format", reason: expect.stringContaining("8 KiB") });
+  });
+
+  it("子项目作用域使用更宽松预算，并拒绝写入工作区总览条目", () => {
+    expect(CHILD_PROJECT_INFORMATION_LIMITS).toMatchObject({ lines: 400, fileBytes: 48 * 1024, renderedBytes: 16384 });
+    expect(PROJECT_INFORMATION_LIMITS).toMatchObject({ lines: 64, fileBytes: 8192, renderedBytes: 4096 });
+    const body = (text: string) => `${header}## 可核实事实\n- ${text}\n`;
+    const many = body("事实正文") + "- 补充事实\n".repeat(200);
+    expect(validateProjectInformation(many, "child").status).toBe("available");
+    expect(validateProjectInformation(many, "workspace")).toMatchObject({ status: "invalid-format", reason: expect.stringContaining("64 行") });
+    expect(validateProjectInformation(many + "- 超出\n".repeat(200), "child")).toMatchObject({
+      status: "invalid-format", reason: expect.stringContaining("400 行"),
+    });
   });
 });
 

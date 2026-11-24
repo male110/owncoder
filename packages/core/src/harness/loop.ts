@@ -742,10 +742,40 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     const executedPlan = state.executedPlan;
     if (executedPlan && !state.aborted && !opts.signal?.aborted && !state.blocked
       && !state.awaitingUserConfirmation && !state.handoffRequested && !state.successRejected && !state.postVerifyFailed) {
-      if (state.planApproval === "approved" && state.plannerPlan?.path === executedPlan.path) {
-        await completePlannerPlan(opts.workspaceRoot, sessionId, state.plannerPlan, executedPlan.tasks);
+      if (executedPlan.requiresPlanSeal) {
+        let reason: string | undefined;
+        if (state.planApproval !== "approved" || state.plannerPlan?.path !== executedPlan.path) {
+          reason = "计划未归档：执行结果未绑定到当前批准版本。";
+        } else if (!state.planPostVerify) {
+          reason = "计划未归档：后验阶段尚未通过。请启用 post_verify 后续跑；已完成的任务不会重做。";
+        } else if (!state.taskRunState) {
+          reason = "计划未归档：缺少全局执行状态，无法确认成功门禁。";
+        } else {
+          const sealed = sealTaskRunSuccess(state.taskRunState, { requiresVerification: state.planPostVerify === "passed" });
+          state.taskRunState = sealed.state;
+          if (!sealed.ok) reason = sealed.reason ?? "计划未归档：全局成功门禁未通过。";
+        }
+        if (reason) {
+          state.blocked = state.successRejected = true;
+          state.blockedReason = reason;
+          if (state.taskRunState && state.taskRunState.phase !== "failed") {
+            state.taskRunState = applyTaskEvent(state.taskRunState, {
+              type: "phase_changed", taskId: state.taskRunState.taskId, phase: "blocked", reason,
+            });
+          }
+          state.lastAssistant = [state.lastAssistant, reason].filter(Boolean).join("\n\n");
+          const last = history.at(-1);
+          if (last?.role === "assistant") last.content = state.lastAssistant;
+          else history.push({ role: "assistant", content: state.lastAssistant });
+          opts.onEvent?.({ type: "assistant_delta", text: `\n\n${reason}` });
+        }
       }
-      completedPlanPath = executedPlan.path;
+      if (!state.blocked) {
+        if (state.planApproval === "approved" && state.plannerPlan?.path === executedPlan.path) {
+          await completePlannerPlan(opts.workspaceRoot, sessionId, state.plannerPlan, executedPlan.tasks);
+        }
+        completedPlanPath = executedPlan.path;
+      }
     }
     console.log(ts(`scheduler done`));
   } catch (stageError) {
@@ -768,9 +798,14 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       },
     });
     opts.onEvent?.({ type: "error", message: `Stage error: ${msg}` });
-    if (opts.singleSpecTask) {
+    if (opts.singleSpecTask || state.planApproval === "approved") {
       state.blocked = true;
-      state.blockedReason = `Stage error: ${msg}`;
+      state.blockedReason = state.planApproval === "approved" ? `计划执行已暂停：${msg}` : `Stage error: ${msg}`;
+      if (state.planApproval === "approved") {
+        state.successRejected = true;
+        state.lastAssistant = [state.lastAssistant, state.blockedReason].filter(Boolean).join("\n\n");
+        history.push({ role: "assistant", content: state.lastAssistant });
+      }
     }
     return finishWithRoundsPersist(state.lastAssistant || msg);
   }

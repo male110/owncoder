@@ -5,7 +5,10 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 
 export const PROJECT_INFORMATION_FILE = ".owncoder/project-information.md";
-export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 40, fileBytes: 8192, renderedBytes: 4096 });
+/** 工作区总览：需容纳仓库说明、子项目索引、依赖关系与全局规范。 */
+export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 64, fileBytes: 8192, renderedBytes: 4096 });
+/** 子项目架构文档：八个固定模块更详尽，故预算按 scope 单独放宽。 */
+export const CHILD_PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 400, fileBytes: 48 * 1024, renderedBytes: 16384 });
 
 export interface ProjectInformationIndexEntry {
   readonly id: string;
@@ -16,6 +19,17 @@ export interface ProjectInformationIndexEntry {
 }
 
 type Scope = "workspace" | "child";
+
+function limitsFor(scope: Scope) {
+  return scope === "child" ? CHILD_PROJECT_INFORMATION_LIMITS : PROJECT_INFORMATION_LIMITS;
+}
+
+function budgetReason(scope: Scope) {
+  return scope === "child"
+    ? { file: "48 KiB", lines: "400 行" }
+    : { file: "8 KiB", lines: "64 行" };
+}
+
 type FailureStatus = "missing" | "unreadable" | "invalid-format" | "outside-workspace" | "not-regular-file";
 type Failure = Readonly<{ status: FailureStatus; reason: string }>;
 export type ProjectInformationSnapshot = Failure | Readonly<{
@@ -64,12 +78,12 @@ function render(scope: Scope, updatedOn: string, entries: readonly Entry[]): Pro
     ...entries.filter((entry) => entry.section !== "定位索引" && entry.section !== "拟议／待确认" && !entry.critical),
   ];
   const complete = header + blocks(ordered) + footer;
-  const omitted = Buffer.byteLength(complete) > PROJECT_INFORMATION_LIMITS.renderedBytes;
+  const omitted = Buffer.byteLength(complete) > limitsFor(scope).renderedBytes;
   const visible: Entry[] = [];
   if (omitted) {
     for (const entry of ordered) {
       const candidate = header + blocks([...visible, entry]) + omission + footer;
-      if (Buffer.byteLength(candidate) <= PROJECT_INFORMATION_LIMITS.renderedBytes) visible.push(entry);
+      if (Buffer.byteLength(candidate) <= limitsFor(scope).renderedBytes) visible.push(entry);
     }
   } else {
     visible.push(...ordered);
@@ -89,12 +103,12 @@ function render(scope: Scope, updatedOn: string, entries: readonly Entry[]): Pro
  * 草稿需通过格式校验且未发生预算省略；长期性、事实依据与敏感内容由起草和审阅环节判断。
  */
 export function validateProjectInformation(source: string, scope: Scope): ProjectInformationSnapshot {
-  if (Buffer.byteLength(source) > PROJECT_INFORMATION_LIMITS.fileBytes) {
-    return failure("invalid-format", "项目信息超过 8 KiB 文件预算");
+  if (Buffer.byteLength(source) > limitsFor(scope).fileBytes) {
+    return failure("invalid-format", `项目信息超过 ${budgetReason(scope).file} 文件预算`);
   }
   const normalized = source.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").replace(/\n$/u, "");
   const lines = normalized.split("\n");
-  if (lines.length > PROJECT_INFORMATION_LIMITS.lines) return failure("invalid-format", "项目信息超过 40 行文件预算");
+  if (lines.length > limitsFor(scope).lines) return failure("invalid-format", `项目信息超过 ${budgetReason(scope).lines} 文件预算`);
   if (lines[0] !== "# 项目信息 v1") return failure("invalid-format", "项目信息版本不受支持");
   const updatedOn = /^更新日期: (\d{4}-\d{2}-\d{2})$/u.exec(lines[1] ?? "")?.[1];
   const date = updatedOn ? new Date(`${updatedOn}T00:00:00.000Z`) : undefined;
@@ -257,7 +271,7 @@ async function readProjectInformation(workspaceRoot: string, scope: Scope, direc
   const root = await checkRoot(workspaceRoot);
   if ("status" in root) return root;
   const parts = [...(child?.split("/") ?? []), ...PROJECT_INFORMATION_FILE.split("/")];
-  const source = await readBoundedText(root.target, parts, PROJECT_INFORMATION_LIMITS.fileBytes);
+  const source = await readBoundedText(root.target, parts, limitsFor(scope).fileBytes);
   return "status" in source ? source : validateProjectInformation(source.text, scope);
 }
 
@@ -311,10 +325,11 @@ export async function readProjectInformationVersion(workspaceRoot: string, direc
   try {
     const scope = parts.length ? await checkFile(root.target, parts, true) : root;
     if ("status" in scope) return scope;
+    const scopeName = parts.length ? "child" : "workspace";
     const fileParts = [...parts, ...PROJECT_INFORMATION_FILE.split("/")];
     const before = await checkFile(root.target, fileParts);
     if ("status" in before) return before;
-    const raw = await readBoundedText(root.target, fileParts, PROJECT_INFORMATION_LIMITS.fileBytes, true);
+    const raw = await readBoundedText(root.target, fileParts, limitsFor(scopeName).fileBytes, true);
     if ("status" in raw) return raw;
     const after = await checkFile(root.target, fileParts);
     if ("status" in after) return after;

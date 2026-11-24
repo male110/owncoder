@@ -125,6 +125,8 @@ export interface ToolContext {
   /** Mutable file snapshots for the active turn checkpoint. */
   fileSnapshots?: FileSnapshot[];
   touchedPaths?: string[];
+  /** 已落盘的文件操作；指纹是写入前或撤销后的内容，null 表示文件不存在。 */
+  onFileChange?: (operation: "write" | "undo", path: string, fingerprint?: string | null) => void;
   /** Confirm dangerous bash when settings require it. */
   confirmDangerousBash?: (command: string) => Promise<boolean>;
   /** Auto-approve dangerous bash commands (settings modes.agent.autoApproveBash).
@@ -231,7 +233,8 @@ export interface FileMutationResultMetadata {
   paths: string[];
 }
 
-export type ToolResultMetadata = ReadFileResultMetadata | ReadOutlineResultMetadata | FileMutationResultMetadata;
+export type ToolResultMetadata = ReadFileResultMetadata | ReadOutlineResultMetadata | FileMutationResultMetadata
+  | { kind: "command_exit"; exitCode: number; foreground: boolean };
 
 export interface ToolResult {
   ok: boolean;

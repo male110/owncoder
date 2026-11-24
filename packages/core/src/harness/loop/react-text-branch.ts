@@ -8,7 +8,9 @@
  */
 import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep, selectNextStep } from "../agent-reasoning.ts";
+import { createAutoFixState } from "../auto-fix.ts";
 import { selectNextPendingTask } from "../../plans.ts";
+import { createTaskRunState } from "../../task-run.ts";
 import { resetOutputTrackingForNewTask, updateStateAfterResponse } from "./termination.ts";
 import { shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
 import { isExplorationComplete } from "./react-steps.ts";
@@ -17,15 +19,18 @@ import { buildUpstreamRelay } from "./upstream-relay.ts";
 import { lastAssistantSummaryFromHistory } from "./react-prompt.ts";
 import {
   activeInformationTask,
+  applyRunEvent,
   exitNoPendingTasks,
   finalizeSuccess,
   finalizeTerminal,
+  pauseForMissingPlanOutcome,
   persistTaskUpdate,
   syncLoopTask,
 } from "./react-finalize.ts";
 import type { NormalizedUsage } from "../observability.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
 import { SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
+import { missingPlanTaskOutcome, usesPlanTaskOutcome, type PlanTaskOutcome } from "./plan-task-outcome.ts";
 
 /** 工具执行后纯文本 nudge 的最大注入次数（一旦消耗不回退）。 */
 const maxPostToolTextNudges = 2;
@@ -146,7 +151,18 @@ export async function handleTextResponse(
     return { kind: "continue" };
   }
 
-  // ── Hard step-driver: model reported text ⇒ current task done/failed ⇒ advance ──
+  if (ctx.currentTask && usesPlanTaskOutcome(ctx.opts)) {
+    const reason = missingPlanTaskOutcome(ctx.currentTask.id);
+    if (!ctx.planTaskOutcomeReminded && ctx.loopState.iteration + 1 < ctx.terminationConfig.maxIterations) {
+      ctx.planTaskOutcomeReminded = true;
+      ctx.messages.push({ role: "assistant", content });
+      ctx.messages.push({ role: "system", content: `${reason} 请补交当前任务的结构化结果，不要重做已验证工作。` });
+      return { kind: "continue" };
+    }
+    return { kind: "return", result: pauseForMissingPlanOutcome(ctx, content) };
+  }
+
+  // 未使用结构化结果协议的旧执行路径保留原来的文本判定。
   if (ctx.taskDriven && ctx.currentTask && content.trim()) {
     updateStateAfterResponse(ctx.loopState, {
       content,
@@ -156,63 +172,7 @@ export async function handleTextResponse(
       cost: (responseUsage.promptTokens / 1000) * 0.002 + (responseUsage.completionTokens / 1000) * 0.01,
     });
     ctx.history.push({ role: "assistant", content });
-    const failed = isFailureReport(content);
-    ctx.currentTask.status = failed ? "failed" : "completed";
-    // 保留完整任务报告，避免后续任务状态只拿到报告开头。
-    ctx.currentTask.result = content;
-    ctx.taskReports.push({
-      taskId: ctx.currentTask.id,
-      executionGuidance: ctx.currentTask.executionGuidance,
-      status: ctx.currentTask.status,
-      report: content,
-    });
-    logReasoningStep(ctx.reasoningTrace, {
-      type: "observation",
-      content: `Task ${ctx.currentTask.id} → ${ctx.currentTask.status}: ${ctx.currentTask.result}`,
-      timestamp: Date.now(),
-    });
-    const justDone = ctx.currentTask;
-    const next = failed && ctx.opts.activePlan ? null : selectNextPendingTask(ctx.tasks);
-    ctx.currentTask = next;
-    syncLoopTask(ctx);
-
-    if (next) {
-      // Previous task's similar-output / stop / text-only counters must not
-      // terminate the next task on the following iteration's checkTermination.
-      resetOutputTrackingForNewTask(ctx.loopState);
-      // Isolate LLM context: drop previous task's assistant/tool turns so
-      // the next task starts from the stable prefix only (no prior report).
-      isolateMessagesForNextTask(ctx.messages, ctx.messagePrefixLen);
-      ctx.postToolTextNudgeCount = 0;
-      ctx.consecutiveReadonlyIters = 0;
-      // 新任务的文件读取从零计：上一任务的预算不带入下一任务。
-      ctx.sameFileReads.clear();
-      ctx.prevIterHadToolCalls = false;
-      next.status = "in_progress";
-      await persistTaskUpdate(ctx, next.id);
-      // Upstream relay: 把上游终态报告压成下游 brief 摘要，缓存在 ctx，
-      // 由 react-llm-call 在 next 首次调用时注入。失败已内部降级，不阻塞切换。
-      if (next.dependsOn.length > 0) {
-        const relay = await buildUpstreamRelay(ctx, next);
-        if (relay) ctx.upstreamRelays.set(next.id, relay);
-      }
-      writeEventLog({
-        category: "react_loop",
-        message: `任务切换：已隔离上一任务 messages，开始 ${next.id}`,
-        details: {
-          stageId: ctx.stageId,
-          iteration: i,
-          completedTaskId: justDone.id,
-          completedStatus: justDone.status,
-          nextTaskId: next.id,
-          messagePrefixLen: ctx.messagePrefixLen,
-          messagesLen: ctx.messages.length,
-          retainedReports: ctx.taskReports.length,
-        },
-      });
-      return { kind: "continue" };
-    }
-    return { kind: "return", result: await exitNoPendingTasks(ctx) };
+    return advanceTask(ctx, { status: isFailureReport(content) ? "failed" : "completed", report: content });
   }
 
   if (content.trim()) {
@@ -276,4 +236,57 @@ export async function handleTextResponse(
       documentWorkflow: ctx.documentWorkflowUpdate,
     }),
   };
+}
+
+
+/** 仅消费明确的终态；落盘后才选择并开始下一项。 */
+export async function advanceTask(ctx: ReActLoopContext, outcome: PlanTaskOutcome): Promise<TextBranchOutcome> {
+  const task = ctx.currentTask!;
+  task.status = outcome.status;
+  task.result = outcome.report;
+  if (outcome.submission) task.planTaskOutcome = outcome.submission;
+  ctx.taskReports.push({ taskId: task.id, executionGuidance: task.executionGuidance, status: outcome.status, report: outcome.report });
+  logReasoningStep(ctx.reasoningTrace, {
+    type: "observation", content: `任务 ${task.id} → ${task.status}: ${task.result}`, timestamp: Date.now(),
+  });
+  const stopLegacyPlan = outcome.status === "failed" && ctx.opts.activePlan && !usesPlanTaskOutcome(ctx.opts);
+  const next = stopLegacyPlan ? null : selectNextPendingTask(ctx.tasks);
+  ctx.currentTask = next;
+  syncLoopTask(ctx);
+  if (!next) return { kind: "return", result: await exitNoPendingTasks(ctx) };
+
+  resetOutputTrackingForNewTask(ctx.loopState);
+  isolateMessagesForNextTask(ctx.messages, ctx.messagePrefixLen);
+  ctx.postToolTextNudgeCount = 0;
+  ctx.consecutiveReadonlyIters = 0;
+  ctx.sameFileReads.clear();
+  ctx.prevIterHadToolCalls = false;
+  ctx.planTaskOutcome = undefined;
+  ctx.planTaskOutcomeReminded = false;
+  ctx.planTaskCommandExits?.clear();
+  if (usesPlanTaskOutcome(ctx.opts)) {
+    if (next.status === "pending") next.planChangedPaths ??= [];
+    ctx.autoFixState = createAutoFixState();
+    ctx.autoFixFailureSummary = null;
+    if (ctx.taskRunState) {
+      const state = ctx.taskRunState;
+      ctx.taskRunState = { ...state, repairAttempts: 0, verification: createTaskRunState(state.taskId).verification };
+      applyRunEvent(ctx, { type: "phase_changed", taskId: state.taskId, phase: "executing" });
+    }
+  }
+  next.status = "in_progress";
+  await persistTaskUpdate(ctx, next.id);
+  if (next.dependsOn.length > 0) {
+    const relay = await buildUpstreamRelay(ctx, next);
+    if (relay) ctx.upstreamRelays.set(next.id, relay);
+  }
+  writeEventLog({
+    category: "react_loop",
+    message: `任务切换：已隔离上一任务 messages，开始 ${next.id}`,
+    details: {
+      stageId: ctx.stageId, completedTaskId: task.id, completedStatus: task.status, nextTaskId: next.id,
+      messagePrefixLen: ctx.messagePrefixLen, messagesLen: ctx.messages.length, retainedReports: ctx.taskReports.length,
+    },
+  });
+  return { kind: "continue" };
 }

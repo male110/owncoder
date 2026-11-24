@@ -97,7 +97,14 @@ const instruction = `为 OwnCoder 草拟简短的长期项目信息。必须先�
 空项目只输出 {"seed": {"目标": "…", "首阶段完成定义": "…", "技术栈": "…", "结构约定": "…"}, "pending": ["…"]}；seed 只填用户已明确的条目，pending 只列与四项相关的未决点。seed 的值及 decisions 各项必须直接引用 effectiveInput 中连续的单行文字，不可从文件引用或改写。
 已有项目输出 {"facts": [{"entry": "证据中的原样目录项"}], "decisions": ["用户明确的长期决定"], "proposals": ["尚未确认的有用建议"], "conflicts": ["冲突或过时的内容，说明来源及需核实之处"], "children": [{"directory": "已经成功列出的子项目相对路径", "id": "短标识", "name": "名称", "responsibility": "职责", "whenToRead": "阅读时机", "facts": [], "decisions": [], "proposals": [], "conflicts": []}]}。事实条目必须原样出现在其所属目录的工具结果中，只保留必要定位，不输出未经核实的文件内容或运行命令。仅在文件中出现的约定只列为拟议，冲突列为待确认。没有本地长期信息的子项目不要输出。`;
 
-const draftLimits = { modelCalls: 8, batchSize: 4, responseBytes: 24_576, historyBytes: 96 * 1024, timeoutMs: 60_000 };
+// 工具调用次数不设上限，探索深度只由模型循环次数与总时限约束；其余为体积与时间安全边界。
+export const PROJECT_INFORMATION_DRAFT_LIMITS = Object.freeze({
+  modelCalls: 32,
+  responseBytes: 24_576,
+  historyBytes: 96 * 1024,
+  timeoutMs: 600_000,
+});
+const draftLimits = PROJECT_INFORMATION_DRAFT_LIMITS;
 const toolCallID = /^[A-Za-z0-9_-]{1,128}$/u;
 const toolName = /^[A-Za-z0-9_-]{1,64}$/u;
 const protocolPlaceholderID = /^call_(?:response_)?\d+$/u;
@@ -145,7 +152,6 @@ async function exploreProjectInformationDraft(turn: Turn, request: DraftRequest,
       history.push({ role: "user", content: '还没有成功列出根目录。请先调用 list_dir({"path":"."})，不要直接给稿。' });
       continue;
     }
-    if (calls.length > Math.min(draftLimits.batchSize, session.remainingToolAttempts)) break;
     const batchIDs = new Set<string>();
     const paired: Array<{ call: ToolCall; rawArguments: string }> = [];
     for (const call of calls) {

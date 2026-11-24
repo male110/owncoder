@@ -6,6 +6,7 @@ import {
   PLANNER_FORCED_REPORT_INSTRUCTION,
 } from "./react-forced-report.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
+import { parseApprovedPlanTasks } from "../../plans.ts";
 
 vi.mock("@owncoder/llm", async (importOriginal) => ({
   ...await importOriginal<typeof import("@owncoder/llm")>(),
@@ -29,15 +30,15 @@ function makeCtx(extra: Record<string, unknown> = {}): ReActLoopContext {
   } as unknown as ReActLoopContext;
 }
 
-function mockResponse(content: string) {
+function mockResponse(content: string, finishReason = "stop") {
   vi.mocked(chatCompletionStream).mockResolvedValueOnce({
-    choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
+    choices: [{ message: { role: "assistant", content }, finish_reason: finishReason }],
   } as Awaited<ReturnType<typeof chatCompletionStream>>);
 }
 
 describe("forcedFinalReport", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.mocked(chatCompletionStream).mockReset();
   });
 
   it("提示词要求 Markdown 报告，Markdown 回答原样返回", async () => {
@@ -87,46 +88,56 @@ describe("forcedFinalReport", () => {
   it("中止时保留已收集文本，不强行总结", async () => {
     const aborted = new AbortController();
     aborted.abort();
-    vi.mocked(chatCompletionStream).mockRejectedValueOnce(Object.assign(new Error("aborted"), { name: "AbortError" }));
+
     const ctx = makeCtx({
       lastAssistant: "中断前文本",
       opts: { sessionId: "x", signal: aborted.signal, llmApiKey: "k", onEvent: vi.fn() },
     });
     const out = await forcedFinalReport(ctx, "cap");
     expect(out).toBe("中断前文本");
+    expect(chatCompletionStream).not.toHaveBeenCalled();
   });
 });
 
 describe("forcedFinalReportWithStatus — Planner 契约强制收口", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.mocked(chatCompletionStream).mockReset();
   });
 
-  it("Planner 指令要求五段计划结构，模型产出计划时 fromModel=true", async () => {
+  it("Planner 降级计划满足父级严格解析，且保留长正文", async () => {
     const plan = [
       "目标",
       "### 目标", "优化 Planner 收口。",
-      "### 编号步骤", "1. 修改 `react.ts` 的终态分支。",
+      "### 编号步骤", "1. 调整终态分支", "   - 成果: 终态可区分",
+      "   - 写入文件: packages/core/src/harness/loop/react.ts", "   - 依赖: 无",
+      "   - 实现: 区分成功和缺少报告", "   - 验收: 无报告时不得成功", "   - 验证命令: pnpm test",
       "### 相关文件", "- `packages/core/src/harness/loop/react.ts`",
-      "### 风险与不确定性", "- 下游调用未确认。",
-      "### 验证方式", "- 运行 vitest。",
+      "### 风险与不确定性", "- 下游调用未确认。".repeat(400),
+      "### 验证方式", "- 运行 pnpm test，退出码非零即失败。",
     ].join("\n");
     mockResponse(plan);
     const ctx = makeCtx({ lastAssistant: "现在读取下一个文件…" });
     const out = await forcedFinalReportWithStatus(ctx, "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
     expect(out.fromModel).toBe(true);
     expect(out.text).toBe(plan);
+    expect(parseApprovedPlanTasks(out.text, true)).toMatchObject([{ verificationCommands: ["pnpm test"] }]);
     const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
     for (const section of ["目标", "编号步骤", "相关文件", "风险与不确定性", "验证方式"]) {
       expect(instruction.content).toContain(section);
     }
   });
 
-  it("没有固定章节或编号的新文本也可作为强制报告", async () => {
-    const plan = "先检查登录重试逻辑，再补回归测试。";
-    mockResponse(plan);
-    const out = await forcedFinalReportWithStatus(makeCtx({}), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
-    expect(out).toEqual({ text: plan, fromModel: true });
+  it.each(["先检查登录重试逻辑，再补回归测试。", "## Searched\n## Findings\n## Gaps", "   "])("不将不完整的 Planner 降级文本当作已提交计划 %#", async (text) => {
+    mockResponse(text);
+    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    expect(out.fromModel).toBe(false);
+    expect(out.text).toContain("Planner 未能生成完整的可批准计划");
+  });
+
+  it("达到模型输出上限的计划不能作为完整报告交付", async () => {
+    mockResponse("## 验证方式\n已输出第一条检查，但后续被截断", "length");
+    const out = await forcedFinalReportWithStatus(makeCtx({ lastAssistant: "仍在规划" }), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    expect(out).toEqual({ text: "仍在规划", fromModel: false });
   });
 
   it("强制调用失败回退到历史文本时 fromModel=false（维持 blocked 终态）", async () => {

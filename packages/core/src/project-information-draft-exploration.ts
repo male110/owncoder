@@ -6,7 +6,6 @@ import { isSkipDirName } from "./harness/tools/fs-shared.ts";
 import { formatWithLines, normalizeRel } from "./harness/tools/shared.ts";
 
 export const DRAFT_EXPLORATION_LIMITS = Object.freeze({
-  toolAttempts: 15,
   argumentBytes: 2048,
   subdirectories: 4,
   filesPerDirectory: 2,
@@ -21,7 +20,6 @@ export const DRAFT_EXPLORATION_LIMITS = Object.freeze({
 
 const limits = DRAFT_EXPLORATION_LIMITS;
 const truncated = "[结果已截断]";
-const outOfBudget = "草拟工具预算已用尽";
 const minResultBytes = 64;
 const unsafeComponent = /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ufffd]|[. ]$/u;
 const deviceName = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu;
@@ -156,7 +154,6 @@ function directoryOutput(entries: readonly ListedEntry[], partial: boolean, byte
 
 export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: DraftExplorationOptions) {
   let root: DraftPath | undefined;
-  let toolAttempts = 0;
   let fileBytes = 0;
   let resultBytes = 0;
   let executing = false;
@@ -169,10 +166,8 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   const attemptedDirectories = new Set<string>();
   const attemptedFiles = new Set<string>();
 
-  const remainingToolAttempts = () => limits.toolAttempts - toolAttempts;
-  // 为每个剩余调用预留一条预算错误，避免同批后续调用没有可配对的内容。
-  const availableResultBytes = () => Math.min(limits.resultBytes,
-    limits.totalResultBytes - resultBytes - remainingToolAttempts() * Buffer.byteLength(outOfBudget));
+  // 工具调用次数不设上限；单条与累计结果字节仍受限制，防止异常响应无界增长。
+  const availableResultBytes = () => Math.min(limits.resultBytes, limits.totalResultBytes - resultBytes);
 
   async function locate(currentRoot: DraftPath, key: string) {
     const found = await resolveDraftEvidencePath(currentRoot, workspaceRoot, key, signal);
@@ -314,8 +309,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   async function execute(name: string, rawArguments: string): Promise<DraftResult> {
     signal?.throwIfAborted();
     if (executing) throw new Error("草拟工具必须串行执行");
-    if (!remainingToolAttempts()) return { ok: false, output: "" };
-    toolAttempts++;
     executing = true;
     const budget = availableResultBytes();
     const emit = (text: string, ok: boolean): DraftResult => {
@@ -325,7 +318,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
       return { ok, output };
     };
     try {
-      if (budget < minResultBytes) return emit(outOfBudget, false);
+      if (budget < minResultBytes) return emit("草拟结果累计字节额度已用尽", false);
       if (name !== "list_dir" && name !== "read_file") throw new EvidenceError("不支持此草拟工具");
       let args: Record<string, unknown>;
       try {
@@ -358,8 +351,8 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     tools,
     execute,
     get rootListed() { return root !== undefined; },
-    get remainingToolAttempts() { return remainingToolAttempts(); },
-    get exhausted() { return !remainingToolAttempts() || availableResultBytes() < minResultBytes; },
+    // 仅当累计结果字节额度不足以返回一条最小结果时提前结束，与工具调用次数无关。
+    get exhausted() { return availableResultBytes() < minResultBytes; },
     getEvidence() {
       const workspace = listed.get(".");
       if (!root || !workspace) return;

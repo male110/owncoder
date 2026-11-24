@@ -10,10 +10,12 @@ import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep } from "../agent-reasoning.ts";
 import { checkTermination } from "./termination.ts";
 import { getGlobalMetricsCollector } from "./termination-metrics.ts";
-import { finalizeSuccess, finalizeTerminal } from "./react-finalize.ts";
+import { finalizeSuccess, finalizeTerminal, pauseForMissingPlanOutcome } from "./react-finalize.ts";
+import { usesPlanTaskOutcome } from "./plan-task-outcome.ts";
 import {
   forcedFinalReport,
   forcedFinalReportWithStatus,
+  PLANNER_BUDGET_DEGRADED_MARKER,
   PLANNER_FORCED_REPORT_INSTRUCTION,
 } from "./react-forced-report.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
@@ -30,7 +32,9 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
     terminationResult.metadata != null &&
     typeof terminationResult.metadata === "object" &&
     terminationResult.metadata.normalCompletion === true;
-  const aborted = Boolean(terminationResult.aborted) && !normalConverged;
+  const interrupted = ctx.opts.signal?.aborted || ctx.toolCtx.signal?.aborted;
+  const awaitingPlanOutcome = !!ctx.currentTask && usesPlanTaskOutcome(ctx.opts);
+  const aborted = !!interrupted || (!awaitingPlanOutcome && Boolean(terminationResult.aborted) && !normalConverged);
 
   writeEventLog({
     category: "react_loop",
@@ -95,7 +99,7 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
   let reportRecovered = false;
   const isPlannerLoop = ctx.opts.plannerLoop === true;
   const isExploreLoop = ctx.opts.exploreLoop === true;
-  if (ctx.opts.forcedFinalReportOnLimit && terminationResult.limitReached) {
+  if (!interrupted && ctx.opts.forcedFinalReportOnLimit && terminationResult.limitReached) {
     if (isPlannerLoop || isExploreLoop) {
       const forced = await forcedFinalReportWithStatus(
         ctx,
@@ -127,7 +131,7 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
 
   // 工具轮次不把模型文本推进 history。终止时若末条还不是这份报告，补写一次。
   // 相似输出终止时末条通常已是上一份近重复报告，不要再叠第二条。
-  if (finalResponse.trim()) {
+  if (!reportRecovered && finalResponse.trim()) {
     const lastHist = ctx.history[ctx.history.length - 1];
     const lastIsSameReport =
       lastHist?.role === "assistant" && lastHist.content === finalResponse;
@@ -140,10 +144,10 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
     }
   }
 
-  if (aborted) {
+  if (aborted || ctx.opts.signal?.aborted || ctx.toolCtx.signal?.aborted) {
     return finalizeTerminal(ctx, {
       lastAssistant: finalResponse,
-      aborted,
+      aborted: true,
       correctionCount: ctx.correctionCount,
       documentWorkflow: ctx.documentWorkflowUpdate,
     }, "interrupted");
@@ -151,7 +155,12 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
 
   // Planner 打满硬上限但强制收口产出了计划：成功降级（计划带声明的未知点），
   // 不再标记 blocked。Explore 不走此分支——partial 标注保持诚实。
+  if (awaitingPlanOutcome) {
+    return pauseForMissingPlanOutcome(ctx, finalResponse, terminationResult.reason);
+  }
+
   if (reportRecovered) {
+    finalResponse = `${finalResponse}\n\n${PLANNER_BUDGET_DEGRADED_MARKER}`;
     if (finalResponse.trim()) {
       const lastHist = ctx.history[ctx.history.length - 1];
       const lastIsSameReport =

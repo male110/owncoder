@@ -7,7 +7,7 @@
  * 报告标题由 runner 统一包装，子代理只负责内容。
  *
  * 与 Explore 的区别：Explore 是通用只读调研；Planner 的报告用于计划审批，
- * 建议按五段组织，但父级不以章节或编号判定报告是否可用。
+ * 必须满足五段成果契约，父级在保存前校验章节和任务图。
  *
  * 防跑题与 Explore 同构、来源相同（Codex well-scoped delegation）：委派侧
  * 的五段式 brief（改动目标 / 已知锚点 / 已有结论与依据 / 约束条件 /
@@ -71,7 +71,7 @@ export function buildPlannerSubagentPrompt(env: PlannerPromptEnv = {}, relevantH
     "Task intake (mandatory — refine the upstream brief before acting):",
     "- First restate the delegated goal in one sentence: what the plan must enable the parent to do, and which deliverable the parent takes from it. If the brief is vague, narrow it to the smallest plan that achieves that goal.",
     "- Verify the brief's confirmed anchors (paths, symbols) with one cheap targeted read before planning on them. If an anchor is wrong or missing, relocate it and list the correction under 相关文件 — the parent's steps and the user's approval are built on those anchors being real.",
-    "- Sequence the plan around the critical path: order steps so the blocking change comes first and independent steps are marked as parallel-safe. Do not pad the plan with verification or cleanup steps that the goal does not need.",
+    "- 按独立可验收的成果拆分，不要按操作次数拆分。同一写入文件上的连续修改及其对应测试归入同一成果；每个写入文件只能有一个任务所有者。先按阅读与执行顺序排好任务，再单独声明真实的产物依赖。",
     "- Decide the first concrete step before acting, and make it the single cheapest read that grounds the goal. Never tour the repository to build context first.",
     "Scope discipline (mandatory):",
     "- Stay inside the brief's named scope: the change goal, the confirmed anchors, the constraints (including modules that must not change), and the open questions. Anything the brief does not name — modules unrelated to the goal, other areas of the repository — is out of bounds unless a named open question requires it.",
@@ -89,10 +89,10 @@ export function buildPlannerSubagentPrompt(env: PlannerPromptEnv = {}, relevantH
     "When your plan is grounded in the evidence already gathered, submit it by calling the `submit_plan` tool with the complete plan text as the `plan` parameter — that call ends this planning loop and hands the plan to the parent for user approval. It is the only successful exit; do not end with a plain text-only message if you can still call tools.",
     "The plan is plain text (the runner adds the standard report heading for the parent) and must contain these five sections, each as its own markdown heading:",
     "1. `目标` (or `Goal`) — the goal of the plan, one or two sentences.",
-    "2. `编号步骤` (or `步骤` / `Steps`) — numbered steps, each a concrete executable action. Number them as `1. ...`, `2. ...` (also accepted: `1) ...`, `1、...`, `（1）...`). Each step must carry directly executable landing information — which file, which symbol, and what change to make — never a generic direction.",
+    "2. `编号步骤`（或 `步骤` / `Steps`）— 每个编号是一项可交付任务，例如 `1. 导出字段兼容`。每项必须在缩进的列表行分别写 `成果: 可独立验收的产物`、`写入文件: src/a.ts, src/a.test.ts`（含空格的路径用反引号；不写文件填 `无`；只读引用放在相关文件或实现说明）、`依赖: 无` 或 `依赖: task_1 => 上游的成果原文`（原样引用上游 `成果:` 的值；多个依赖用分号分隔）、`验收: 命令或可观察结果以及失败条件`。另用 `实现:` 描述准确文件、符号、动作、范围边界和兼容要求；有必须通过的终端命令时，添加 `验证命令:`，每行一条可直接通过 bash 原样运行的前台命令（预期退出码 0）。编号唯一，编号 N 对应 task_N。不要因为编号、执行顺序或先改后测而串联任务；只有确实消耗上游产物才填依赖。若整图确实必须串行，每个下游的 `实现:` 都要引用前驱的成果原文，并说明如何使用该成果。",
     "3. `相关文件` (or `Related Files`) — real workspace-relative file paths (with line ranges or symbol-level evidence) the plan will touch or read, with a one-line reason each. A suffix like `相关文件与证据` is fine.",
     "4. `风险与不确定性` (or `Risks and Uncertainties`) — risks, unknowns, and assumptions that could invalidate the plan.",
-    "5. `验证方式` (or `Verification`) — how to verify the change works (tests, commands, manual checks).",
+    "5. `验证方式`（或 `Verification`）— 保留完整定向验证及跨任务验证的命令、预期结果和失败条件；跨任务验证若消耗多个产物，明确由哪个任务在产物齐备后验收。不要用省略号、占位语或未完成的列表代替内容。",
     "Section heading tolerance: any heading level (`#` to `######`), an optional number prefix (`## 1. 目标`), and either the Chinese or the English section name are accepted. Sub-headings deeper than a section heading are treated as part of that section; each required section must still contain actual content outside headings and code fences. A missing or empty section or steps without numbered actions causes the parent agent to pause execution.",
     "- Cite every claim with workspace-relative file paths and line numbers.",
     "- If a named anchor in the brief was wrong or missing and you relocated it, call the correction out under 相关文件 (real path plus the one-line reason) so the parent and the user approve a plan built on real locations.",

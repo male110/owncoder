@@ -73,13 +73,13 @@ export async function runPostVerify(
   memory: MemoryManager,
   tracer: Tracer,
   schedulerState?: PostVerifySchedulerState,
-): Promise<void> {
+): Promise<"passed" | "failed" | "skipped"> {
   const timingContext = `sid=${opts.sessionId ?? "unknown"}`;
   const started = performance.now();
   if (opts.enableVerification === false || opts.mode !== "agent" || !toolCtx.touchedPaths?.length) {
     const reason = opts.enableVerification === false ? "disabled" : opts.mode !== "agent" ? "mode" : "no_changed_files";
     console.log(`[post_verify] ${timingContext} status=skipped duration=${Math.round(performance.now() - started)}ms reason=${reason}`);
-    return;
+    return "skipped";
   }
 
   console.log(`[post_verify] ${timingContext} start files=${toolCtx.touchedPaths.length}`);
@@ -99,11 +99,15 @@ export async function runPostVerify(
     status = verifResult.passed ? "passed" : "failed";
     if (verifResult.passed) {
       if (schedulerState?.taskRunState) {
-        schedulerState.taskRunState = applyTaskEvent(schedulerState.taskRunState, {
+        const current = schedulerState.taskRunState;
+        const verified = applyTaskEvent(current, {
           type: "verification_completed",
-          taskId: schedulerState.taskRunState.taskId,
+          taskId: current.taskId,
           result: verifResult,
         });
+        schedulerState.taskRunState = current.phase === "completed"
+          ? applyTaskEvent(verified, { type: "phase_changed", taskId: current.taskId, phase: "completed", reason: "completed" })
+          : verified;
       }
       tracer.endSpan(verifSpanId, "ok");
       opts.onEvent?.({
@@ -111,7 +115,7 @@ export async function runPostVerify(
         passed: true,
         summary: verifResult.summary,
       });
-      return;
+      return "passed";
     }
 
     if (schedulerState) {
@@ -184,6 +188,7 @@ export async function runPostVerify(
   } finally {
     console.log(`[post_verify] ${timingContext} status=${status} duration=${Math.round(performance.now() - started)}ms`);
   }
+  return "failed";
 }
 
 // ── Stage Handlers ──────────────────────────────────────────────────
@@ -209,9 +214,30 @@ export const verifyHandler: StageHandler = {
 /** post_verify: execution-grounded verification (syntax checks, no LLM). */
 export const postVerifyHandler: StageHandler = {
   async run(ctx) {
-    const { opts, toolCtx, messages, memory, tracer, node } = ctx;
+    const { opts, toolCtx, messages, memory, tracer, node, state, history } = ctx;
     emitStage(opts.onEvent, "start", node);
-    await runPostVerify(opts, toolCtx, messages, memory, tracer, ctx.state);
+    const plan = state.executedPlan?.requiresPlanSeal ? state.executedPlan : undefined;
+    if (!plan) {
+      await runPostVerify(opts, toolCtx, messages, memory, tracer, state);
+    } else if (plan.tasks.every((task) => task.planChangedPaths !== undefined)) {
+      // 只使用该版本的路径记录，不混入会话 checkpoint 或其他阶段的 touchedPaths。
+      const paths = [...new Set(plan.tasks.flatMap((task) => task.planChangedPaths!))];
+      if (paths.length === 0) {
+        state.planPostVerify = "no_changed_files";
+      } else {
+        const previous = state.lastAssistant;
+        const outcome = await runPostVerify(opts, { ...toolCtx, touchedPaths: paths }, messages, memory, tracer, state);
+        if (outcome === "passed") state.planPostVerify = "passed";
+        if (outcome === "failed") {
+          const notice = `计划未归档：后验验证未通过。${state.blockedReason ?? ""} 下次续跑只重验，不重做已完成任务。`;
+          state.lastAssistant = [state.lastAssistant, notice].filter(Boolean).join("\n\n");
+          const last = history.at(-1);
+          if (last?.role === "assistant" && last.content === previous) last.content = state.lastAssistant;
+          else history.push({ role: "assistant", content: state.lastAssistant });
+          opts.onEvent?.({ type: "assistant_delta", text: previous ? state.lastAssistant.slice(previous.length) : state.lastAssistant });
+        }
+      }
+    }
     emitStage(opts.onEvent, "done", node);
   },
 };

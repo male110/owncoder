@@ -90,13 +90,16 @@ describe("Planner 白名单与提示词契约", () => {
     }
   });
 
-  it("Task intake: refines the upstream brief before acting (critical-path ordering, anchor verification, first step)", () => {
+  it("按可验收成果规划，要求唯一写入归属、真实依赖和验收证据", () => {
     const prompt = buildPlannerSubagentPrompt({ workingDirectory: "/tmp/ws", isGitRepository: true, platform: "win32" });
     for (const text of [
       "Task intake (mandatory — refine the upstream brief before acting)",
       "restate the delegated goal in one sentence",
       "Verify the brief's confirmed anchors",
-      "Sequence the plan around the critical path",
+      "按独立可验收的成果拆分",
+      "每个写入文件只能有一个任务所有者",
+      "只有确实消耗上游产物才填依赖",
+      "验证命令:",
       "Decide the first concrete step before acting",
     ]) {
       expect(prompt).toContain(text);

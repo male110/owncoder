@@ -17,7 +17,7 @@ import type { AskUserRequest } from "./harness/tools/types.ts";
 import { appendTurnEvent, completeTurn } from "./conversation-store.ts";
 import { saveSessionById } from "./session-store.ts";
 import { newCheckpointId, persistCheckpoint, type FileSnapshot } from "./harness/checkpoint.ts";
-import { allPlanTasksCompleted, extractTitle, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, validatePlannerPlan, writeActiveMeta, type TaskItem } from "./plans.ts";
+import { allPlanTasksCompleted, clearPlanChangeTracking, extractTitle, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, validatePlannerPlan, writeActiveMeta, type TaskItem } from "./plans.ts";
 import { assertSpecTaskReady, isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import { applyTaskEvent, taskRunMetricsSnapshot, taskRunPhaseLabel, taskRunTotalDurationMs } from "./task-run.ts";
 import type { McpManager } from "./mcp/client.ts";
@@ -329,10 +329,12 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
           || (r.activePlanPath && meta?.path !== r.activePlanPath)) {
           throw new Error("活动计划已切换，拒绝接管过期的执行回合");
         }
-        if (meta?.path !== plan.path || !meta.tasks.length) {
+        // 已批准但尚未执行的旧清单可从同一份批准正文重建；有进度的一律保留，不能重置或错配任务 ID。
+        if (meta?.path !== plan.path || !meta.tasks.length
+          || (meta.status === "approved" && meta.tasks.every((task) => task.status === "pending" && !task.result))) {
           if (!tasks.length) return undefined;
           meta = {
-            path: plan.path, sessionId, approvedAt: new Date().toISOString(), title: extractTitle(content, plan.path),
+            path: plan.path, sessionId, approvedAt: meta?.path === plan.path ? meta.approvedAt : new Date().toISOString(), title: extractTitle(content, plan.path),
             tasks, currentTaskId: selectNextPendingTask(tasks)?.id ?? null, status: "approved",
           };
           ctx.abortController.signal.throwIfAborted();
@@ -376,6 +378,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
         if (!allPlanTasksCompleted(meta.tasks)) throw new Error("活动计划任务未全部成功，拒绝标记完成");
         meta.status = "completed";
         meta.currentTaskId = null;
+        for (const task of meta.tasks) clearPlanChangeTracking(task);
         await writeActiveMeta(workspaceRoot, meta, sessionId);
       });
     }

@@ -38,6 +38,7 @@ import { normalizeRel, toAbs } from "../tools/shared.ts";
 import type { ParsedToolCall } from "../parser.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 import { parseSpecTaskSubmission, SPEC_TASK_OUTCOME_TOOL } from "./single-spec-task.ts";
+import { parsePlanTaskOutcome, PLAN_TASK_OUTCOME_TOOL, usesPlanTaskOutcome } from "./plan-task-outcome.ts";
 
 /**
  * 证据板路径键：与 toolRead 的板键同一归一（toAbs + normalizeRel）。
@@ -126,6 +127,18 @@ async function runOne(
   // 不经过本执行路径；此处拒绝产生工具级错误交回 LLM 纠错，不打断循环。
   if (signal?.aborted) {
     result = STOPPED_TOOL_RESULT;
+  } else if (call.name === PLAN_TASK_OUTCOME_TOOL) {
+    const report = calls.length === 1 && usesPlanTaskOutcome(ctx.opts) && ctx.currentTask?.status === "in_progress"
+      && !ctx.planTaskOutcome ? parsePlanTaskOutcome(call.rawArguments, ctx.currentTask.id) : undefined;
+    if (report) {
+      ctx.planTaskOutcome = report;
+      result = { ok: true, output: "已收到任务结果，执行器将核对验证门禁。" };
+    } else {
+      ctx.planTaskOutcomeReminded = true;
+      result = { ok: false, output: "任务结果协议错误：请单独提交当前 taskId、completed 或 failed、非空 result；completed 还需提供 verification。" };
+    }
+  } else if (call.name === "add_tasks" && usesPlanTaskOutcome(ctx.opts)) {
+    result = { ok: false, output: "获批 Planner 的清单不可在执行时更改；如需扩展范围，请先修订计划并重新批准。" };
   } else if (call.name === SPEC_TASK_OUTCOME_TOOL) {
     const report = ctx.opts.singleSpecTask && ctx.currentTask?.id === ctx.opts.currentTaskId
       ? parseSpecTaskSubmission(call.rawArguments) : undefined;
@@ -255,6 +268,17 @@ function recordResult(
   }
 
   const resultMetadata = r.result.metadata;
+  if (ctx.currentTask && usesPlanTaskOutcome(ctx.opts)) {
+
+    if (r.call.name === "bash") {
+      const command = String(r.call.arguments?.command ?? "").trim();
+      if (ctx.currentTask.verificationCommands?.includes(command)) {
+        const exits = ctx.planTaskCommandExits ??= new Map<string, number>();
+        if (resultMetadata?.kind === "command_exit" && resultMetadata.foreground) exits.set(command, resultMetadata.exitCode);
+        else exits.delete(command);
+      }
+    }
+  }
   exec.executedToolResults.push({
     name: r.call.name,
     arguments: r.call.arguments ?? {},

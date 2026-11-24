@@ -3,6 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import upath from "upath";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { parseApprovedPlanTasks } from "./approved-plan-tasks.ts";
+
+export { parseApprovedPlanTasks } from "./approved-plan-tasks.ts";
 
 export interface PlanInfo {
   /** Workspace-relative path using forward slashes */
@@ -167,6 +170,23 @@ export interface TaskItem {
   guidance?: string;
   status: TaskStatus;
   acceptance?: string;
+  /** 普通 Planner 声明的成果与写入范围；旧 Markdown 可能未声明写入范围。 */
+  planDeliverable?: string;
+  planWriteFiles?: string[];
+  /** Planner 任务中必须实际执行并返回零退出码的验收命令。 */
+  verificationCommands?: string[];
+  /** 尚待后验的工作区路径；执行中的空数组表示已追踪但未改动，缺省表示未知。 */
+  planChangedPaths?: string[];
+  /** 路径 → 首次计划写入前的内容指纹；null 表示当时不存在，未记录则无法确认撤销结果。 */
+  planChangeBaselines?: Record<string, string | null>;
+  /** 已提交的普通 Planner 结果；result 仍保留兼容的可读报告。 */
+  planTaskOutcome?: {
+    submittedStatus: "completed" | "failed";
+    result: string;
+    verification?: string;
+    existingFailures?: string;
+    gateFailure?: string;
+  };
   dependsOn: string[];
   /** 任务类型：implementation 产出变更，verification 验证正确性（由任务分解写入）。 */
   kind?: "implementation" | "verification";
@@ -347,6 +367,7 @@ export async function approvePlannerPlan(workspaceRoot: string, sessionId: strin
     const content = await validatePlannerPlan(workspaceRoot, sessionId, expected);
     const current = (await readPlannerPlan(workspaceRoot, sessionId))!;
     if (current.status === "completed") throw new Error("已完成的计划不能再次批准");
+    if (current.mode === "agent" && !parseApprovedPlanTasks(content).length) throw new Error("计划没有可执行内容，请重新生成");
     await writePlannerMeta(workspaceRoot, { ...current, status: "approved", approval: { sessionId, planId: current.planId, version: current.version, path: current.path, digest: current.digest } });
     await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
     return content;
@@ -361,6 +382,7 @@ export async function completePlannerPlan(workspaceRoot: string, sessionId: stri
     if (!current || !samePlannerPlan(current, expected)) throw new Error("完成状态引用了旧版计划");
     if (current.status === "completed") return;
     await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
+    if (current.mode === "agent") for (const task of completedTasks) clearPlanChangeTracking(task);
     await writePlannerMeta(workspaceRoot, { ...current, status: "completed", completedTasks });
   });
 }
@@ -521,7 +543,7 @@ export function allPlanTasksCompleted(tasks: TaskItem[]): boolean {
 export function isActivePlanCompleted(meta: ActivePlanMeta): boolean {
   if (!allPlanTasksCompleted(meta.tasks)) return false;
   // 旧版只写子任务快照。至少要有一项执行报告，避免把刚批准的预勾选清单误认作已执行。
-  return meta.status === "completed" || (meta.status === "approved" && meta.tasks.some((task) =>
+  return meta.status === "completed" || (!isPlannerPlanPath(meta.path) && meta.status === "approved" && meta.tasks.some((task) =>
     task.status === "completed" && task.result?.trim()));
 }
 
@@ -531,8 +553,17 @@ export async function readActiveMeta(workspaceRoot: string, sessionId?: string):
     const raw = await fs.readFile(path, "utf8");
     const meta = JSON.parse(raw) as Partial<ActivePlanMeta>;
     if (!sessionId || meta.sessionId !== sessionId || !meta?.path) return null;
-    await readPlanFile(workspaceRoot, meta.path, sessionId);
-    return normalizeActiveMeta(meta);
+    const body = await readPlanFile(workspaceRoot, meta.path, sessionId);
+    const active = normalizeActiveMeta(meta);
+    // 归档先于活动清单回写提交。中止或崩溃夹在两次落盘之间时，以同版本归档为准。
+    if (isPlannerPlanPath(active.path) && active.status !== "completed") {
+      const archived = await readPlannerPlan(workspaceRoot, sessionId);
+      if (archived?.status === "completed" && archived.path === active.path && archived.completedTasks
+        && archived.digest === plannerDigest(body)) {
+        return { ...active, status: "completed", currentTaskId: null, tasks: normalizeTasks(archived.completedTasks) };
+      }
+    }
+    return active;
   } catch {
     // 无归属的旧全局数据安全失败，不自动认领。
     return null;
@@ -585,6 +616,15 @@ function foldExecutionGuidance(t: {
   return parts.filter(Boolean).join("\n");
 }
 
+export function clearPlanChangeTracking(task: TaskItem): void {
+  delete task.planChangedPaths;
+  delete task.planChangeBaselines;
+}
+
+function isPlanChangedPath(path: unknown): path is string {
+  return typeof path === "string" && !/[:\\\0]/.test(path) && path.split("/").every((part) => part.trim() && part !== "." && part !== "..");
+}
+
 function normalizeTask(t: Partial<TaskItem>): TaskItem {
   // Parse verification criteria
   let verificationCriteria: TaskItem["verificationCriteria"] = undefined;
@@ -620,6 +660,17 @@ function normalizeTask(t: Partial<TaskItem>): TaskItem {
     : undefined;
   // 保留子任务可复用的相关历史（字符串；兼容旧 files 对象）
   const relevantHistory = normalizeRelevantHistory(t.relevantHistory);
+  const outcome = t.planTaskOutcome;
+  const planTaskOutcome = outcome && (t.status === "completed" || t.status === "failed")
+    && (outcome.submittedStatus === "completed" || outcome.submittedStatus === "failed")
+    && typeof outcome.result === "string" && outcome.result.trim()
+    ? {
+      submittedStatus: outcome.submittedStatus,
+      result: outcome.result,
+      ...(typeof outcome.verification === "string" ? { verification: outcome.verification } : {}),
+      ...(typeof outcome.existingFailures === "string" ? { existingFailures: outcome.existingFailures } : {}),
+      ...(typeof outcome.gateFailure === "string" ? { gateFailure: outcome.gateFailure } : {}),
+    } : undefined;
 
   return {
     id: typeof t.id === "string" ? t.id : `task_${Math.random().toString(36).slice(2, 8)}`,
@@ -629,8 +680,17 @@ function normalizeTask(t: Partial<TaskItem>): TaskItem {
       ? t.status
       : "pending",
     acceptance: typeof t.acceptance === "string" ? t.acceptance : undefined,
+    ...(typeof t.planDeliverable === "string" && t.planDeliverable.trim() ? { planDeliverable: t.planDeliverable } : {}),
+    ...(Array.isArray(t.planWriteFiles) && t.planWriteFiles.every(isPlanChangedPath) ? { planWriteFiles: [...new Set(t.planWriteFiles)] } : {}),
+    ...(Array.isArray(t.verificationCommands) ? { verificationCommands: t.verificationCommands.filter((cmd) => typeof cmd === "string" && cmd.trim()) } : {}),
+    ...(Array.isArray(t.planChangedPaths) && t.planChangedPaths.every(isPlanChangedPath)
+      ? { planChangedPaths: [...new Set(t.planChangedPaths)] } : {}),
+    ...(t.planChangeBaselines && typeof t.planChangeBaselines === "object" && Array.isArray(t.planChangedPaths)
+      ? { planChangeBaselines: Object.fromEntries(Object.entries(t.planChangeBaselines).filter(([path, hash]) =>
+        isPlanChangedPath(path) && t.planChangedPaths!.includes(path) && (hash === null || (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))))) } : {}),
     dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d) => typeof d === "string") : [],
     result: typeof t.result === "string" ? t.result : undefined,
+    ...(planTaskOutcome ? { planTaskOutcome } : {}),
     retryCount: typeof t.retryCount === "number" ? t.retryCount : 0,
     maxRetries: typeof t.maxRetries === "number" ? t.maxRetries : 2,
     verificationCriteria,
@@ -743,8 +803,8 @@ export function truncatePlanForContext(content: string, maxChars = 2500): string
   return `${content.slice(0, maxChars)}\n…[plan truncated for context]`;
 }
 
-/** 从获批正文提取步骤，避免把文件、风险或验证章节的编号当作任务。 */
-export function parseApprovedPlanTasks(content: string): TaskItem[] {
+/** 通用 Markdown 清单沿用旧格式；Planner 计划使用单独的成果契约。 */
+function parseLegacyPlanSteps(content: string): TaskItem[] {
   const headings = fromMarkdown(content).children.filter((node) => node.type === "heading");
   const steps = headings.find((heading) => {
     const label = heading.children.map((node) => node.type === "text" ? node.value : "").join("").trim();
@@ -759,9 +819,9 @@ export function parseApprovedPlanTasks(content: string): TaskItem[] {
 
 /** 从 Markdown 提取任务，旧版普通计划无结构化步骤时保留单任务兜底。 */
 export function parseTasksFromMarkdown(content: string, specDocument = false): TaskItem[] {
-  const tasks = specDocument ? parseStructuredTasks(content, true) : parseApprovedPlanTasks(content);
+  const tasks = specDocument ? parseStructuredTasks(content, true) : parseLegacyPlanSteps(content);
   if (!specDocument && tasks.length === 0) {
-    const compact = content.trim().replace(/\n{2,}/g, "\n").slice(0, 400);
+    const compact = content.trim();
     if (compact) {
       tasks.push({
         id: "task_1",
