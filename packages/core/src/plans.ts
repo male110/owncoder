@@ -3,8 +3,6 @@ import { createHash, randomUUID } from "node:crypto";
 import upath from "upath";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { parseApprovedPlanTasks } from "./approved-plan-tasks.ts";
-
 export { parseApprovedPlanTasks } from "./approved-plan-tasks.ts";
 
 export interface PlanInfo {
@@ -23,8 +21,6 @@ export type TaskStatus = "pending" | "in_progress" | "partial" | "completed" | "
 
 /** Checkbox markers recognized in task documents. */
 const CHECKBOX_PATTERN = "[ xX\\-/]";
-/** One checkbox task line: `- [ ] …`, `1. [x] …`, `- [-] …`, `- [/] …`. */
-const TASK_CHECKBOX_LINE = new RegExp(`^\\s*(?:[-*]|\\d+[.、)])\\s+\\[(${CHECKBOX_PATTERN})\\]\\s+(.+)$`);
 /** Same line split as (bullet prefix, marker, rest) so only the marker is rewritten. */
 const TASK_CHECKBOX_PARTS = new RegExp(`^(\\s*(?:[-*]|\\d+[.、)])\\s+)\\[(${CHECKBOX_PATTERN})\\](\\s.*)?$`);
 
@@ -367,7 +363,8 @@ export async function approvePlannerPlan(workspaceRoot: string, sessionId: strin
     const content = await validatePlannerPlan(workspaceRoot, sessionId, expected);
     const current = (await readPlannerPlan(workspaceRoot, sessionId))!;
     if (current.status === "completed") throw new Error("已完成的计划不能再次批准");
-    if (current.mode === "agent" && !parseApprovedPlanTasks(content).length) throw new Error("计划没有可执行内容，请重新生成");
+    // 方案是自由格式文本：可执行性只看正文非空，不再按任务结构判定。
+    if (current.mode === "agent" && !content.trim()) throw new Error("计划没有可执行内容，请重新生成");
     await writePlannerMeta(workspaceRoot, { ...current, status: "approved", approval: { sessionId, planId: current.planId, version: current.version, path: current.path, digest: current.digest } });
     await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
     return content;
@@ -625,7 +622,7 @@ function isPlanChangedPath(path: unknown): path is string {
   return typeof path === "string" && !/[:\\\0]/.test(path) && path.split("/").every((part) => part.trim() && part !== "." && part !== "..");
 }
 
-function normalizeTask(t: Partial<TaskItem>): TaskItem {
+function normalizeTask(t: Partial<TaskItem>): Omit<TaskItem, "id"> & { id?: string } {
   // Parse verification criteria
   let verificationCriteria: TaskItem["verificationCriteria"] = undefined;
   if (t.verificationCriteria && typeof t.verificationCriteria === "object") {
@@ -673,7 +670,8 @@ function normalizeTask(t: Partial<TaskItem>): TaskItem {
     } : undefined;
 
   return {
-    id: typeof t.id === "string" ? t.id : `task_${Math.random().toString(36).slice(2, 8)}`,
+    // 缺失 id 的条目不生成占位 id；normalizeTasks 会直接丢弃。
+    ...(typeof t.id === "string" && t.id.trim() ? { id: t.id } : {}),
     ...(typeof t.sourceLine === "number" && Number.isSafeInteger(t.sourceLine) && t.sourceLine > 0 ? { sourceLine: t.sourceLine } : {}),
     executionGuidance: foldExecutionGuidance(t),
     status: t.status === "in_progress" || t.status === "partial" || t.status === "completed" || t.status === "failed" || t.status === "skipped"
@@ -702,19 +700,19 @@ function normalizeTask(t: Partial<TaskItem>): TaskItem {
   };
 }
 
-/** Normalize untrusted plan/IPC task arrays into a plan-local unique-ID namespace. */
+/**
+ * Normalize untrusted plan/IPC task arrays. Entries without a usable id are
+ * dropped instead of being assigned a generated id, and duplicate ids are
+ * kept as-is (the single-entry path always uses the fixed id "task_1").
+ */
 export function normalizeTasks(value: unknown): TaskItem[] {
   if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  return value.map((raw, index) => {
+  const tasks: TaskItem[] = [];
+  for (const raw of value) {
     const task = normalizeTask((raw ?? {}) as Partial<TaskItem>);
-    const base = task.id.trim() || `task_${index + 1}`;
-    let id = base;
-    let suffix = 2;
-    while (seen.has(id)) id = `${base}_${suffix++}`;
-    seen.add(id);
-    return { ...task, id };
-  });
+    if (task.id) tasks.push({ ...task, id: task.id });
+  }
+  return tasks;
 }
 
 export async function writeActiveMeta(
@@ -801,132 +799,6 @@ export function extractPathsFromPlan(content: string): string[] {
 export function truncatePlanForContext(content: string, maxChars = 2500): string {
   if (content.length <= maxChars) return content;
   return `${content.slice(0, maxChars)}\n…[plan truncated for context]`;
-}
-
-/** 通用 Markdown 清单沿用旧格式；Planner 计划使用单独的成果契约。 */
-function parseLegacyPlanSteps(content: string): TaskItem[] {
-  const headings = fromMarkdown(content).children.filter((node) => node.type === "heading");
-  const steps = headings.find((heading) => {
-    const label = heading.children.map((node) => node.type === "text" ? node.value : "").join("").trim();
-    return /^(?:\d+[.、)]\s*|[（(]\d+[）)]\s*)?(?:编号步骤|步骤|steps)\s*[:：]?$/i.test(label);
-  });
-  if (!steps) return parseStructuredTasks(content, false);
-  const end = headings.find((heading) => heading.position!.start.line > steps.position!.end.line
-    && heading.depth <= steps.depth);
-  return parseStructuredTasks(content.split(/\r?\n/)
-    .slice(steps.position!.end.line, end ? end.position!.start.line - 1 : undefined).join("\n"), false);
-}
-
-/** 从 Markdown 提取任务，旧版普通计划无结构化步骤时保留单任务兜底。 */
-export function parseTasksFromMarkdown(content: string, specDocument = false): TaskItem[] {
-  const tasks = specDocument ? parseStructuredTasks(content, true) : parseLegacyPlanSteps(content);
-  if (!specDocument && tasks.length === 0) {
-    const compact = content.trim();
-    if (compact) {
-      tasks.push({
-        id: "task_1",
-        executionGuidance: compact,
-        status: "pending",
-        dependsOn: [],
-        retryCount: 0,
-        maxRetries: 2,
-      });
-    }
-  }
-  return tasks;
-}
-
-function parseStructuredTasks(content: string, specDocument: boolean): TaskItem[] {
-  const lines = content.split(/\r?\n/);
-  const tasks: TaskItem[] = [];
-  const taskEntries: Array<{ index: number; title: string; marker: string }> = [];
-  let fence: string | undefined;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
-    if (fence) {
-      if (marker && marker[1]!.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
-      continue;
-    }
-    if (marker) { fence = marker[1]; continue; }
-    const checkbox = line.match(TASK_CHECKBOX_LINE);
-    if (checkbox) {
-      taskEntries.push({ index: i, title: checkbox[2]!.trim(), marker: checkbox[1]! });
-      continue;
-    }
-    // 普通计划允许编号动作，Spec 文件仍只识别复选框。
-    const ordered = specDocument ? null : line.match(/^\s*(?:\d+[.、)]\s+|[（(]\d+[）)]\s*)(.+)$/);
-    if (ordered) taskEntries.push({ index: i, title: ordered[1]!.trim(), marker: " " });
-  }
-
-  const fieldPattern = /^\s*(?:[-*+]\s+|>\s*)?(依赖|depends?\s*on|前置|文件|模块|files?|modules?|实现(?:要求)?|implementation|验收|验证|acceptance|verification|需求|requirement)\s*[:：]\s*(.*)$/i;
-  const cleanContinuation = (line: string): string => line.replace(/^\s*(?:[-*+]\s+|>\s*)/, "").trim();
-  const fieldValue = (fields: Map<string, string[]>, names: string[]): string => {
-    for (const name of names) {
-      const value = fields.get(name)?.join(" ").trim();
-      if (value) return value;
-    }
-    return "";
-  };
-  const normalizeDependency = (value: string, position: number): string[] => {
-    if (!value || /^(?:无|none|nil|n\/a|-)$/.test(value.trim().toLowerCase())) return [];
-    return [...value.matchAll(/(?:task[_ -]?)?(\d+)/gi)]
-      .map((match) => `task_${match[1]}`)
-      .filter((id, index, all) => all.indexOf(id) === index)
-      .filter((id) => specDocument || Number(id.slice(5)) <= position);
-  };
-
-  for (let entryIndex = 0; entryIndex < taskEntries.length; entryIndex++) {
-    const entry = taskEntries[entryIndex]!;
-    const end = taskEntries[entryIndex + 1]?.index ?? lines.length;
-    const fields = new Map<string, string[]>();
-    const extraLines: string[] = [];
-    let currentField = "";
-    for (const line of lines.slice(entry.index + 1, end)) {
-      if (/^\s*#{1,6}\s/.test(line)) break;
-      const match = line.match(fieldPattern);
-      if (match) {
-        const label = match[1]!.toLowerCase().replace(/\s+/g, " ");
-        currentField = label;
-        const values = fields.get(label) ?? [];
-        if (match[2]!.trim()) values.push(match[2]!.trim());
-        fields.set(label, values);
-      } else if (currentField && line.trim()) {
-        fields.get(currentField)?.push(cleanContinuation(line));
-      } else if (line.trim()) {
-        extraLines.push(cleanContinuation(line));
-      }
-    }
-
-    const files = fieldValue(fields, ["文件", "模块", "file", "files", "module", "modules"]);
-    const implementation = fieldValue(fields, ["实现", "实现要求", "implementation"]);
-    const requirements = fieldValue(fields, ["需求", "requirement"]);
-    const acceptance = fieldValue(fields, ["验收", "验证", "acceptance", "verification"]);
-    const dependencies = fieldValue(fields, ["依赖", "depends on", "前置"]);
-    const guidance = [
-      entry.title.replace(/\s*[—–-]\s*$/, ""),
-      ...extraLines,
-      files ? `文件/模块: ${files}` : "",
-      implementation ? `实现: ${implementation}` : "",
-      requirements ? `需求: ${requirements}` : "",
-    ].filter(Boolean).join("\n").trim();
-    if (!guidance) continue;
-    const id = `task_${tasks.length + 1}`;
-    const hasDependencyField = ["依赖", "depends on", "前置"].some((name) => fields.has(name));
-    const explicitDeps = normalizeDependency(dependencies, tasks.length);
-    tasks.push({
-      id,
-      ...(specDocument ? { sourceLine: entry.index + 1 } : {}),
-      executionGuidance: guidance,
-      status: taskStatusFromCheckbox(entry.marker),
-      acceptance: acceptance || undefined,
-      dependsOn: hasDependencyField ? explicitDeps : tasks.length > 0 ? [`task_${tasks.length}`] : [],
-      retryCount: 0,
-      maxRetries: 2,
-    });
-  }
-
-  return tasks;
 }
 
 /** Pick the next task whose dependencies are all done/skipped. */

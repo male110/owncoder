@@ -478,7 +478,7 @@ export function formatBlockerReport(
  */
 export async function toolSubmitPlan(_ctx: ToolContext, plan: string): Promise<ToolResult> {
   if (!plan.trim()) {
-    return fail("plan required: pass the complete plan text (five sections: 目标 / 编号步骤 / 相关文件 / 风险与不确定性 / 验证方式)");
+    return fail("plan required: pass the complete, non-empty plan text as free-form Markdown; no fixed format or section template");
   }
   return ok("Plan submitted. The planning loop ends here; do not call any further tools.");
 }

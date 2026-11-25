@@ -166,9 +166,9 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     expect(next.state.approvedAgentPlan).toBe(`${report}\n`);
     expect(next.opts.userMessage).toBe(`${report}\n`);
     expect(mockedStream).toHaveBeenCalledOnce();
+    // 获批产物是整份自由格式方案：编号步骤只是正文，不再拆成任务链。
     const approvedTasks = [
-      expect.objectContaining({ id: "task_1", executionGuidance: "修复登录", dependsOn: [] }),
-      expect.objectContaining({ id: "task_2", executionGuidance: "运行回归", dependsOn: ["task_1"] }),
+      expect.objectContaining({ id: "task_1", executionGuidance: report, dependsOn: [] }),
     ];
     expect(next.state.rawDecompose?.tasks).toEqual(approvedTasks);
     expect(ctx.opts.onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "task_decomposition", tasks: approvedTasks }));

@@ -40,18 +40,28 @@ describe("Planner 白名单与提示词契约", () => {
     }
   });
 
-  it("提示词把 submit_plan 声明为唯一成功出口，并保留五段计划契约", () => {
+  it("提示词把 submit_plan 声明为唯一成功出口，不要求固定章节或字段格式", () => {
     const prompt = buildPlannerSubagentPrompt({ workingDirectory: "/tmp/ws", isGitRepository: true, platform: "win32" });
     expect(prompt).toContain("submit_plan");
-    expect(prompt).toMatch(/only successful exit/i);
-    for (const section of ["目标", "编号步骤", "相关文件", "风险与不确定性", "验证方式"]) {
-      expect(prompt).toContain(section);
+    expect(prompt).toContain("When you have a grounded, actionable plan");
+    expect(prompt).toContain("enforces no report template");
+    expect(prompt).toContain("NO fixed format, required section list, step field template, or JSON schema");
+    expect(prompt).toContain("feasible solution (proposal) for a complex modification");
+    for (const removedFormat of ["编号步骤", "风险与不确定性", "验证方式", "写入文件:", "成果:", "验证命令:"]) {
+      expect(prompt).not.toContain(removedFormat);
     }
-    // 未知点显式进入风险段，而不是继续调研。
-    expect(prompt).toMatch(/submit the plan instead of expanding the search speculatively/);
+    expect(prompt).toContain("clearly labeled partial result");
+    expect(prompt).toContain("not ready for approval");
+    expect(prompt).toContain("Do not submit an empty string");
+    expect(prompt).toContain("does not authorize implementation");
+    expect(SUBMIT_PLAN_TOOL_DEF.function.description).toContain("no fixed format or required sections");
+    expect(SUBMIT_PLAN_TOOL_DEF.function.description).toContain("feasible solution proposal");
+    expect(SUBMIT_PLAN_TOOL_DEF.function.description).not.toContain("independently verifiable deliverables");
+    expect(SUBMIT_PLAN_TOOL_DEF.function.description).not.toContain("writable-file owner");
+    expect(SUBMIT_PLAN_TOOL_DEF.function.description).not.toContain("编号步骤");
   });
 
-  it("提示词要求按计划步骤窄化研究，并在无法证实时停止并提交风险", () => {
+  it("提示词要求按计划步骤窄化研究，并明确区分完整、部分与阻塞结果", () => {
     const prompt = buildPlannerSubagentPrompt({}, "已确认锚点：src/a.ts:12");
     for (const text of [
       "Reuse the background history and confirmed anchors as starting evidence",
@@ -61,7 +71,9 @@ describe("Planner 白名单与提示词契约", () => {
       "stay within the brief's named target directory",
       "expand to one explicitly relevant directory only when needed",
       "Skip out-of-scope hits and directory enumeration",
-      "Put anything you could not verify under 风险与不确定性 and submit the plan",
+      "If something could not be established, state it explicitly instead of guessing",
+      "Mark the result partial when the unknown prevents an actionable proposal",
+      "return a concise blocker explanation instead",
     ]) {
       expect(prompt).toContain(text);
     }
@@ -90,21 +102,25 @@ describe("Planner 白名单与提示词契约", () => {
     }
   });
 
-  it("按可验收成果规划，要求唯一写入归属、真实依赖和验收证据", () => {
+  it("保留目标复述、锚点核对/修正与首个动作要求，不要求任务拆解、归属或依赖排序", () => {
     const prompt = buildPlannerSubagentPrompt({ workingDirectory: "/tmp/ws", isGitRepository: true, platform: "win32" });
     for (const text of [
       "Task intake (mandatory — refine the upstream brief before acting)",
       "restate the delegated goal in one sentence",
       "Verify the brief's confirmed anchors",
-      "按独立可验收的成果拆分",
-      "每个写入文件只能有一个任务所有者",
-      "只有确实消耗上游产物才填依赖",
-      "验证命令:",
       "Decide the first concrete step before acting",
+      "call the correction out explicitly in the plan",
     ]) {
       expect(prompt).toContain(text);
     }
-    // 计划契约要求锚点修正显式进入相关文件段。
-    expect(prompt).toContain("call the correction out under 相关文件");
+    for (const removedTaskSplit of [
+      "Split tasks by independently verifiable deliverables",
+      "assign each writable file to exactly one task owner",
+      "Order tasks by reading and execution sequence",
+      "real artifact dependencies",
+      "independently verifiable deliverables",
+    ]) {
+      expect(prompt).not.toContain(removedTaskSplit);
+    }
   });
 });

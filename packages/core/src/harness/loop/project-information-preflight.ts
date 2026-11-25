@@ -6,6 +6,8 @@ import {
   createProjectInformationFile,
   probeIndexedChildProjectInformation,
   probeWorkspaceProjectInformation,
+  removeV1IndexedProjectInformation,
+  removeV1WorkspaceProjectInformation,
   readProjectInformationVersion,
   updateProjectInformationFile,
 } from "../../project-information.ts";
@@ -52,9 +54,25 @@ export async function prepareTurnProjectInformation(
 ): Promise<void> {
   if (opts.leanPipeline || opts.exploreLoop || opts.plannerLoop || opts.signal?.aborted) return;
   const effectiveInput = plan.approved ?? opts.userMessage;
-  // 全自动：react 循环前只要总项目信息不存在就起草并自动落盘，触发条件只看文件是否存在。
   try {
-    if (opts.draftProjectInformation || opts.askUser) {
+    if (_canWrite && !opts.signal?.aborted) {
+      const cleanup = await removeV1IndexedProjectInformation(opts.workspaceRoot, _canWrite, opts.signal);
+      if (cleanup !== "deleted" && cleanup !== "unchanged" && cleanup !== "readonly" && !opts.signal?.aborted) {
+        writeEventLog({ category: "stage_error", message: "旧版项目信息清理失败，继续本轮", details: { reason: cleanup.reason } });
+      }
+      const version = await readProjectInformationVersion(opts.workspaceRoot);
+      if (!("status" in version)) {
+        for (const { directory } of version.snapshot.visibleIndex) {
+          if (opts.signal?.aborted) break;
+          const result = await removeV1WorkspaceProjectInformation(opts.workspaceRoot, true, opts.signal, directory);
+          if (typeof result !== "string" && result.status !== "missing") {
+            writeEventLog({ category: "stage_error", message: "旧版子项目资料清理失败", details: { directory, reason: result.reason } });
+          }
+        }
+      }
+    }
+    // 全自动：react 循环前只要总项目信息不存在就起草并自动落盘，触发条件只看文件是否存在。
+    if (_canWrite && (opts.draftProjectInformation || opts.askUser)) {
       const { status } = await probeWorkspaceProjectInformation(opts.workspaceRoot);
       if (status === "missing" && opts.draftProjectInformation && !opts.signal?.aborted) {
         const result = await opts.draftProjectInformation({ model, effectiveInput });

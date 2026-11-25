@@ -83,7 +83,6 @@ export async function requestAgentPlanApproval(ctx: PlanContext, planText: strin
   }
   try {
     if (opts.mode !== "agent") return;
-    parseApprovedPlanTasks(planText, true);
     const plan = await savePlannerPlan(opts.workspaceRoot, opts.sessionId, opts.mode, planText, state.plannerPlan, opts.userMessage, supersede);
     const content = await validatePlannerPlan(opts.workspaceRoot, opts.sessionId, plan);
     if (opts.signal?.aborted) {
@@ -132,7 +131,7 @@ async function generatePlanRevision(ctx: Omit<StageHandlerContext, "node">, plan
   await runAgentPlanner(ctx, {
     id: `revise-${plan.planId}-${plan.version}`, type: "function",
     function: { name: "dispatch_agent", arguments: JSON.stringify({ agent_type: PLANNER_SUBAGENT_TYPE, task: [
-      "只读修改下列完整计划，融合用户修改要求，返回完整新版而非增量。按成果契约填写全部字段，保留目标、编号步骤、相关文件与证据、风险与不确定性、验证方式五段结构。不得实施计划。",
+      "只读修改下列完整方案，融合用户修改要求，返回完整新版而非增量。方案是面向复杂修改的自由格式可行方案：没有固定格式、必需章节、步骤字段模板或任务拆解，用最能讲清改动的结构撰写；保留并更新真实代码锚点（路径与行号或符号），区分已确认事实与未知点，说明范围边界、风险与验证方式。不得实施计划，仍需用户批准。",
       `当前计划 v${plan.version}：\n${content}`, `用户修改要求：\n${feedback}`,
     ].join("\n\n") }) },
   });
@@ -148,6 +147,7 @@ async function bindApprovedAgentPlan(ctx: Omit<StageHandlerContext, "node">, pla
     opts.taskRunState = null;
     state.taskRunState = null;
   }
+  // 整份自由格式方案作为单个执行条目绑定，不再拆成任务清单。
   const tasks = parseApprovedPlanTasks(content);
   if (!tasks.length) throw new Error("计划没有可执行内容，请重新生成");
   const bound = await opts.bindApprovedPlan?.(plan, content, tasks);
@@ -366,6 +366,10 @@ export async function runAgentPlanner(ctx: Omit<StageHandlerContext, "node">, ca
     return;
   }
   const content = report.trim();
+  if (!content || /^##\s+Final Report\s*$/i.test(content)) {
+    failPlan(ctx, new Error("不能保存空计划"));
+    return;
+  }
   // 提前补上标题，避免写入器自动加标题后与保存时的摘要、回读校验不一致。
   const plan = content.startsWith("#") ? content : `## Final Report\n\n${content}`;
   await requestAgentPlanApproval(ctx, plan, supersede);

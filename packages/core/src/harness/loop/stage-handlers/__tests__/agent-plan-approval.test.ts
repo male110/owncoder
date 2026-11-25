@@ -82,6 +82,21 @@ describe("版本化计划保存与审批", () => {
     expect(await requireAgentPlanApproval(ctx)).toBe(false);
   });
 
+  it.each([
+    "自由格式的计划，无需固定章节。",
+    "### 步骤\n4. 执行验证\n   - 成果: 验证结果\n   - 验证命令: pnpm test\n   - 验证命令: pnpm lint",
+  ])("任意非空计划均可保存并等待批准：%s", async (body) => {
+    const ctx = makeContext();
+    vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue(body);
+    await runAgentPlanner(ctx, call);
+    const plan = (await readPlannerPlan(root, "session-a"))!;
+    expect(await readPlanFile(root, plan.path, "session-a")).toContain(body);
+    expect(plan.status).toBe("pending_approval");
+    expect(ctx.state.planApproval).toBe("pending_approval");
+    expect(ctx.opts.askUser).not.toHaveBeenCalled();
+    expect(await requireAgentPlanApproval(ctx)).toBe(false);
+  });
+
   it("下一轮绑定版本令牌批准，并在执行边界重新读取", async () => {
     const first = makeContext();
     await runAgentPlanner(first, call);
@@ -329,7 +344,7 @@ describe("版本化计划保存与审批", () => {
     vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue(output);
     await runAgentPlanner(ctx, call);
     expect(ctx.state.blocked).toBe(true);
-    expect(ctx.state.blockedReason).toContain("请重新生成完整计划");
+    expect(ctx.state.blockedReason).toContain("不能保存空计划");
     expect(ctx.state.lastAssistant).not.toContain("<!--plan_saved:");
     expect(await readPlannerPlan(root, "session-a")).toBeNull();
   });
@@ -424,14 +439,14 @@ describe("Planner 报告消费", () => {
     "## Final Report\n### 思路\n- 检查认证边界\n- 修复登录重试并测试",
     "先检查登录重试逻辑，再补回归测试。",
     report.replace(/   - 验收:.*\n/, ""),
-  ])("新生成计划不符合成果契约时重新生成，不交付审批卡：%j", async (output) => {
+  ])("没有固定成果契约的计划也交付审批卡：%j", async (output) => {
     const ctx = makeContext();
     vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue(` \n${output}\n `);
     await runAgentPlanner(ctx, call);
-    expect(ctx.state.blocked).toBe(true);
-    expect(ctx.state.planApproval).toBe("unavailable");
-    expect(ctx.state.blockedReason).toContain("请重新生成完整计划");
-    expect(await readPlannerPlan(root, "session-a")).toBeNull();
+    expect(ctx.state.blocked).toBe(false);
+    expect(ctx.state.planApproval).toBe("pending_approval");
+    const plan = (await readPlannerPlan(root, "session-a"))!;
+    expect(await readPlanFile(root, plan.path, "session-a")).toContain(output);
   });
 
   it("向 Planner 调用转发分解阶段相关历史", async () => {

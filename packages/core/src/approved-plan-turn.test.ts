@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chatCompletionStream } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW, removePipelineNode } from "@owncoder/settings";
 import { beginTurn, closeConversationStore, loadTurn } from "./conversation-store.ts";
-import { activeMetaPath, approvePlannerPlan, parseApprovedPlanTasks, parseTasksFromMarkdown, readActiveMeta, readPlannerPlan, savePlannerPlan, writeActiveMeta } from "./plans.ts";
+import { activeMetaPath, approvePlannerPlan, parseTasksFromMarkdown, readActiveMeta, readPlannerPlan, savePlannerPlan, writeActiveMeta } from "./plans.ts";
 import { PLAN_TASK_OUTCOME_TOOL } from "./harness/loop/plan-task-outcome.ts";
 import { isFailureReport } from "./harness/loop/task-reports.ts";
 import { runAgentPlanner } from "./harness/loop/stage-handlers/planner.ts";
@@ -18,6 +18,8 @@ import { executeAgentTurn, type AgentTurnContext } from "./turn-execution.ts";
 
 vi.mock("@owncoder/llm", async (original) => ({
   ...await original<typeof import("@owncoder/llm")>(), chatCompletionStream: vi.fn(), writeEventLog: vi.fn(),
+  // 历史语义压缩走非流式入口；不 mock 会发起真实请求并按 3/6/9s 退避重试。
+  chatCompletion: vi.fn(),
 }));
 
 const sessionId = "approved-plan";
@@ -80,23 +82,66 @@ function mockExecutor(replies: (taskId: string, prompt: string) => Awaited<Retur
   return seen;
 }
 
+/**
+ * 历史活动快照：新方案不再拆成 task_N，但磁盘上已有的多任务执行快照仍按
+ * 原样逐条续跑（turn-execution.ts 只重建“全 pending 且无结果”的旧清单）。
+ * 这里显式注入带进度的快照，用于覆盖调度、依赖阻断与续跑机制。
+ */
+async function seedSnapshot(path: string, createdAt: string, tasks: Record<string, unknown>[], currentTaskId: string | null) {
+  const seeded = tasks.map((task, i) => ({
+    id: `task_${i + 1}`, executionGuidance: `历史任务 ${i + 1}`, status: "pending",
+    dependsOn: [], retryCount: 0, maxRetries: 2, planChangedPaths: [], ...task,
+  }));
+  await writeActiveMeta(root, { path, sessionId, status: "executing", approvedAt: createdAt,
+    tasks: seeded as never, currentTaskId }, sessionId);
+  return seeded;
+}
+
 function taskTransitions(events: ReturnType<typeof vi.fn<NonNullable<AgentTurnContext["onEvent"]>>>) {
   return events.mock.calls.flatMap(([event]) => event.type === "task_update"
     ? [[event.currentTaskId, event.tasks.map((task) => task.status)]] : []);
 }
 
 describe("获批计划连续执行", () => {
-  it("文字批准后保留完整步骤，同一回合顺序执行且仅在末步后结束", async () => {
+  it("文字批准后整份自由格式方案作为单个条目执行，一次收口即结束", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     const runtime = createSessionRuntime(sessionId, "agent");
     runtime.history.push({ role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n<!--plan_saved:${saved.path}-->` });
+    const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
+    const seen = mockExecutor((id, prompt) => {
+      expect(events.mock.calls.some(([event]) => event.type === "turn_complete")).toBe(false);
+      // 编号步骤只是方案正文，不再拆成独立任务。
+      expect(prompt).toContain("3. 检查导出结果");
+      return outcome(id, reports[0]!);
+    });
+    const result = await runTurn(runtime, "success", "批准执行", events);
+    expect(seen).toEqual(["task_1"]);
+    expect(taskTransitions(events)).toEqual([
+      ["task_1", ["in_progress"]],
+      [null, ["completed"]],
+    ]);
+    expect(result.assistantText).toContain(reports[0]);
+    expect(result.assistantText).not.toContain("计划未完成");
+    expect(result.completedPlanPath).toBe(saved.path);
+    const finalEvents = events.mock.calls.flatMap(([event]) => event.type === "turn_complete" ? [event] : []);
+    expect(finalEvents).toHaveLength(1);
+    expect(finalEvents[0]?.parts).toContainEqual({ type: "text", text: result.assistantText });
+    expect(await readActiveMeta(root, sessionId)).toMatchObject({ status: "completed", currentTaskId: null });
+    expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "completed" });
+  });
+
+  it("历史多任务快照仍按原顺序逐条执行，仅在末项后结束", async () => {
+    const saved = await savePlannerPlan(root, sessionId, "agent", plan);
+    await approvePlannerPlan(root, sessionId, saved);
+    await seedSnapshot(saved.path, saved.createdAt, [{ status: "in_progress" }, {}, {}], "task_1");
+    const runtime = createSessionRuntime(sessionId, "agent");
     let cursor = 0;
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     const seen = mockExecutor((id) => {
       expect(events.mock.calls.some(([event]) => event.type === "turn_complete")).toBe(false);
       return outcome(id, reports[cursor++]!);
     });
-    const result = await runTurn(runtime, "success", "批准执行", events);
+    const result = await runTurn(runtime, "legacy-sequence", "开始执行", events);
     expect(seen).toEqual(["task_1", "task_2", "task_3"]);
     expect(taskTransitions(events)).toEqual([
       ["task_1", ["in_progress", "pending", "pending"]],
@@ -114,7 +159,7 @@ describe("获批计划连续执行", () => {
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "completed" });
   });
 
-  it("桌面批准后只阻断失败任务的依赖者，独立任务仍继续", async () => {
+  it("桌面批准自由格式方案只生成单个条目；历史快照仍只阻断失败任务的依赖者", async () => {
     const withDependency = plan.replace("3. 检查导出结果", "3. 检查导出结果\n   - 依赖: task_2\n4. 核对独立文档");
     const saved = await savePlannerPlan(root, sessionId, "agent", withDependency);
     const runtime = createSessionRuntime(sessionId, "agent");
@@ -123,10 +168,13 @@ describe("获批计划连续执行", () => {
       persist: vi.fn(), getState: vi.fn(),
     } as unknown as PlansHost;
     await approvePlan(host, { path: saved.path }, sessionId);
+    // 批准不再拆解方案：活动清单只有承载整份方案的一个条目。
     expect(await readActiveMeta(root, sessionId)).toMatchObject({ tasks: [
-      { id: "task_1", status: "pending", dependsOn: [] }, { id: "task_2", status: "pending", dependsOn: [] },
-      { id: "task_3", status: "pending", dependsOn: ["task_2"] }, { id: "task_4", status: "pending", dependsOn: [] },
+      { id: "task_1", status: "pending", dependsOn: [] },
     ] });
+    await seedSnapshot(saved.path, saved.createdAt, [
+      { status: "in_progress" }, {}, { dependsOn: ["task_2"] }, {},
+    ], "task_1");
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     const seen = mockExecutor((id) => id === "task_2" ? outcome(id, "验证失败：字段缺失。", "failed") : outcome(id, `已完成 ${id}`));
     const result = await runTurn(runtime, "failure", "开始执行", events);
@@ -141,7 +189,7 @@ describe("获批计划连续执行", () => {
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "approved" });
   });
 
-  it("尚未运行的旧快照从完整获批正文重建而非保留隐式依赖链", async () => {
+  it("尚未运行的旧多任务快照从获批方案重建为单个条目，不保留隐式依赖链", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     await approvePlannerPlan(root, sessionId, saved);
     const legacyTasks = parseTasksFromMarkdown(plan);
@@ -152,15 +200,19 @@ describe("获批计划连续执行", () => {
     runtime.activePlanPath = saved.path;
     const seen = mockExecutor((id) => outcome(id, `${id} 已完成`));
     await runTurn(runtime, "rebuild-old-tasks", "开始执行", vi.fn());
-    expect(seen).toEqual(["task_1", "task_2", "task_3"]);
+    expect(seen).toEqual(["task_1"]);
     const meta = await readActiveMeta(root, sessionId);
-    expect(meta?.tasks.map((task) => task.dependsOn)).toEqual([[], [], []]);
+    expect(meta?.tasks.map((task) => task.dependsOn)).toEqual([[]]);
+    expect(meta?.tasks[0]?.executionGuidance).toBe(plan);
   });
 
-  it("第二步取消后不执行第三步，恢复时从磁盘继续而不重跑成功步骤", async () => {
+  it("历史快照第二项取消后不执行第三项，恢复时从磁盘继续而不重跑成功项", async () => {
     const withDependency = plan.replace("（2）核对导出字段", "（2）核对导出字段\n   - 依赖: task_1");
     const saved = await savePlannerPlan(root, sessionId, "agent", withDependency);
     await approvePlannerPlan(root, sessionId, saved);
+    await seedSnapshot(saved.path, saved.createdAt, [
+      { status: "in_progress" }, { dependsOn: ["task_1"] }, {},
+    ], "task_1");
     const abort = new AbortController();
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     let firstCursor = 0;
@@ -210,6 +262,12 @@ const structuredPlan = ["# 目标", "修复导出兼容性。", "## 编号步骤
   "## 相关文件", "acceptance.txt 是本轮产物。", "## 风险与不确定性", "不覆盖已有导出约定。",
   "## 验证方式", `首项按原样执行：${acceptanceCommand}。`,
 ].join("\n");
+/** 历史三任务快照（带进度），用于覆盖门禁、后验与结果协议机制。 */
+const seedStructured = (saved: { path: string; createdAt: string }) => seedSnapshot(saved.path, saved.createdAt, [
+  { status: "in_progress", planDeliverable: "验收标记落盘", planWriteFiles: ["acceptance.txt"], verificationCommands: [acceptanceCommand] },
+  { planDeliverable: "文档与原约定一致" },
+  { planDeliverable: "验收标记可用于交付", dependsOn: ["task_1"] },
+], "task_1");
 
 async function generate(runtime: AgentTurnContext["runtime"]) {
   const context = {
@@ -237,6 +295,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("首项落盘和规定验证通过，额外既有失败不覆盖成功，后续产物正常执行", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
     const generated = await generate(runtime);
+    await seedStructured(generated);
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     let stage = 0;
     const prose = "已写入并通过规定验证，额外检查仍有既有失败。";
@@ -263,8 +322,8 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
     const exits = events.mock.calls.flatMap(([event]) => event.type === "terminal" && event.entry.exitCode !== undefined
       ? [[event.entry.command, event.entry.exitCode]] : []);
     expect(exits).toEqual([[extraCommand, 1], [acceptanceCommand, 0], [extraCommand, 1]]);
-    expect(seen).toEqual([...Array(6).fill("task_1"), "task_5", "task_7"]);
-    expect(taskTransitions(events)).toContainEqual(["task_5", ["completed", "in_progress", "pending"]]);
+    expect(seen).toEqual([...Array(6).fill("task_1"), "task_2", "task_3"]);
+    expect(taskTransitions(events)).toContainEqual(["task_2", ["completed", "in_progress", "pending"]]);
     expect(await readActiveMeta(root, sessionId)).toMatchObject({ status: "completed", tasks: [
       { status: "completed", dependsOn: [], planDeliverable: "验收标记落盘", planWriteFiles: ["acceptance.txt"], verificationCommands: [acceptanceCommand],
         planTaskOutcome: { submittedStatus: "completed", result: "首项已落盘并通过定向验收。",
@@ -279,7 +338,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
 
   it.each(["漏跑规定检查", "命令非零退出", "检查后再次写入", "自动门禁失败"])("%s 时不写成成功，只挡真实依赖", async (scenario) => {
     const runtime = createSessionRuntime(sessionId, "agent");
-    await generate(runtime);
+    await seedStructured(await generate(runtime));
     mockGate(scenario !== "自动门禁失败");
     let stage = 0;
     const seen = mockExecutor((id) => {
@@ -304,6 +363,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("后验失败后续跑重验原变更，不复做已落盘成果", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
     const generated = await generate(runtime);
+    await seedStructured(generated);
     const gate = mockGate(true);
     const passed = await gate([]);
     const failed = { ...passed, passed: false, status: "failed" as const,
@@ -348,6 +408,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("后验执行中取消不归档，恢复后不复做已完成任务", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
     const saved = await generate(runtime);
+    await seedStructured(saved);
     const abort = new AbortController();
     const gate = mockGate(true);
     const passed = await gate([]);
@@ -378,6 +439,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("归档提交后即使活动快照仍执行中，回读以同版本归档为准", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     await approvePlannerPlan(root, sessionId, saved);
+    await seedSnapshot(saved.path, saved.createdAt, [{ status: "in_progress" }, {}, {}], "task_1");
     mockExecutor((id) => outcome(id, `${id} 已核对`));
     const runtime = createSessionRuntime(sessionId, "agent");
     expect((await runTurn(runtime, "archive-first", "开始执行", vi.fn())).completedPlanPath).toBe(saved.path);
@@ -396,6 +458,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("缺少后验阶段时保留本版本路径，补回阶段后只重验并归档", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
     const saved = await generate(runtime);
+    await seedStructured(saved);
     const workflow = structuredClone(BUILTIN_WORKFLOW);
     workflow.modes.agent.pipeline = removePipelineNode(workflow.modes.agent.pipeline, "postverify");
     const gate = mockGate(true);
@@ -426,7 +489,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it.each(["已知无改动", "缺失旧路径", "只有旧自由文本"])("全终态续跑：%s", async (scenario) => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     await approvePlannerPlan(root, sessionId, saved);
-    const tasks = parseApprovedPlanTasks(plan).map((task, i) => ({ ...task, status: "completed" as const, result: reports[i]!,
+    const tasks = parseTasksFromMarkdown(plan).map((task, i) => ({ ...task, status: "completed" as const, result: reports[i]!,
       ...(i || scenario !== "缺失旧路径" ? { planChangedPaths: [] } : {}),
       ...(i || scenario !== "只有旧自由文本" ? { planTaskOutcome: {
         submittedStatus: "completed" as const, result: reports[i]!, verification: "已核对",
@@ -451,6 +514,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it("脚本内写入在交还时持久化，即使脚本结果没有文件 metadata", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     await approvePlannerPlan(root, sessionId, saved);
+    await seedSnapshot(saved.path, saved.createdAt, [{ status: "in_progress" }], "task_1");
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     let step = 0;
     mockExecutor(() => ++step === 1 ? toolResponse("run_script", {
@@ -473,6 +537,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
     try {
       const saved = await savePlannerPlan(root, sessionId, "agent", plan);
       await approvePlannerPlan(root, sessionId, saved);
+      await seedSnapshot(saved.path, saved.createdAt, [{ status: "in_progress" }], "task_1");
       let step = 0;
       const absolute = join(outside, "abs.txt");
       const relativePath = `../${outside.split(/[/\\]/).at(-1)}/rel.txt`;
@@ -496,6 +561,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
   it.each(["原始基线", "上轮中间态"])("脚本内撤销恢复到%s后，按指纹保留正确的后验路径", async (restoreTo) => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     await approvePlannerPlan(root, sessionId, saved);
+    await seedSnapshot(saved.path, saved.createdAt, [{ status: "in_progress" }], "task_1");
     const target = join(root, "undo.txt");
     await writeFile(target, "original");
     const runtime = createSessionRuntime(sessionId, "agent");
@@ -535,7 +601,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
 
   it("不能夹带其他工具提交结果，也不能重复提交已完成步骤", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
-    await generate(runtime);
+    await seedStructured(await generate(runtime));
     let attempts = 0;
     const seen = mockExecutor((id) => {
       if (++attempts === 1) {
@@ -551,18 +617,18 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
     });
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
     const result = await runTurn(runtime, "mixed", "批准执行", events);
-    expect(seen).toEqual(["task_1", "task_1", "task_5", "task_5"]);
-    expect(await readActiveMeta(root, sessionId)).toMatchObject({ currentTaskId: "task_5", tasks: [
+    expect(seen).toEqual(["task_1", "task_1", "task_2", "task_2"]);
+    expect(await readActiveMeta(root, sessionId)).toMatchObject({ currentTaskId: "task_2", tasks: [
       { status: "failed", result: "首项未达成。" }, { status: "in_progress" }, { status: "pending" },
     ] });
     expect(events.mock.calls.some(([event]) => event.type === "tool_start" && event.name === "write_file")).toBe(false);
     await expect(readFile(join(root, "acceptance.txt"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(result.blockedReason).toContain("任务结果协议错误（task_5）");
+    expect(result.blockedReason).toContain("任务结果协议错误（task_2）");
   });
 
   it("跳过不在提交协议内；需要用户接手时保持任务可续跑", async () => {
     const runtime = createSessionRuntime(sessionId, "agent");
-    await generate(runtime);
+    await seedStructured(await generate(runtime));
     let attempts = 0;
     const seen = mockExecutor((id) => ++attempts === 1 ? outcome(id, "不应跳过", "skipped") : toolResponse("report_blocker", {
       reason: "needs_user_decision", summary: "验收前需要用户确认输入文件。", userAction: "确认现有文件后继续执行。",
@@ -577,7 +643,7 @@ describe("成果生成 → 批准 → 写入、验收与终态", () => {
 
   it.each(["纯文本", "错误任务 ID", "截断的工具结果"])("%s 未提供合法终态时暂停，不伪装成代码失败", async (invalid) => {
     const runtime = createSessionRuntime(sessionId, "agent");
-    await generate(runtime);
+    await seedStructured(await generate(runtime));
     let calls = 0;
     const seen = mockExecutor(() => {
       if (++calls === 1 && invalid === "错误任务 ID") return outcome("task_99", "任务 ID 错误");

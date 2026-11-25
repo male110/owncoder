@@ -7,6 +7,8 @@ import {
   createProjectInformationFile,
   readChildProjectInformation,
   readWorkspaceProjectInformation,
+  removeV1IndexedProjectInformation,
+  removeV1WorkspaceProjectInformation,
   validateProjectInformation,
 } from "./project-information.ts";
 
@@ -100,7 +102,7 @@ const instruction = `为 OwnCoder 草拟简短的长期项目信息。必须先�
 // 工具调用次数不设上限，探索深度只由模型循环次数与总时限约束；其余为体积与时间安全边界。
 export const PROJECT_INFORMATION_DRAFT_LIMITS = Object.freeze({
   modelCalls: 32,
-  responseBytes: 24_576,
+  responseBytes: 64 * 1024,
   historyBytes: 96 * 1024,
   timeoutMs: 600_000,
 });
@@ -128,7 +130,7 @@ async function exploreProjectInformationDraft(turn: Turn, request: DraftRequest,
     signal.throwIfAborted();
     const result = await chatCompletion(request.model, withTools ? [...history] : [...history, finalize], {
       ...(withTools ? { tools: session.tools } : {}),
-      signal, apiKey: turn.llmApiKey, purpose: "project_information_draft", taskId: turn.sessionId, maxTokens: 2500,
+      signal, apiKey: turn.llmApiKey, purpose: "project_information_draft", taskId: turn.sessionId, maxTokens: 8192,
     });
     signal.throwIfAborted();
     return result.choices?.[0]?.message;
@@ -215,13 +217,25 @@ function supportedDecision(text: string, effectiveInput: string): string {
 }
 
 function existingSections(draft: Record<string, unknown>, evidence: readonly string[], effectiveInput: string) {
+  const facts = verifiedFacts(draft.facts, evidence);
+  const decisions = textList(draft.decisions).map((entry) => supportedDecision(entry, effectiveInput));
+  const pending = [...textList(draft.proposals).map((entry) => `拟议：${entry}`),
+    ...textList(draft.conflicts).map((entry) => `冲突待确认：${entry}`)];
+  if (!facts.length && !decisions.length && !pending.length) return [];
+  return architectureSections(facts, decisions, pending);
+}
+
+function architectureSections(facts: string[], decisions: string[], pending: string[]): string[] {
+  const unknown = ["待核实"];
   return [
-    ...section("可核实事实", verifiedFacts(draft.facts, evidence)),
-    ...section("已确认决定", textList(draft.decisions).map((entry) => supportedDecision(entry, effectiveInput))),
-    ...section("拟议／待确认", [
-      ...textList(draft.proposals).map((entry) => `拟议：${entry}`),
-      ...textList(draft.conflicts).map((entry) => `冲突待确认：${entry}`),
-    ]),
+    ...section("项目概述", decisions.length ? decisions : unknown),
+    ...section("技术栈清单", unknown),
+    ...section("完整目录结构与逐目录说明", facts.length ? facts : unknown),
+    ...section("分层/模块职责边界", unknown),
+    ...section("代码风格与命名规范", unknown),
+    ...section("配置与环境规范", unknown),
+    ...section("构建与运行命令", unknown),
+    ...section("开发红线禁令", pending.length ? pending : unknown),
   ];
 }
 
@@ -229,14 +243,11 @@ function seedSections(draft: Record<string, unknown>, effectiveInput: string) {
   const seed = record(draft.seed) ?? {};
   const decisions = seedKeys.flatMap((key) => seed[key] === undefined ? [] : [`${key}：${supportedDecision(line(seed[key]), effectiveInput)}`]);
   if (!decisions.length) return [];
-  return [
-    ...section("已确认决定", decisions),
-    ...section("拟议／待确认", textList(draft.pending)),
-  ];
+  return architectureSections([], decisions, textList(draft.pending));
 }
 
 function document(sections: readonly string[], date: string, scope: "workspace" | "child") {
-  const source = ["# 项目信息 v1", `更新日期: ${date}`, "", ...sections, ""].join("\n");
+  const source = ["# 项目架构文档 v2", `更新日期: ${date}`, "", ...sections, ""].join("\n");
   const snapshot = validateProjectInformation(source, scope);
   if (snapshot.status !== "available") throw new Error(snapshot.reason);
   if (snapshot.omitted) throw new Error("草稿超过注入预算，须缩短后重新确认");
@@ -258,6 +269,8 @@ async function runDraft(turn: Turn, request: DraftRequest): Promise<DraftResult>
     signal.throwIfAborted();
     const effectiveInput = scrub(request.effectiveInput.trim(), 8192);
     if (!effectiveInput.replaceAll(omittedSensitive, "").trim()) return { status: "skipped", created };
+    const cleanup = await removeV1IndexedProjectInformation(turn.workspaceRoot, true, signal);
+    if (typeof cleanup !== "string" && cleanup.status !== "missing") throw new Error(cleanup.reason);
     const existing = await readWorkspaceProjectInformation(turn.workspaceRoot);
     signal.throwIfAborted();
     if (existing.status !== "missing") return { status: existing.status === "available" ? "skipped" : "failed", created,
@@ -287,18 +300,26 @@ async function runDraft(turn: Turn, request: DraftRequest): Promise<DraftResult>
         if (!child || !evidence) throw new Error("草稿含未经核实的子项目");
         const sections = existingSections(child, evidence.facts, effectiveInput);
         if (!sections.length) continue;
+        const cleanupChild = await removeV1WorkspaceProjectInformation(turn.workspaceRoot, true, signal, evidence.directory);
+        if (typeof cleanupChild !== "string" && cleanupChild.status !== "missing") throw new Error(cleanupChild.reason);
         const existingChild = await readChildProjectInformation(turn.workspaceRoot, evidence.directory);
         signal.throwIfAborted();
-        if (existingChild.status !== "missing") continue;
+        if (existingChild.status !== "missing" && existingChild.status !== "available") throw new Error(existingChild.reason);
         const index = [line(child.id), line(child.name), line(evidence.directory), line(child.responsibility), line(child.whenToRead)];
         if (index.some((field) => field.includes("|"))) throw new Error("子项目索引字段含分隔符");
-        documents.push({ child: evidence, source: document(sections, date, "child") });
+        if (existingChild.status === "missing") documents.push({ child: evidence, source: document(sections, date, "child") });
         indexes.push(index.join(" | "));
       }
     }
-    body.push(...section("定位索引", indexes));
-    if (!body.length) return { status: "skipped", created };
-    documents.push({ source: document(body, date, "workspace") });
+    if (!body.length && !indexes.length) return { status: "skipped", created };
+    const workspaceBody = indexes.length ? [
+      ...section("仓库整体说明", verifiedFacts(draft.facts, sources.workspace.facts).length
+        ? verifiedFacts(draft.facts, sources.workspace.facts) : ["仓库包含以下已核实子项目"]),
+      ...section("子项目索引", indexes),
+      ...section("依赖关系", ["待核实"]),
+      ...section("全局规范", ["按索引读取相关子项目架构文档", ...textList(draft.decisions).map((entry) => supportedDecision(entry, effectiveInput))]),
+    ] : body;
+    documents.push({ source: document(workspaceBody, date, "workspace") });
     // 全自动：草稿通过校验后立即落盘，不询问用户；document() 已保证校验通过。
     signal.throwIfAborted();
     const current = await readWorkspaceProjectInformation(turn.workspaceRoot);

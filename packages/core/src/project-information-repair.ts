@@ -22,7 +22,7 @@ type RepairCandidate = Readonly<{
 function removeIndexEntry(source: string, id: string, date: string): string | undefined {
   // 每行保留自己的行尾；只改日期并删除对应索引行及空索引节标题。
   const lines = source.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
-  const heading = lines.findIndex((line) => line.replace(/\r?\n$/u, "") === "## 定位索引");
+  const heading = lines.findIndex((line) => line.replace(/\r?\n$/u, "") === "## 子项目索引");
   if (heading < 0) return;
   let found = -1;
   let entries = 0;
@@ -46,8 +46,11 @@ function draftChildSource(facts: readonly string[], date: string): string | unde
   // 只保留经过目录探测核实的常见定位入口，不转述参考文件或推断用途。
   const landmarks = childLandmarks.filter((name) => facts.includes(name)).slice(0, 4);
   if (!landmarks.length) return;
-  return ["# 项目信息 v1", `更新日期: ${date}`, "", "## 可核实事实",
-    ...landmarks.map((entry) => `- 仓库定位：${entry}`), ""].join("\n");
+  return ["# 项目架构文档 v2", `更新日期: ${date}`, "", "## 项目概述", "- 待核实",
+    "## 技术栈清单", "- 待核实", "## 完整目录结构与逐目录说明",
+    ...landmarks.map((entry) => `- 仓库定位：${entry}`),
+    ...["分层/模块职责边界", "代码风格与命名规范", "配置与环境规范", "构建与运行命令", "开发红线禁令"]
+      .flatMap((heading) => [`## ${heading}`, "- 待核实"]), ""].join("\n");
 }
 
 function sameIdentity(a: Stats, b: Stats): boolean {

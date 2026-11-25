@@ -184,17 +184,22 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(wrapUp).toContain("仅剩 7 次迭代");
     expect(wrapUp).toContain("停止进一步调研");
     expect(wrapUp).toContain("立即调用 submit_plan");
-    expect(wrapUp).toContain("风险与不确定性");
+    expect(wrapUp).toContain("自由格式方案");
+    expect(wrapUp).not.toContain("风险与不确定性");
+    expect(wrapUp).not.toContain("编号步骤");
 
     // 边界：剩余恰好等于 PLANNER_WRAP_UP_TURNS 时已进入收尾区。
     expect(formatIterationBudgetHint(17, 25, "planner")).toContain("停止进一步调研");
 
-    // Planner 最后一轮必须通过提交工具交付五段计划。
+    // Planner 最后一轮必须通过提交工具交付自由格式方案（不再要求五段模板）。
     const last = formatIterationBudgetHint(25, 25, "planner");
     expect(last).toContain("这是最后一次迭代");
     expect(last).toContain("必须立即调用 submit_plan");
     expect(last).toContain("不得只输出文本");
-    expect(last).toContain("风险与不确定性");
+    expect(last).toContain("自由格式方案");
+    expect(last).not.toContain("风险与不确定性");
+    expect(last).not.toContain("编号步骤");
+    expect(last).not.toContain("五段");
 
     // executor 模式不受 planner 措辞影响（默认模式仍引导工具调用预算）。
     expect(formatIterationBudgetHint(20, 25)).toContain("请据此安排工具调用预算");

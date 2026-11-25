@@ -52,3 +52,4 @@ crates/
 .idea/
 pnpm-lock.yaml
 .zcode/
+/.openidea

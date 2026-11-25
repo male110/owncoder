@@ -353,6 +353,7 @@ export async function approvePlan(
     if (planner.mode === "spec") throw new Error("Spec 计划仅授权只读设计，请在会话中批准");
     body = await approvePlannerPlan(root, r.id, planner);
   }
+  // 版本化 Planner 计划：整份自由格式方案作为单个执行条目，不拆任务清单。
   const tasks = versioned ? parseApprovedPlanTasks(body)
     : normalizeTasks(opts?.tasks?.length ? opts.tasks : parseTasksFromMarkdown(body));
   const firstPending = selectNextPendingTask(tasks);

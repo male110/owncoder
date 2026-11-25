@@ -104,7 +104,7 @@ describe("forcedFinalReportWithStatus — Planner 契约强制收口", () => {
     vi.mocked(chatCompletionStream).mockReset();
   });
 
-  it("Planner 降级计划满足父级严格解析，且保留长正文", async () => {
+  it("Planner 降级方案原样交付并保留长正文，父级解析为单个条目", async () => {
     const plan = [
       "目标",
       "### 目标", "优化 Planner 收口。",
@@ -120,15 +120,27 @@ describe("forcedFinalReportWithStatus — Planner 契约强制收口", () => {
     const out = await forcedFinalReportWithStatus(ctx, "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
     expect(out.fromModel).toBe(true);
     expect(out.text).toBe(plan);
-    expect(parseApprovedPlanTasks(out.text, true)).toMatchObject([{ verificationCommands: ["pnpm test"] }]);
+    expect(parseApprovedPlanTasks(out.text, true)).toMatchObject([
+      { id: "task_1", executionGuidance: plan, verificationCommands: ["pnpm test"] },
+    ]);
     const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
-    for (const section of ["目标", "编号步骤", "相关文件", "风险与不确定性", "验证方式"]) {
-      expect(instruction.content).toContain(section);
+    // 收口指令只要求自由格式方案，不再强制五段式与步骤字段模板。
+    expect(instruction.content).toContain("没有固定格式、必需章节、步骤字段模板或任务拆解");
+    expect(instruction.content).toContain("仍需用户批准");
+    for (const template of ["按五段 Markdown", "编号步骤", "风险与不确定性", "验证方式", "task_N"]) {
+      expect(instruction.content).not.toContain(template);
     }
   });
 
-  it.each(["先检查登录重试逻辑，再补回归测试。", "## Searched\n## Findings\n## Gaps", "   "])("不将不完整的 Planner 降级文本当作已提交计划 %#", async (text) => {
+  it.each(["先检查登录重试逻辑，再补回归测试。", "## Searched\n## Findings\n## Gaps"])("自由格式的非空方案 %# 不因缺少章节被判为不完整", async (text) => {
     mockResponse(text);
+    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    expect(out.fromModel).toBe(true);
+    expect(out.text).toBe(text);
+  });
+
+  it("空文本仍不作为已提交方案", async () => {
+    mockResponse("   ");
     const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
     expect(out.fromModel).toBe(false);
     expect(out.text).toContain("Planner 未能生成完整的可批准计划");

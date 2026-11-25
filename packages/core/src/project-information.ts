@@ -5,8 +5,8 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 
 export const PROJECT_INFORMATION_FILE = ".owncoder/project-information.md";
-/** 工作区总览：需容纳仓库说明、子项目索引、依赖关系与全局规范。 */
-export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 64, fileBytes: 8192, renderedBytes: 4096 });
+/** v2 富 Markdown 下工作区总档与子项目档的预算放宽：模块更多、正文更详尽。 */
+export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 128, fileBytes: 16384, renderedBytes: 8192 });
 /** 子项目架构文档：八个固定模块更详尽，故预算按 scope 单独放宽。 */
 export const CHILD_PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 400, fileBytes: 48 * 1024, renderedBytes: 16384 });
 
@@ -27,7 +27,7 @@ function limitsFor(scope: Scope) {
 function budgetReason(scope: Scope) {
   return scope === "child"
     ? { file: "48 KiB", lines: "400 行" }
-    : { file: "8 KiB", lines: "64 行" };
+    : { file: "16 KiB", lines: "128 行" };
 }
 
 type FailureStatus = "missing" | "unreadable" | "invalid-format" | "outside-workspace" | "not-regular-file";
@@ -40,11 +40,15 @@ export type ProjectInformationSnapshot = Failure | Readonly<{
   omitted: boolean;
 }>;
 
-const headings = ["可核实事实", "已确认决定", "拟议／待确认", "定位索引"] as const;
+const headings = [
+  "仓库整体说明", "子项目索引", "依赖关系", "全局规范",
+  "项目概述", "技术栈清单", "完整目录结构与逐目录说明", "分层/模块职责边界",
+  "代码风格与命名规范", "配置与环境规范", "构建与运行命令", "开发红线禁令",
+] as const;
 type Section = typeof headings[number];
 type Entry =
-  | { section: Exclude<Section, "定位索引">; text: string; critical: boolean }
-  | { section: "定位索引"; text: string; index: ProjectInformationIndexEntry };
+  | { section: Exclude<Section, "子项目索引">; text: string }
+  | { section: "子项目索引"; text: string; index: ProjectInformationIndexEntry };
 
 function failure(status: FailureStatus, reason: string): Failure {
   return Object.freeze({ status, reason });
@@ -66,40 +70,35 @@ function render(scope: Scope, updatedOn: string, entries: readonly Entry[]): Pro
   const blocks = (items: readonly Entry[]) => {
     let previous: string | undefined;
     return items.map((entry) => {
-      const title = entry.section !== "定位索引" && entry.critical ? "已确认的关键约束" : entry.section;
-      const block = `${previous === title ? "" : `\n## ${title}`}\n- ${entry.text}`;
-      previous = title;
+      const block = `${previous === entry.section ? "" : `\n## ${entry.section}`}\n- ${entry.text}`;
+      previous = entry.section;
       return block;
     }).join("");
   };
-  const ordered = [
-    ...entries.filter((entry) => entry.section !== "定位索引" && entry.critical),
-    ...entries.filter((entry) => entry.section === "定位索引"),
-    ...entries.filter((entry) => entry.section !== "定位索引" && entry.section !== "拟议／待确认" && !entry.critical),
-  ];
-  const complete = header + blocks(ordered) + footer;
+  const complete = header + blocks(entries) + footer;
   const omitted = Buffer.byteLength(complete) > limitsFor(scope).renderedBytes;
   const visible: Entry[] = [];
   if (omitted) {
-    for (const entry of ordered) {
+    for (const entry of entries) {
       const candidate = header + blocks([...visible, entry]) + omission + footer;
       if (Buffer.byteLength(candidate) <= limitsFor(scope).renderedBytes) visible.push(entry);
     }
   } else {
-    visible.push(...ordered);
+    visible.push(...entries);
   }
   return Object.freeze({
     status: "available",
     updatedOn,
-    text: ordered.length ? header + blocks(visible) + (omitted ? omission : "") + footer : "",
-    visibleIndex: Object.freeze(visible.flatMap((entry) => entry.section === "定位索引" ? [entry.index] : [])),
+    text: entries.length ? header + blocks(visible) + (omitted ? omission : "") + footer : "",
+    visibleIndex: Object.freeze(visible.flatMap((entry) => entry.section === "子项目索引" ? [entry.index] : [])),
     omitted,
   });
 }
 
 /**
- * v1：首两行为 `# 项目信息 v1`、`更新日期: YYYY-MM-DD`。后接 `##` 分类标题和单行 `- ` 条目。
- * 已确认决定可用 `- ! ` 标明关键约束；索引条目为 `标识 | 名称 | 相对目录 | 职责 | 阅读时机`。
+ * v2：首行为 `# 项目架构文档 v2`，第二行为 `更新日期: YYYY-MM-DD`。
+ * 正文按固定模块顺序排列，每模块以 `## 模块名` 开头，条目为单行 `- `。
+ * 子项目索引条目为 `标识 | 名称 | 相对目录 | 职责 | 阅读时机`。
  * 草稿需通过格式校验且未发生预算省略；长期性、事实依据与敏感内容由起草和审阅环节判断。
  */
 export function validateProjectInformation(source: string, scope: Scope): ProjectInformationSnapshot {
@@ -109,7 +108,7 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
   const normalized = source.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").replace(/\n$/u, "");
   const lines = normalized.split("\n");
   if (lines.length > limitsFor(scope).lines) return failure("invalid-format", `项目信息超过 ${budgetReason(scope).lines} 文件预算`);
-  if (lines[0] !== "# 项目信息 v1") return failure("invalid-format", "项目信息版本不受支持");
+  if (lines[0] !== "# 项目架构文档 v2") return failure("invalid-format", "项目信息版本不受支持");
   const updatedOn = /^更新日期: (\d{4}-\d{2}-\d{2})$/u.exec(lines[1] ?? "")?.[1];
   const date = updatedOn ? new Date(`${updatedOn}T00:00:00.000Z`) : undefined;
   if (!date || !updatedOn || updatedOn.startsWith("0000-") || !Number.isFinite(date.getTime())
@@ -120,13 +119,17 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
   const ids = new Set<string>();
   const directories = new Set<string>();
   let section: Section | undefined;
+  let previousSectionIndex = -1;
   for (const [index, line] of lines.entries()) {
     if (index < 2 || line === "") continue;
     if (line.startsWith("## ")) {
       section = headings.find((heading) => line === `## ${heading}`);
-      if (!section || sections.has(section) || (scope === "child" && section === "定位索引")) {
-        return failure("invalid-format", `第 ${index + 1} 行的分类不受支持或重复`);
+      const sectionIndex = section ? headings.indexOf(section) : -1;
+      if (!section || sections.has(section) || sectionIndex <= previousSectionIndex
+        || (scope === "child" && section === "子项目索引")) {
+        return failure("invalid-format", `第 ${index + 1} 行的分类不受支持、重复或顺序无效`);
       }
+      previousSectionIndex = sectionIndex;
       sections.add(section);
       continue;
     }
@@ -134,7 +137,7 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
     if (!section || !text || /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(line)) {
       return failure("invalid-format", `第 ${index + 1} 行不是完整的单行条目`);
     }
-    if (section === "定位索引") {
+    if (section === "子项目索引") {
       const fields = text.split("|").map((field) => field.trim());
       const [id, name, path, responsibility, whenToRead] = fields;
       const directory = path && normalizeDirectory(path);
@@ -147,9 +150,7 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
       entries.push({ section, text: [id, name, directory, responsibility, whenToRead].join(" | "),
         index: Object.freeze({ id, name, directory, responsibility, whenToRead }) });
     } else {
-      const critical = section === "已确认决定" && text.startsWith("! ");
-      if (section === "已确认决定" && text === "!") return failure("invalid-format", `第 ${index + 1} 行缺少关键约束正文`);
-      entries.push({ section, text: critical ? text.slice(2).trim() : text, critical });
+      entries.push({ section, text });
     }
   }
   if (!entries.length) return failure("invalid-format", "项目信息没有条目");
@@ -287,6 +288,76 @@ export async function probeWorkspaceProjectInformation(workspaceRoot: string): P
     return code === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
       : failure("unreadable", `无法检查项目信息：${code ?? "未知错误"}`);
   }
+}
+
+export async function removeV1WorkspaceProjectInformation(
+  workspaceRoot: string, canWrite: boolean, signal?: AbortSignal, directory?: string,
+): Promise<"deleted" | "unchanged" | "readonly" | Failure> {
+  if (!canWrite) return "readonly";
+  if (signal?.aborted) return failure("unreadable", "项目信息清理已取消");
+  const root = await checkRoot(workspaceRoot);
+  if ("status" in root) return root;
+  const child = directory === undefined ? undefined : normalizeDirectory(directory);
+  if (directory !== undefined && !child) return failure("outside-workspace", "子项目目录不合法");
+  const parts = [...(child?.split("/") ?? []), ...PROJECT_INFORMATION_FILE.split("/")];
+  const initial = await checkFile(root.target, parts).catch((error: unknown) =>
+    errorCode(error) === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
+      : failure("unreadable", "无法检查项目信息文件"));
+  if ("status" in initial) return initial;
+  const raw = await readBoundedText(root.target, parts, limitsFor(child ? "child" : "workspace").fileBytes, true);
+  if ("status" in raw) return raw;
+  const firstLine = raw.text.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n", 1)[0];
+  if (firstLine !== "# 项目信息 v1") return "unchanged";
+
+  signal?.throwIfAborted();
+  const currentRoot = await checkRoot(workspaceRoot);
+  if ("status" in currentRoot || currentRoot.target !== root.target || !sameVersion(currentRoot.info, root.info)) {
+    return failure("unreadable", "项目信息工作区在清理期间发生变更");
+  }
+  const current = await checkFile(root.target, parts);
+  if ("status" in current || !sameVersion(current.info, initial.info)) {
+    return failure("unreadable", "项目信息文件在清理期间发生变更");
+  }
+  const verified = await readBoundedText(root.target, parts, limitsFor(child ? "child" : "workspace").fileBytes, true);
+  if ("status" in verified || verified.text !== raw.text) {
+    return failure("unreadable", "项目信息文件在清理期间发生变更");
+  }
+  signal?.throwIfAborted();
+  await unlink(current.target);
+  return "deleted";
+}
+
+export async function removeV1IndexedProjectInformation(
+  workspaceRoot: string, canWrite: boolean, signal?: AbortSignal,
+): Promise<"deleted" | "unchanged" | "readonly" | Failure> {
+  if (!canWrite) return "readonly";
+  if (signal?.aborted) return failure("unreadable", "项目信息清理已取消");
+  const root = await checkRoot(workspaceRoot);
+  if ("status" in root) return root;
+  const raw = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), PROJECT_INFORMATION_LIMITS.fileBytes, true);
+  if ("status" in raw) return raw;
+  const lines = raw.text.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n");
+  if (lines[0] !== "# 项目信息 v1") return "unchanged";
+  let inIndex = false;
+  for (const line of lines.slice(1)) {
+    if (line.startsWith("## ")) {
+      inIndex = line === "## 定位索引";
+      continue;
+    }
+    if (!inIndex || !line.startsWith("- ")) continue;
+    const fields = line.slice(2).split("|").map((field) => field.trim());
+    const directory = fields.length === 5 && fields.every(Boolean) ? normalizeDirectory(fields[2]!) : undefined;
+    if (!directory) continue;
+    const currentRoot = await checkRoot(workspaceRoot);
+    if ("status" in currentRoot || currentRoot.target !== root.target || !sameVersion(currentRoot.info, root.info)) {
+      return failure("unreadable", "项目信息工作区在清理期间发生变更");
+    }
+    const current = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), PROJECT_INFORMATION_LIMITS.fileBytes, true);
+    if ("status" in current || current.text !== raw.text) return failure("unreadable", "项目信息文件在清理期间发生变更");
+    const result = await removeV1WorkspaceProjectInformation(workspaceRoot, canWrite, signal, directory);
+    if (typeof result !== "string" && result.status !== "missing") return result;
+  }
+  return removeV1WorkspaceProjectInformation(workspaceRoot, canWrite, signal);
 }
 
 export function readWorkspaceProjectInformation(workspaceRoot: string): Promise<ProjectInformationSnapshot> {
@@ -504,6 +575,12 @@ async function publishProjectInformationFile(
     const checked = await checkFile(root, parts, true);
     if ("status" in checked || !sameFile(checked.info, childScope.identity)) throw new Error("确认期间子项目作用域发生变更");
   };
+  await checkChild();
+  const cleanup = child
+    ? await removeV1WorkspaceProjectInformation(workspaceRoot, true, signal, child)
+    : await removeV1IndexedProjectInformation(workspaceRoot, true, signal);
+  if (typeof cleanup !== "string" && cleanup.status !== "missing") throw new Error(cleanup.reason);
+  await checkWorkspace();
   await checkChild();
   const [folder, filename] = PROJECT_INFORMATION_FILE.split("/") as [string, string];
   const parentParts = [...parts, folder];

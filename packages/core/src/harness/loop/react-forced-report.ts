@@ -8,7 +8,6 @@
  * 该调用失败或仍无文本时，回退为拼接历史中已有的 assistant 文本。
  */
 import { chatCompletionStream, type ChatMessage } from "@owncoder/llm";
-import { parseApprovedPlanTasks } from "../../plans.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 
 export const PLANNER_BUDGET_DEGRADED_MARKER = "<!--planner-budget-degraded-->";
@@ -21,14 +20,14 @@ const FORCED_REPORT_INSTRUCTION = [
 ].join(" ");
 
 /**
- * Planner 子代理的强制总结指令：按计划报告契约收口（五段结构），
- * 未知点显式写入风险段，而不是继续猜测或搜索。
+ * Planner 子代理的强制总结指令：按自由格式方案契约收口——基于已有证据
+ * 写出可行方案，未知点显式写明，而不是继续猜测或搜索。不规定章节模板。
  */
 export const PLANNER_FORCED_REPORT_INSTRUCTION = [
   "Your planning budget is exhausted. Stop researching now.",
-  "Write the complete execution plan immediately in Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
-  "按五段 Markdown 输出完整计划：目标 / 编号步骤 / 相关文件 / 风险与不确定性 / 验证方式。编号步骤按独立可验收的成果拆分，每项用缩进的列表行填写 `成果:`、`写入文件:`（逗号分隔的工作区相对路径，无则填无）、`依赖:`（无或 `task_N => 上游成果原文`）、`实现:`（文件、符号、动作、范围、兼容约束）、`验收:`（命令、预期结果、失败条件）。同一写入文件只能归属一个成果；仅当消费上游产物时才填依赖；若确实必须整图串行，在 `实现:` 引用前驱成果原文并说明用法。全局验证保留完整命令和预期结果；必须通过的前台 bash 命令用 `验证命令:` 逐行列出。",
-  "Partial evidence is acceptable: unresolved points belong under 风险与不确定性. Returning no plan is not acceptable.",
+  "Write the complete solution proposal immediately in plain text or Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
+  "方案是面向复杂修改的可行方案（proposal），不是任务清单：没有固定格式、必需章节、步骤字段模板或任务拆解，用最能向用户讲清改动的结构自由撰写。基于真实代码锚点（工作区相对路径与行号或符号），区分已确认事实与未知点，说明改动范围与边界、风险以及如何验证；提交方案不等于授权实施，仍需用户批准。",
+  "Partial evidence is acceptable: state unresolved points explicitly in the proposal and label it partial when they block an actionable approach. Returning no proposal is not acceptable.",
 ].join(" ");
 
 /** 收集历史中已有的 assistant 文本（去重、限量），作为无文本时的兜底。 */
@@ -92,8 +91,9 @@ export async function forcedFinalReportWithStatus(
     if (signal?.aborted) return { text: existing, fromModel: false };
     const choice = result.choices[0];
     const text = choice?.message?.content?.trim() ?? "";
+    // 方案是自由格式文本：只要非空且未被输出上限截断即视为已交付，
+    // 不再按章节/字段结构判定完整性（结构校验会误拒可行方案）。
     if (text && choice?.finish_reason !== "length") {
-      if (planner) parseApprovedPlanTasks(text, true);
       return { text, fromModel: true };
     }
   } catch (error) {

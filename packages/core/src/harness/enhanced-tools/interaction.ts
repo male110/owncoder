@@ -91,10 +91,10 @@ export const SUBMIT_PLAN_TOOL_DEF: ToolDef = {
   function: {
     name: "submit_plan",
     description:
-      "Submit the finished execution plan and end the planning loop. This is the ONLY successful way to finish: " +
-      "when your plan is grounded in the evidence already gathered, call this tool with the complete plan text as the `plan` parameter. " +
-      "The plan is plain text — the runner adds the standard report heading — and must contain the five sections: 目标, 编号步骤, 相关文件, 风险与不确定性, 验证方式. " +
-      "Unresolved unknowns belong under 风险与不确定性 — do not keep researching to resolve them. " +
+      "Submit the finished modification plan (a feasible solution proposal) and end the planning loop. This is the ONLY successful way to finish: " +
+      "when your plan is grounded in the evidence already gathered, call this tool with the non-empty plan text as the `plan` parameter. " +
+      "The plan has no fixed format or required sections — present a feasible modification approach in whatever structure best explains the complex change for user approval. " +
+      "State unresolved unknowns explicitly in the plan — do not keep researching to resolve them. " +
       "After calling this, stop: issue no further tool calls.",
     parameters: {
       type: "object",
@@ -102,8 +102,7 @@ export const SUBMIT_PLAN_TOOL_DEF: ToolDef = {
         plan: {
           type: "string",
           description:
-            "The complete plan text: 目标 / 编号步骤 / 相关文件 / 风险与不确定性 / 验证方式 five sections. " +
-            "Every numbered step must name the file, the symbol, and the change to make.",
+            "Non-empty plan text presenting a feasible modification proposal clearly for user approval (no fixed section template or format required).",
         },
       },
       required: ["plan"],

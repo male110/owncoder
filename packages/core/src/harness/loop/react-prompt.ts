@@ -86,15 +86,15 @@ export function formatIterationBudgetHint(
     return `最后一轮：只调用 ${PLAN_TASK_OUTCOME_TOOL} 提交当前任务结果，或调用 report_blocker 交还用户。`;
   }
   if (remaining === 0 && mode === "planner") {
-    return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 0 次。这是最后一次迭代：停止调研，必须立即调用 submit_plan 提交完整计划（目标/编号步骤/相关文件/风险与不确定性/验证方式五段）；无法确认的点写入风险与不确定性。不得只输出文本或调用其他工具。`;
+    return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 0 次。这是最后一次迭代：停止调研，必须立即调用 submit_plan 提交完整的自由格式方案（面向复杂修改的可行方案，无固定格式与章节模板）；基于真实代码锚点，无法确认的点显式写明。不得只输出文本或调用其他工具。`;
   }
   if (remaining === 0) {
     return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 0 次。这是最后一次迭代：本轮不得再调用任何工具，必须直接输出最终计划/结论文本（含已完成工作、证据与剩余风险），不要再发起工具调用。`;
   }
   if (mode === "planner") {
     const tail = remaining <= PLANNER_WRAP_UP_TURNS
-      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已收集的证据撰写完整计划（目标/编号步骤/相关文件/风险与不确定性/验证方式五段），并立即调用 submit_plan 提交；无法确认的点直接写入风险与不确定性。`
-      : `请高效调研：只读计划必需的证据，证据足够后立即调用 submit_plan 提交完整计划，不要继续验证性读取。`;
+      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已收集的证据撰写完整的自由格式方案（面向复杂修改的可行方案，无固定格式与章节模板），并立即调用 submit_plan 提交；无法确认的点显式写明。`
+      : `请高效调研：只读方案必需的证据，证据足够后立即调用 submit_plan 提交完整方案，不要继续验证性读取。`;
     return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 ${remaining} 次。${tail}`;
   }
   if (mode === "explore") {
