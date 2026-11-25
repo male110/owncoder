@@ -6,7 +6,7 @@ import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import type { AgentLoopOpts } from "./harness/loop/types.ts";
 import { projectInformationDraftLine as line, scrubProjectInformationDraftInput as scrub } from "./project-information-draft.ts";
-import { readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
+import { PENDING_CONFLICT_PREFIX, PROJECT_INFORMATION_FILE, PROJECT_INFORMATION_HEADINGS as H, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
 
 const ignored = new Set([".git", ".owncoder", "node_modules", "dist", "coverage"]);
 const maxEvidenceBytes = 512 * 1024;
@@ -232,7 +232,7 @@ function addEntries(source: string[], heading: string, entries: string[]): void 
   if (!additions.length) return;
   const index = source.indexOf(heading);
   if (index < 0) {
-    const order = ["仓库整体说明", "子项目索引", "依赖关系", "全局规范", "项目概述", "技术栈清单", "完整目录结构与逐目录说明", "分层/模块职责边界", "代码风格与命名规范", "配置与环境规范", "构建与运行命令", "开发红线禁令"].map((name) => `## ${name}`);
+    const order = Object.values(H.workspace).map((name) => `## ${name}`);
     const position = source.findIndex((entry) => entry.startsWith("## ") && order.indexOf(entry) > order.indexOf(heading));
     source.splice(position < 0 ? source.length : position, 0, heading, ...additions);
   } else {
@@ -315,7 +315,7 @@ export async function maintainProjectInformation(
           const file = local.find((entry) => entry.path === path);
           if (!decision.startsWith("! ") || !source.includes(`- ${decision}`) || !file
             || !await changes.hasEvidence(path, text, file.after)) throw new Error("冲突缺少约束或改动依据");
-          pending.push(`冲突待确认：${decision.slice(2)}（${path}）`);
+          pending.push(`${PENDING_CONFLICT_PREFIX}${decision.slice(2)}（${path}）`);
         }
       }
       for (const [kind, indexes] of [["move", list(update.moveIndexes)], ["remove", list(update.removeIndexes)]] as const) {
@@ -323,21 +323,24 @@ export async function maintainProjectInformation(
           const row = source.indexOf(`- ${index}`);
           const fields = index.split("|").map((field) => field.trim());
           const oldDirectory = fields[2];
-          if (directory || row < 0 || !oldDirectory || !root.snapshot.visibleIndex.some((entry) => entry.directory === oldDirectory)) throw new Error("草稿含未知索引");
+          if (directory || row < 0 || !oldDirectory
+            || !root.snapshot.visibleIndex.some((entry) => entry.directory === oldDirectory || entry.path === oldDirectory)) throw new Error("草稿含未知索引");
           const target = await changes.indexChange(oldDirectory, evidence);
           if (kind === "move" && target) {
             fields[2] = target;
+            // 六段索引末列是子档路径，随目录同步改写；五段旧格式不加列。
+            if (fields.length >= 6) fields[5] = `${target}/${PROJECT_INFORMATION_FILE}`;
             source[row] = `- ${fields.join(" | ")}`;
           } else if (kind === "remove" && target === "") source.splice(row, 1);
           else throw new Error("草稿含未经核实的索引变更");
         }
       }
-      const overview = !directory && root.snapshot.visibleIndex.length > 0;
-      if (pending.length) addEntries(source, overview ? "## 全局规范" : "## 开发红线禁令", pending);
+      // v2 两档章节集不同：工作区总档（directory 为空）一律用企业级六章落点，子项目档用八个固定模块。
+      if (pending.length) addEntries(source, directory ? `## ${H.child.redlines}` : `## ${H.workspace.config}`, pending);
       else {
-        addEntries(source, overview ? "## 仓库整体说明" : "## 完整目录结构与逐目录说明", facts.filter((fact) => !fact.startsWith("验证命令")));
-        addEntries(source, overview ? "## 全局规范" : "## 构建与运行命令", facts.filter((fact) => fact.startsWith("验证命令")));
-        addEntries(source, overview ? "## 全局规范" : "## 项目概述", decisions);
+        addEntries(source, directory ? `## ${H.child.directory}` : `## ${H.workspace.directory}`, facts.filter((fact) => !fact.startsWith("验证命令")));
+        addEntries(source, directory ? `## ${H.child.commands}` : `## ${H.workspace.config}`, facts.filter((fact) => fact.startsWith("验证命令")));
+        addEntries(source, directory ? `## ${H.child.overview}` : `## ${H.workspace.overview}`, decisions);
       }
       if (source.join("\n") === original) continue;
       source[1] = `更新日期: ${new Date().toISOString().slice(0, 10)}`;

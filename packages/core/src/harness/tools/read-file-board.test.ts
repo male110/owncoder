@@ -10,7 +10,7 @@
  * - wasted-call 提示仍带 read_file metadata（下游 freshReceipts/evidence 链路可用）
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { toolRead } from "./read-file.ts";
@@ -115,5 +115,62 @@ describe("toolRead × 共享证据板", () => {
     if (meta?.kind === "read_file") {
       expect(meta.path).toBe("e.ts");
     }
+  });
+});
+
+describe("toolRead × 子代理来源的共享缓存（方案 B）", () => {
+  /** 模拟 Explore 子循环：subagentOrigin=true 的 ToolContext，与父循环共享同一块板。 */
+  function subagentCtx(): ToolContext {
+    return { ...makeCtx(), readSet: new Set(), subagentOrigin: true };
+  }
+
+  it("子代理读过的区间：父循环同区间 read_file 命中 → 回放正文 + 可见命中标记（不走磁盘）", async () => {
+    const path = "sub/a.ts";
+    await mkdir(join(workspaceRoot, "sub"));
+    await writeFile(join(workspaceRoot, path), "l1\nl2\nl3\nl4\n");
+    const sub = await toolRead(subagentCtx(), path, 2, 2);
+    expect(sub.output).not.toContain("Wasted call");
+
+    const parent = await toolRead(makeCtx(), path, 2, 2);
+    expect(parent.ok).toBe(true);
+    expect(parent.output).toContain("[replayed from Explore subagent read at sub/a.ts:L2-3;");
+    expect(parent.output).toContain("l2");
+    expect(parent.output).not.toContain("Wasted call");
+    expect(parent.output).not.toContain("l4");
+    // 回放后条目仍是 subagent 来源（父循环自身不覆盖来源）。
+    const again = await toolRead(makeCtx(), path, 2, 2);
+    expect(again.output).toContain("[replayed from Explore subagent read");
+  });
+
+  it("父循环自己读过之后的复读：维持 wasted-call 护栏（self 分支行为不变）", async () => {
+    const path = "self.ts";
+    await writeFile(join(workspaceRoot, path), "s1\n");
+    const ctx = makeCtx();
+    await toolRead(ctx, path);
+    const second = await toolRead(ctx, path);
+    expect(second.output).toContain("Wasted call");
+    expect(second.output).not.toContain("replayed from Explore subagent");
+  });
+
+  it("子代理读后文件被修改（size 变化）→ 指纹不一致，父循环重新走磁盘", async () => {
+    const path = "stale.ts";
+    await writeFile(join(workspaceRoot, path), "old\n");
+    await toolRead(subagentCtx(), path);
+    await appendFile(join(workspaceRoot, path), "new\n");
+    const parent = await toolRead(makeCtx(), path);
+    expect(parent.output).toContain("new");
+    expect(parent.output).not.toContain("replayed from Explore subagent");
+    expect(parent.output).not.toContain("Wasted call");
+  });
+
+  it("invalidatePath（写后失效）后父循环不再命中子代理留下的旧缓存", async () => {
+    const path = "inv.ts";
+    await writeFile(join(workspaceRoot, path), "v1\n");
+    await toolRead(subagentCtx(), path);
+    board.invalidatePath("inv.ts");
+    const parent = await toolRead(makeCtx(), path);
+    expect(parent.output).toContain("v1");
+    expect(parent.output).not.toContain("replayed from Explore subagent");
+    expect(parent.output).not.toContain("Wasted call");
   });
 });

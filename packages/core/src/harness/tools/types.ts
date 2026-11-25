@@ -185,6 +185,8 @@ export interface ToolContext {
   }) => Promise<string>;
   /** Bounded fresh-read cache shared by the active sequential turn. */
   evidenceStore?: import("../evidence-store.ts").EvidenceStore;
+  /** True inside a subagent (Explore/Planner) loop: its read_file entries are recorded with origin "subagent" so the parent replays them. */
+  subagentOrigin?: boolean;
   /** Dynamic task-list updates for the active sequential ReAct turn. */
   updateTasks?: (ops: import("../../plans.ts").TaskListOps) => Promise<import("../../plans.ts").TaskListApplyOutcome>;
 }

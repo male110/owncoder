@@ -17,6 +17,7 @@ import { allEnhancedTools } from "./enhanced-tools.ts";
 import { OS_LOCALE } from "./tools/shared.ts";
 import { BudgetLedger } from "./budget-ledger.ts";
 import { EvidenceStore } from "./evidence-store.ts";
+import { extractReadEvidence, renderEvidenceBlock } from "./subagent/report-evidence.ts";
 import { assertSessionArtifactPath, completePlannerPlan, readPlanFile } from "../plans.ts";
 import { planTurnIntent, usesPlanExecution } from "./loop/plan-intent.ts";
 import { publicPhaseRel, readFeatureState } from "../specs.ts";
@@ -117,6 +118,15 @@ export {
 } from "./loop/history-vector.ts";
 
 // ── Main Entry Point ───────────────────────────────────────
+
+/**
+ * 在 Explore 报告后追加子代理读取证据块（方案 C）。只拼接字符串到
+ * dispatch_agent 工具结果；无证据时原样返回报告。
+ */
+function appendReadEvidence(report: string, transcript: ChatMessage[] | undefined): string {
+  const block = renderEvidenceBlock(extractReadEvidence(transcript, report));
+  return block ? `${report}\n\n${block}` : report;
+}
 
 export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult> {
   const sessionId = opts.sessionId;
@@ -340,6 +350,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     mode: opts.mode,
     workflow: opts.workflow,
     availableTools: new Set(toolsFinal.map(t => t.function.name)),
+    // 子代理只读循环（Explore/Planner）的 read_file 写入共享缓存时标记
+    // origin="subagent"，父循环命中后回放正文（方案 B）。
+    subagentOrigin: Boolean(opts.exploreLoop || opts.plannerLoop),
     budget: opts.budget,
     index: opts.index,
     codemap: opts.codemap,
@@ -392,6 +405,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         autoApproveDangerousBash: opts.autoApproveDangerousBash,
         budget: opts.budget,
         onEvent: opts.onEvent,
+        // 会话级共享读取缓存（方案 B）：子代理的 read_file 写入父循环同一
+        // EvidenceStore，父循环对同区间 read_file 时按 origin 回放。
+        evidenceStore: opts.evidenceStore,
       };
       // 续接解析（拒绝语义见 resolveContinuation）：拒绝直接把原因串交还父智能体。
       const continuation = resolveContinuation(request, subagentThreads);
@@ -400,7 +416,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         const { report, transcript } = await runExploreSubagent(
           { ...request, relevantHistory, initialMessages: continuation.initialMessages }, subagentDeps);
         if (transcript) subagentThreads.set(request.continueAgentId!, withClosingReport(transcript, report));
-        return report;
+        return appendReadEvidence(report, transcript);
       }
       const agentId = `explore-${++subagentThreadSeq}`;
       const { report, transcript } = await runExploreSubagent(
@@ -408,7 +424,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       if (request.agentType === "Planner") return report;
       if (transcript) subagentThreads.set(agentId, withClosingReport(transcript, report));
       // id 尾注是父智能体发现续接通道的唯一入口（工具结果为纯文本）。
-      return `${report}\n\n---\n[Explore agent id: ${agentId} · dispatch again with continueAgentId="${agentId}" to ask follow-ups with its full context intact]`;
+      // 读取证据内联在报告之后、id 尾注之前；只拼接字符串，子代理 transcript
+      // 本身不进入主循环 history。
+      return `${appendReadEvidence(report, transcript)}\n\n---\n[Explore agent id: ${agentId} · dispatch again with continueAgentId="${agentId}" to ask follow-ups with its full context intact]`;
     },
     // Shared bounded evidence cache and sequential task-list updates.
     evidenceStore: opts.evidenceStore,

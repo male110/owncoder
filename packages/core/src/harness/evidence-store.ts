@@ -10,6 +10,9 @@
 
 import type { ToolResult } from "./tools/types.ts";
 
+/** 读取来源：self = 本循环自己读过（复读回 wasted-call 提示）；subagent = 子代理读过（父循环复读时回放正文 + 可见命中标记）。 */
+export type EvidenceReadOrigin = "self" | "subagent";
+
 /** 单条缓存读取：键 = 路径 + 范围，新鲜度事实 = size:mtimeMs。 */
 export interface EvidenceReadEntry {
   key: string;
@@ -18,6 +21,7 @@ export interface EvidenceReadEntry {
   /** toolRead 计算的 `${stat.size}:${stat.mtimeMs}`——重放前比对，不等即失效。 */
   contentHash: string;
   result: ToolResult;
+  origin: EvidenceReadOrigin;
 }
 
 export interface EvidenceStoreOptions {
@@ -47,9 +51,9 @@ export class EvidenceStore {
   }
 
   /**
-   * 查找缓存读取。命中且新鲜度事实一致时返回缓存条目，供调用方生成
-   * 「重复读取」提示；未命中或文件已被修改（hash 不等）返回 null，
-   * 调用方走正常磁盘读。不再把缓存正文重放给模型。
+   * 查找缓存读取。命中且新鲜度事实一致时返回缓存条目。self 来源供调用方
+   * 生成「重复读取」提示（不重放正文）；subagent 来源供父循环回放正文——
+   * 父循环上下文里还没有那份正文。未命中或文件已被修改返回 null。
    */
   lookupRead(path: string, offset: number, limit: number, contentHash: string): EvidenceReadEntry | null {
     const entry = this.reads.get(evidenceRangeKey(path, offset, limit));
@@ -58,7 +62,14 @@ export class EvidenceStore {
   }
 
   /** 记录一次成功读取（调用方在脱敏之后调用，缓存的是最终给模型的输出）。 */
-  recordRead(path: string, offset: number, limit: number, contentHash: string, result: ToolResult): void {
+  recordRead(
+    path: string,
+    offset: number,
+    limit: number,
+    contentHash: string,
+    result: ToolResult,
+    origin: EvidenceReadOrigin = "self",
+  ): void {
     if (!result.ok) return;
     const key = evidenceRangeKey(path, offset, limit);
     const existing = this.reads.get(key);
@@ -72,6 +83,7 @@ export class EvidenceStore {
       rangeLabel: offset > 0 && limit > 0 ? `L${offset}-${offset + limit - 1}` : "whole file",
       contentHash,
       result,
+      origin,
     };
     this.reads.set(key, entry);
     this.bytes += result.output.length;

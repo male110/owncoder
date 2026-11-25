@@ -218,6 +218,9 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(wrapUp).toContain("停止进一步调研");
     expect(wrapUp).toContain("立即调用 submit_report");
     expect(wrapUp).toContain("未确认缺口");
+    // 收口提示与 Explore 系统提示的引用式报告契约对齐（path:Lx-Ly + 原文摘录）。
+    expect(wrapUp).toContain("path:Lx-Ly");
+    expect(wrapUp).toContain("原文摘录");
 
     // 最后一轮与 executor 共用强制收尾指令。
     expect(formatIterationBudgetHint(40, 40, "explore")).toContain("不得再调用任何工具");

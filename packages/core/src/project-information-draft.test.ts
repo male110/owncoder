@@ -1,4 +1,4 @@
-import { link, mkdir, mkdtemp, open, opendir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, link, mkdir, mkdtemp, open, opendir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chatCompletion, type ChatMessage, type ToolCall } from "@owncoder/llm";
@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AskUserRequest } from "./harness/tools/types.ts";
 import { DRAFT_EXPLORATION_LIMITS as limits } from "./project-information-draft-exploration.ts";
 import { PROJECT_INFORMATION_DRAFT_LIMITS as draftLimits, createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
-import { PROJECT_INFORMATION_FILE, readWorkspaceProjectInformation } from "./project-information.ts";
+import { PROJECT_INFORMATION_FILE, readWorkspaceProjectInformation, validateProjectInformation } from "./project-information.ts";
 
 vi.mock("@owncoder/llm", () => ({ chatCompletion: vi.fn() }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -23,6 +23,8 @@ const approve = async (request: AskUserRequest) => request.options[0]!.value;
 const coordinator = (askUser?: (request: AskUserRequest) => Promise<string>, signal?: AbortSignal) =>
   createProjectInformationDraftCoordinator({ workspaceRoot, sessionId: "session-a", turnId: "turn-1", askUser, signal });
 const target = () => join(workspaceRoot, PROJECT_INFORMATION_FILE);
+/** 探索工具 read_file 的打开次数：排除落盘时以 wx 创建临时文件的 open。 */
+const readOpens = () => vi.mocked(open).mock.calls.filter(([, flags]) => flags !== "wx");
 const complete = vi.mocked(chatCompletion);
 const respond = (content: string | null, tool_calls?: ToolCall[]): Awaited<ReturnType<typeof chatCompletion>> => ({
   choices: [{ message: { role: "assistant", content, tool_calls } }],
@@ -156,20 +158,32 @@ describe("Agent 项目信息草稿", () => {
     expect(JSON.stringify(complete.mock.calls[1]?.[1])).not.toContain("长期禁止联网");
     expect(complete).toHaveBeenCalledTimes(3);
     const saved = await readFile(target(), "utf8");
-    expect(saved).toContain("## 可核实事实\n- 仓库定位：config.ts");
-    expect(saved).toContain("## 已确认决定\n- 源码放在 src");
+    // 无根 package.json 时目录树仍列出根一层：路径证据以树行出现在第 3 章，不再输出重复的仓库定位条目。
+    expect(saved).toContain("## 3. 完整目录 & 包说明\n- 目录树");
+    expect(saved).toContain("- └── config.ts");
+    expect(saved).not.toContain("仓库定位：");
+    expect(saved).toContain("## 1. 项目概述\n- 源码放在 src");
     expect(saved).toContain("拟议：离线缓存方案");
     expect(saved).toContain("冲突待确认：");
+    // 落盘前已通过整体格式校验：六章节顺序正确、无重复、不含占位。
+    const validated = validateProjectInformation(saved, "workspace");
+    expect(validated).toMatchObject({ status: "available", omitted: false });
+    expect(saved).not.toContain("待核实");
+    expect(saved.indexOf("## 1. 项目概述")).toBeLessThan(saved.indexOf("## 3. 完整目录 & 包说明"));
+    expect(saved.indexOf("## 3. 完整目录 & 包说明")).toBeLessThan(saved.indexOf("## 5. 配置 & 环境约定"));
     expect(await readWorkspaceProjectInformation(workspaceRoot)).toMatchObject({ status: "available", text: expect.not.stringContaining("需要联网") });
+    // 拟议与冲突只保存在文件里，不进入注入文本。
+    expect((await readWorkspaceProjectInformation(workspaceRoot))).toMatchObject({ status: "available",
+      text: expect.not.stringContaining("拟议：离线缓存方案") });
     expect(await readFile(join(workspaceRoot, "AGENTS.md"), "utf8")).toBe(agents);
     expect(await readFile(join(workspaceRoot, "CLAUDE.md"), "utf8")).toBe(claude);
   });
 
   it.each([
     ["未核实的仓库事实", { facts: [{ entry: "pnpm test" }] }],
-    ["缺少用户依据的参考约束", { decisions: ["必须联网"] }],
+    ["仅大小写不同的事实", { facts: [{ entry: "Config.ts" }] }],
     ["模型输出疑似密钥", { proposals: ["token: ghp_abcdefghijklmnopqrstuvwxyz"] }],
-    ["超限正文", { proposals: ["甲".repeat(2900)] }],
+    ["超限正文", { proposals: ["甲".repeat(6000)] }],
   ])("不提交%s", async (_title, output) => {
     const ask = vi.fn(approve);
     await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
@@ -177,6 +191,16 @@ describe("Agent 项目信息草稿", () => {
     await expect(coordinator(ask)(draftRequest)).resolves.toMatchObject({ status: "failed", created: [] });
     expect(ask).not.toHaveBeenCalled();
     await expectMissing();
+  });
+
+  it("转述或缺少用户原文依据的决定只丢弃该条，其余条目照常保存", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ decisions: ["必须联网", "源码放在 src"] });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(saved).toContain("- 源码放在 src");
+    expect(saved).not.toContain("必须联网");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
   });
 
   it("已有损坏资料不触发生成或覆盖", async () => {
@@ -262,6 +286,143 @@ describe("Agent 项目信息草稿", () => {
     await expectMissing();
     expect(link).toHaveBeenCalledOnce();
   });
+
+  it("探测到根 package.json 时输出速览、技术栈与六章，顺序正确且不重复", async () => {
+    await mkdir(join(workspaceRoot, "packages/core"), { recursive: true });
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "probe-app", packageManager: "pnpm@9.15.9",
+      engines: { node: ">=20" }, devDependencies: { vitest: "^5.0.0" } }));
+    await writeFile(join(workspaceRoot, "packages/core/package.json"), JSON.stringify({ devDependencies: { typescript: "^5.8.2" } }));
+    await writeFile(join(workspaceRoot, "tsconfig.base.json"), JSON.stringify({ compilerOptions: { strict: true, moduleResolution: "bundler" } }));
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }], decisions: ["源码放在 src"] });
+    await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    const validated = validateProjectInformation(saved, "workspace");
+    expect(validated).toMatchObject({ status: "available", omitted: false });
+    for (const heading of ["项目名称：probe-app", "项目类型：pnpm monorepo，TypeScript", "核心技术栈：", "架构风格：单包结构", "核心受众：",
+      "## 1. 项目概述", "## 2. 技术栈", "## 3. 完整目录 & 包说明", "## 4. 代码风格 & 命名规范", "## 5. 配置 & 环境约定"]) {
+      expect(saved.split(heading)).toHaveLength(2);
+    }
+    expect(saved.indexOf("项目名称：")).toBeLessThan(saved.indexOf("## 1. 项目概述"));
+    expect(saved.indexOf("## 1. 项目概述")).toBeLessThan(saved.indexOf("## 2. 技术栈"));
+    expect(saved.indexOf("## 2. 技术栈")).toBeLessThan(saved.indexOf("## 3. 完整目录 & 包说明"));
+    expect(saved.indexOf("## 3. 完整目录 & 包说明")).toBeLessThan(saved.indexOf("## 4. 代码风格 & 命名规范"));
+    expect(saved.indexOf("## 4. 代码风格 & 命名规范")).toBeLessThan(saved.indexOf("## 5. 配置 & 环境约定"));
+    expect(saved).toContain("语言：TypeScript ^5.8.2");
+    expect(saved).toContain("测试：Vitest ^5.0.0");
+    expect(saved).toContain("TypeScript 严格模式：已开启（strict）");
+    expect(saved).not.toContain("待核实");
+    // 第 3 章：带注释目录树在前，其后是包职责；树可用时不输出重复的仓库定位条目；无内部依赖时不写依赖方向。
+    expect(saved).toContain("## 3. 完整目录 & 包说明\n- 目录树");
+    expect(saved).toContain("- .  # probe-app");
+    expect(saved).not.toContain("仓库定位：");
+    expect(saved).toContain("- ├── packages/\n- │   └── core/\n- │       └── package.json");
+    expect(saved).toContain("- 包职责：packages/core；无工作区内部依赖");
+    expect(saved).not.toContain("依赖方向：");
+    // 单包用例未返回 children：不输出子项目索引与子项目细节提示行。
+    expect(saved).not.toContain("## 子项目索引");
+    expect(saved).not.toContain("子项目细节：");
+  });
+
+  it("多包工作区第 3 章输出带注释目录树、包职责与依赖方向，且不超注入预算", async () => {
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "demo-root", description: "演示工作区", packageManager: "pnpm@9.15.9" }));
+    for (const [directory, manifest] of [
+      ["apps/desktop", { name: "@demo/desktop", description: "桌面端", dependencies: { "@demo/core": "workspace:*" } }],
+      ["packages/core", { name: "@demo/core", description: "核心逻辑", devDependencies: { typescript: "^5.8.2" } }],
+    ] as const) {
+      await mkdir(join(workspaceRoot, directory, "src"), { recursive: true });
+      await writeFile(join(workspaceRoot, directory, "package.json"), JSON.stringify(manifest));
+      await writeFile(join(workspaceRoot, directory, "src/index.ts"), "export {};\n");
+    }
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }] });
+    await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    expect(saved).toContain("## 3. 完整目录 & 包说明\n- 目录树");
+    expect(saved).not.toContain("仓库定位：");
+    expect(saved).toContain("- .  # 演示工作区");
+    expect(saved).toContain("- │   └── desktop/  # 桌面端");
+    expect(saved).toContain("- │       ├── src/");
+    expect(saved).toContain("- 包职责：apps/desktop（@demo/desktop）：桌面端；依赖：@demo/core");
+    expect(saved).toContain("- 依赖方向：apps/desktop → packages/core");
+    expect(saved).toContain("- 禁止反向依赖：");
+    expect(saved).not.toContain("待核实");
+    // 未返回 children 时不输出子项目索引与提示行；渲染快照的 visibleIndex 为空。
+    expect(saved).not.toContain("## 子项目索引");
+    expect(saved).not.toContain("子项目细节：");
+  });
+
+  it("多包工作区返回 children 时索引行为六段（末列为子档路径）且概述章含提示行", async () => {
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "demo-root", description: "演示工作区", packageManager: "pnpm@9.15.9" }));
+    for (const [directory, manifest] of [
+      ["apps/desktop", { name: "@demo/desktop", description: "桌面端", dependencies: { "@demo/core": "workspace:*" } }],
+      ["packages/core", { name: "@demo/core", description: "核心逻辑", devDependencies: { typescript: "^5.8.2" } }],
+    ] as const) {
+      await mkdir(join(workspaceRoot, directory, "src"), { recursive: true });
+      await writeFile(join(workspaceRoot, directory, "package.json"), JSON.stringify(manifest));
+      await writeFile(join(workspaceRoot, directory, "src/index.ts"), "export {};\n");
+    }
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }], children: [
+      { directory: "packages/core", id: "core", name: "核心", responsibility: "核心逻辑", whenToRead: "改核心时",
+        facts: [{ entry: "package.json" }], decisions: [], proposals: [], conflicts: [] },
+    ] }, [[list("packages", "packages"), list("packages/core", "core")]]);
+    const outcome = await coordinator(approve)(draftRequest);
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    const validated = validateProjectInformation(saved, "workspace");
+    expect(validated).toMatchObject({ status: "available", omitted: false });
+    if (validated.status !== "available") throw new Error(validated.reason);
+    expect(saved).toContain("## 子项目索引");
+    expect(saved).toContain(`- core | 核心 | packages/core | 核心逻辑 | 改核心时 | packages/core/${PROJECT_INFORMATION_FILE}`);
+    expect(saved).toContain("子项目细节：需要某子项目细节时，可读取其子项目文档（路径见「子项目索引」末列）");
+    expect(validated.visibleIndex).toEqual([
+      { id: "core", name: "核心", directory: "packages/core", responsibility: "核心逻辑", whenToRead: "改核心时",
+        path: `packages/core/${PROJECT_INFORMATION_FILE}` },
+    ]);
+    await expect(access(join(workspaceRoot, "packages/core", PROJECT_INFORMATION_FILE))).resolves.toBeUndefined();
+    expect(saved).not.toContain("待核实");
+  });
+
+  it("模型 directoryNotes 命中目录树时写入注释，非法或不存在路径的注释被丢弃", async () => {
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "notes-app", packageManager: "pnpm@9.15.9" }));
+    await mkdir(join(workspaceRoot, "packages/core/src/harness"), { recursive: true });
+    await writeFile(join(workspaceRoot, "packages/core/package.json"), JSON.stringify({ name: "@demo/core" }));
+    await writeFile(join(workspaceRoot, "packages/core/src/harness/loop.ts"), "export {};\n");
+    for (const [directory, file] of [["docs", "guide.md"], ["assets", "logo.svg"]] as const) {
+      await mkdir(join(workspaceRoot, directory));
+      await writeFile(join(workspaceRoot, directory, file), "x");
+    }
+    modelOutput({ facts: [{ entry: "package.json" }], directoryNotes: [
+      { path: "docs", note: "设计文档" },
+      { path: "packages/core/src/harness/", note: "会话执行 harness" },
+      { path: "不存在/目录", note: "不该出现" },
+      { path: "../escape", note: "越界路径" },
+      { path: "assets", note: "token: ghp_abcdefghijklmnopqrstuvwxyz" },
+      { path: "packages/core", note: "模型编造的职责" },
+      { note: "缺少路径" },
+    ] });
+    await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    expect(saved).toContain("├── docs/  # 设计文档");
+    expect(saved).toContain("└── harness/  # 会话执行 harness");
+    // 确定性注释优先：包目录用 name，模型注释不覆盖。
+    expect(saved).toContain("└── core/  # @demo/core");
+    for (const bad of ["不该出现", "越界路径", "ghp_", "模型编造的职责", "待核实"]) expect(saved).not.toContain(bad);
+  });
+
+  it("directoryNotes 非数组时忽略，不影响落盘", async () => {
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "plain-app" }));
+    await mkdir(join(workspaceRoot, "docs"));
+    await writeFile(join(workspaceRoot, "docs/guide.md"), "x");
+    modelOutput({ facts: [{ entry: "package.json" }], directoryNotes: "不是数组" });
+    await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(saved).toContain("├── docs/\n");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+  });
 });
 
 
@@ -305,6 +466,127 @@ describe("草拟工具协议、停止与发布", () => {
     expect(complete.mock.calls.every(([, , opts]) => !!opts?.tools)).toBe(true);
     expect(opendir).toHaveBeenCalledOnce();
     await expectMissing();
+  });
+
+  it("模型未给出条目但根目录可探测时，仅用目录与 package.json 探测结果落盘最小项目信息", async () => {
+    await writeFile(join(workspaceRoot, "README.md"), "# demo\n");
+    modelOutput({});
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    expect(saved).toContain("- └── README.md");
+    expect(saved).toContain("## 1. 项目概述\n- ");
+    expect(saved).not.toContain("待核实");
+    expect(saved).not.toContain("拟议：");
+    expect(saved).not.toContain("冲突待确认：");
+  });
+
+  it("模型未给出条目且探测到根 package.json 时，兜底文档含速览、技术栈、目录树与包职责", async () => {
+    await writeFile(join(workspaceRoot, "package.json"), JSON.stringify({ name: "probed-app", description: "探测应用", packageManager: "pnpm@9.15.9",
+      engines: { node: ">=20" }, devDependencies: { typescript: "^5.8.2", vitest: "^5.0.0" } }));
+    await writeFile(join(workspaceRoot, "tsconfig.base.json"), JSON.stringify({ compilerOptions: { strict: true, moduleResolution: "bundler" } }));
+    await mkdir(join(workspaceRoot, "packages/core"), { recursive: true });
+    await writeFile(join(workspaceRoot, "packages/core/package.json"), JSON.stringify({ name: "@probed/core" }));
+    modelOutput({ decisions: ["转述的决定"] });
+    const outcome = await coordinator()(draftRequest);
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "saved", note: expect.stringContaining("探测结果") });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    for (const expected of ["项目名称：probed-app", "核心技术栈：", "## 1. 项目概述\n- probed-app：探测应用，pnpm workspace monorepo",      "## 2. 技术栈\n- 语言：TypeScript ^5.8.2", "## 3. 完整目录 & 包说明\n- 目录树", "- 包职责：packages/core（@probed/core）；无工作区内部依赖",
+      "## 4. 代码风格 & 命名规范\n- TypeScript 严格模式：已开启（strict）", "- 包管理：pnpm@9.15.9，锁文件 pnpm-lock.yaml"]) {
+      expect(saved.split(expected), expected).toHaveLength(2);
+    }
+    expect(saved).not.toContain("转述的决定");
+    expect(saved).not.toContain("待核实");
+    expect(saved).not.toContain("## 子项目索引");
+    expect(saved).not.toContain("子项目细节：");
+  });
+
+  it("空工作区模型也未给出条目时保持跳过并带原因", async () => {
+    modelOutput({});
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped", reason: "模型未找到可核实的长期信息" });
+    await expectMissing();
+  });
+
+  it("事实条目带树线、行首 -、仓库定位前缀或尾部注释时视为与证据一致，落盘用证据原样标签", async () => {
+    await mkdir(join(workspaceRoot, "apps"), { recursive: true });
+    await writeFile(join(workspaceRoot, "apps/form.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "├── apps/" }, { entry: "- apps" }, { entry: "仓库定位：apps" }, { entry: "apps/  # 入口" }],
+      children: [{ ...childDraft, directory: "apps", facts: [{ entry: "├── form.ts" }, { entry: "仓库定位：form.ts" }, { entry: "form.ts  # 入口" }] }] },
+    [[list("apps", "apps")]]);
+    const child = `apps/${PROJECT_INFORMATION_FILE}`;
+    await expect(coordinator()(draftRequest)).resolves.toEqual({ status: "saved", created: [child, PROJECT_INFORMATION_FILE] });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    expect(saved).toContain("- └── apps/");
+    // 总档第 3 章由探测目录树承担；子档的事实条目只保留证据原样标签，不带树线与注释。
+    const childDoc = await readFile(join(workspaceRoot, child), "utf8");
+    expect(childDoc.split("仓库定位：form.ts")).toHaveLength(2);
+    expect(childDoc).not.toContain("# 入口");
+    expect(childDoc).not.toContain("├──");
+  });
+
+  it.each([
+    ["拼接出未列出的路径", { facts: [{ entry: "apps/src" }] }],
+    ["仅大小写不同的事实", { facts: [{ entry: "Config.ts" }] }],
+  ])("%s的事实条目仍整份失败", async (_title, output) => {
+    await mkdir(join(workspaceRoot, "apps/src"), { recursive: true });
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput(output);
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "failed", created: [] });
+    await expectMissing();
+  });
+
+  it.each(["apps/", "./apps"])("children.directory 写成 %s 时按格式归一命中已列出的子项目", async (directory) => {
+    await mkdir(join(workspaceRoot, "apps"), { recursive: true });
+    await writeFile(join(workspaceRoot, "apps/form.ts"), "export {};\n");
+    const child = `apps/${PROJECT_INFORMATION_FILE}`;
+    modelOutput({ children: [{ ...childDraft, directory }] }, [[list("apps", "apps")]]);
+    await expect(coordinator()(draftRequest)).resolves.toEqual({ status: "saved", created: [child, PROJECT_INFORMATION_FILE] });
+    expect(await readFile(target(), "utf8")).toContain(`ui | 界面 | apps | 处理账目表单 | 修改界面时 | ${child}`);
+    expect(await readFile(join(workspaceRoot, child), "utf8")).toContain("form.ts");
+  });
+
+  it("children.directory 归一后仍须命中已成功列出的目录，大小写不同或未列出时照旧省略", async () => {
+    await mkdir(join(workspaceRoot, "apps"), { recursive: true });
+    await writeFile(join(workspaceRoot, "apps/form.ts"), "export {};\n");
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }], children: [{ ...childDraft, directory: "Apps/" }, { ...childDraft, directory: "packages" }] },
+      [[list("apps", "apps")]]);
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
+    const saved = await readFile(target(), "utf8");
+    expect(saved).not.toContain("## 子项目索引");
+    await expect(readFile(join(workspaceRoot, "apps", PROJECT_INFORMATION_FILE), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("最终提示在工具结果之后附带可逐字复制的根目录证据清单", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    await mkdir(join(workspaceRoot, "src"), { recursive: true });
+    await writeFile(join(workspaceRoot, "src/form.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }] }, [], (messages) => {
+      expect(messages.map(({ role }) => role)).toEqual(["system", "user", "assistant", "tool", "user", "user"]);
+      expect(messages.slice(-2)).toEqual([{ role: "user", content: "根据根目录检查，使用已有项目格式。" },
+        { role: "user", content: "可核实条目清单（逐行原样复制）：\nconfig.ts\nsrc/" }]);
+    });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
+  });
+
+  it("事实条目仅首尾引号、./ 前缀或目录尾斜杠不同时视为与证据一致，落盘用证据原样标签", async () => {
+    await mkdir(join(workspaceRoot, "apps"), { recursive: true });
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: '"./apps"' }, { entry: "./config.ts" }] });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    expect(validateProjectInformation(await readFile(target(), "utf8"), "workspace")).toMatchObject({ status: "available", omitted: false });
+  });
+
+  it("模型点名未核实的子项目时只省略该条，不使整份总档失败", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }], decisions: ["源码放在 src"], children: [{ directory: "fake", id: "fake",
+      name: "未知", responsibility: "无", whenToRead: "无" }] });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
+    const saved = await readFile(target(), "utf8");
+    expect(saved).not.toContain("## 子项目索引");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
   });
 
   it.each(["", "非法 ID", "x".repeat(129), "a"])("无效或重复调用 ID %s 使整批不执行", async (id) => {
@@ -360,7 +642,7 @@ describe("草拟工具协议、停止与发布", () => {
     const oversized = call("large-arg", "list_dir", { path: "x".repeat(limits.argumentBytes) });
     const batch = [malformed, oversized, call("unknown", "unknown_tool", {}), read("config.ts", "io-failure")];
     steps(respond(null, [list()]), respond(null, batch), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const replies = toolResults(3, batch);
     expect(replies.map(({ content, is_error }) => [is_error, content])).toEqual([
       [true, expect.stringContaining("参数无效")], [true, expect.stringContaining("参数无效")],
@@ -420,7 +702,7 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it("已存在有效文件不调用模型；起草期间新建的文件不被覆盖", async () => {
-    const other = "# 项目信息 v1\n更新日期: 2025-01-01\n## 已确认决定\n- 并发创建的工作区约定\n";
+    const other = "# 项目架构文档 v2\n更新日期: 2025-01-01\n## 1. 项目概述\n- 并发创建的工作区约定\n";
     steps(respond(null, [list()]), async () => {
       await mkdir(join(workspaceRoot, ".owncoder"));
       await writeFile(target(), other);
@@ -442,7 +724,7 @@ describe("有界只读工作区证据", () => {
     const early = [list("apps", "before-root"), list(), read("apps/ui/form.ts", "not-listed")];
     const nested = [list("apps", "apps"), list("apps/ui", "ui"), read("apps/ui/form.ts", "form")];
     steps(respond(null, early), respond(null, nested), respond("{}"));
-    await expect(coordinator()({ ...draftRequest, relatedDirectories: ["apps/ui"] })).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()({ ...draftRequest, relatedDirectories: ["apps/ui"] })).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(2, early).map(({ is_error }) => is_error)).toEqual([true, false, true]);
     expect(toolResults(3, nested).map(({ is_error }) => is_error)).toEqual([false, false, false]);
     expect(toolResults(3, nested)[2]?.content).toContain("表单正文");
@@ -453,10 +735,10 @@ describe("有界只读工作区证据", () => {
     await writeFile(join(workspaceRoot, "a.txt"), "不应回送正文");
     const batch = paths.map((path, i) => read(path, `bad-path-${i}`));
     steps(respond(null, [list()]), respond(null, batch.slice(0, 4)), respond(null, batch.slice(4)), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const replies = [...toolResults(3, batch.slice(0, 4)), ...toolResults(4, batch.slice(4))];
     expect(replies.map(({ is_error, content }) => [is_error, content])).toEqual(paths.map(() => [true, "需要安全有效的工作区相对路径"]));
-    expect(open).not.toHaveBeenCalled();
+    expect(readOpens()).toEqual([]);
   });
 
   it("被替换成 junction 的中间目录不能用于读取已授权的文件", async (context) => {
@@ -475,9 +757,9 @@ describe("有界只读工作区证据", () => {
       await symlink(replacement, parent, "junction");
       return respond(null, [file]);
     }, respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(4, [file])[0]).toMatchObject({ is_error: true, content: expect.stringContaining("链接") });
-    expect(open).not.toHaveBeenCalled();
+    expect(readOpens()).toEqual([]);
   });
 
   it("已列出的文件被替换成符号链接后拒绝读取", async (context) => {
@@ -493,9 +775,9 @@ describe("有界只读工作区证据", () => {
       await rename(prepared, file);
       return respond(null, [call]);
     }, respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(3, [call])[0]).toMatchObject({ is_error: true, content: expect.stringContaining("链接") });
-    expect(open).not.toHaveBeenCalled();
+    expect(readOpens()).toEqual([]);
   });
 
   it("每目录两份文件且每文件一段；超大、二进制及无效行范围不占用额外读取", async () => {
@@ -508,7 +790,7 @@ describe("有界只读工作区证据", () => {
     const denied = [read("huge.txt", "huge"), read("binary.txt", "binary"), read("extra.txt", "third"), list("nested", "nested")];
     const range = [read("nested/lines.txt", "range", 2, 1), read("nested/lines.txt", "again"), read("nested/bad.txt", "fraction", 1.5)];
     steps(respond(null, [list()]), respond(null, denied), respond(null, range), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(3, denied).map(({ is_error, content }) => [is_error, content])).toEqual([
       [true, expect.stringContaining("大小上限")], [true, "无法读取目录或文件"],
       [true, expect.stringContaining("代表文件额度")], [false, expect.stringContaining("lines.txt")],
@@ -518,7 +800,7 @@ describe("有界只读工作区证据", () => {
     expect(text?.content).not.toMatch(/第一行|第三行/u);
     expect(repeat).toMatchObject({ is_error: true, content: expect.stringContaining("已尝试") });
     expect(invalid).toMatchObject({ is_error: true, content: expect.stringContaining("整数") });
-    expect(open).toHaveBeenCalledTimes(2);
+    expect(readOpens()).toHaveLength(2);
   });
 
   it("只回送请求范围内最多 120 行，超出工具范围的行数被拒绝", async () => {
@@ -526,7 +808,7 @@ describe("有界只读工作区证据", () => {
     for (const file of ["lines.txt", "bad.txt"]) await writeFile(join(workspaceRoot, file), lines.join("\n"));
     const batch = [read("lines.txt", "max-lines", 2, limits.fileLines), read("bad.txt", "over-lines", 1, limits.fileLines + 1)];
     steps(respond(null, [list()]), respond(null, batch), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const [valid, invalid] = toolResults(3, batch);
     expect(valid?.is_error).toBe(false);
     const returned = valid?.content?.split("\n");
@@ -534,7 +816,7 @@ describe("有界只读工作区证据", () => {
     expect(returned?.at(0)).toMatch(/行-2$/u);
     expect(returned?.at(-1)).toMatch(/行-121$/u);
     expect(invalid).toMatchObject({ is_error: true, content: expect.stringContaining("整数") });
-    expect(open).toHaveBeenCalledOnce();
+    expect(readOpens()).toHaveLength(1);
   });
 
   it("目录扫描最多 256 项、最多回送 64 项；截断未回送的条目不授权", async () => {
@@ -562,9 +844,9 @@ describe("有界只读工作区证据", () => {
       expect(paired(history, [hidden])[0]).toMatchObject({ is_error: true, content: expect.stringContaining("已返回的文件") });
       return respond("{}");
     });
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(scanned).toBe(limits.scannedEntries);
-    expect(open).not.toHaveBeenCalled();
+    expect(readOpens()).toEqual([]);
   });
 
   it("字节截断的目录输出也不会授权未完整回送的名称", async () => {
@@ -586,8 +868,8 @@ describe("有界只读工作区证据", () => {
       expect(paired(history, [hidden])[0]?.is_error).toBe(true);
       return respond("{}");
     });
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
-    expect(open).not.toHaveBeenCalled();
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
+    expect(readOpens()).toEqual([]);
   });
 
   it("目录预算最多允许四个子目录，不会打开第五个已发现的子目录", async () => {
@@ -596,7 +878,7 @@ describe("有界只读工作区证据", () => {
     const four = dirs.slice(0, 4).map((dir) => list(dir, dir));
     const extra = list(dirs[4], "dir-limit");
     steps(respond(null, [list()]), respond(null, four), respond(null, [extra]), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(3, four).every(({ is_error }) => is_error === false)).toBe(true);
     expect(toolResults(4, [extra])[0]).toMatchObject({ is_error: true, content: expect.stringContaining("目录探索额度") });
     expect(opendir).toHaveBeenCalledTimes(1 + limits.subdirectories);
@@ -615,7 +897,7 @@ describe("有界只读工作区证据", () => {
     const batches = long ? [[list()], dirsBatch, reads.slice(0, 4), reads.slice(4, 8)]
       : [[list()], dirsBatch, reads, [call("bad-name", "bad name", {})]];
     steps(...batches.map((batch) => respond(null, batch)), respond("{}"));
-    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const finalCall = complete.mock.calls.at(-1)!;
     expect(finalCall[2]?.tools).toBeUndefined();
     const outputs = finalCall[1].filter(({ role }) => role === "tool");
@@ -633,7 +915,7 @@ describe("有界只读工作区证据", () => {
     } else {
       // 根与四个子目录各两份、每份 64 KiB，恰好达到当前累计读取上限。
       expect(paths).toHaveLength(limits.totalFileBytes / limits.fileBytes);
-      expect(open).toHaveBeenCalledTimes(paths.length);
+      expect(readOpens()).toHaveLength(paths.length);
       expect(outputs.filter(({ name, is_error }) => name === "read_file" && !is_error)).toHaveLength(paths.length);
 
     }

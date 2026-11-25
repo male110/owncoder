@@ -111,15 +111,32 @@ describe("版本化计划保存与审批", () => {
     expect(await requireAgentPlanApproval(ctx)).toBe(false);
   });
 
-  it("历史已落盘的纯文本计划仍可审批，作为完整的单项成果执行", async () => {
+  it("历史已落盘的纯文本计划仍可审批，批准后只绑定审批身份、交给任务分解", async () => {
     const body = `# 登录重试\n\n${"保留完整验证上下文。".repeat(100)}\n末尾的回归检查`;
     const saved = await savePlannerPlan(root, "session-a", "agent", body);
     const approved = makeContext([{ role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n<!--plan_saved:${saved.path}-->` }]);
     await resumeAgentPlan(approved);
     expect(approved.state.planApproval).toBe("approved");
     expect(approved.opts.userMessage).toBe(`${body}\n`);
-    expect(approved.opts.activeTasks).toHaveLength(1);
-    expect(approved.opts.activeTasks?.[0]?.executionGuidance).toBe(body);
+    // 刚批准、尚无执行进度：不再把整份方案绑成单条目，方案全文交给任务分解拆分。
+    expect(approved.opts.activeTasks).toBeUndefined();
+    expect(approved.opts.activePlan?.content).toBe(approved.state.approvedAgentPlan);
+    expect(await requireAgentPlanApproval(approved)).toBe(true);
+  });
+
+  it("完全没有章节的短文本走完保存→批准→绑定，不因缺少 goal 章节被拒绝", async () => {
+    const ctx = makeContext();
+    vi.mocked(ctx.toolCtx.dispatchSubagent!).mockResolvedValue("先检查登录重试逻辑，再补回归测试。");
+    await runAgentPlanner(ctx, call);
+    const plan = (await readPlannerPlan(root, "session-a"))!;
+    expect(plan.status).toBe("pending_approval");
+    const approved = makeContext(ctx.history);
+    await expect(resumeAgentPlan(approved)).resolves.not.toThrow();
+    expect(approved.state.planApproval).toBe("approved");
+    expect(approved.state.approvedAgentPlan).toContain("先检查登录重试逻辑，再补回归测试。");
+    expect(approved.opts.activeTasks).toBeUndefined();
+    expect(approved.opts.activePlan).toEqual({ path: plan.path, content: approved.state.approvedAgentPlan });
+    expect((await readPlannerPlan(root, "session-a"))).toMatchObject({ status: "approved" });
     expect(await requireAgentPlanApproval(approved)).toBe(true);
   });
 

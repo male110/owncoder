@@ -99,7 +99,7 @@ export function formatIterationBudgetHint(
   }
   if (mode === "explore") {
     const tail = remaining <= EXPLORE_WRAP_UP_TURNS
-      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已有发现撰写调研总结（已确认发现 + 文件路径与行号 + 未确认缺口），并立即调用 submit_report 提交；找不到的点显式写为未确认，不要继续搜索。`
+      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已有发现撰写调研总结（已确认发现 + 文件路径与行号 + 未确认缺口），每条结论附 \`path:Lx-Ly\` 引用与不超过 3 行的原文摘录，并立即调用 submit_report 提交；找不到的点显式写为未确认，不要继续搜索。`
       : `请高效调研：只回答调研问题必需的证据，问题已明确后立即调用 submit_report 提交调研总结，不要继续验证性读取。`;
     return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 ${remaining} 次。${tail}`;
   }

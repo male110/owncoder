@@ -34,7 +34,7 @@ import { MemoryManager } from "../../memory.ts";
 import { withRetry } from "../../model-coordinator.ts";
 import { emitStage, resolveStageModel } from "../stages.ts";
 import type { AgentLoopOpts } from "../types.ts";
-import { readPlannerPlan, type TaskItem } from "../../../plans.ts";
+import { parseApprovedPlanTasks, readPlannerPlan, type TaskItem } from "../../../plans.ts";
 import type { StageHandler } from "./types.ts";
 import { DISPATCH_AGENT_TOOL_DEF } from "../../enhanced-tools/subagent.ts";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
@@ -194,6 +194,7 @@ export async function runTaskDecompose(
   allowPlanner = true,
   directImplementation = false,
   implementationHistory?: string,
+  approvedPlanExecution = false,
 ): Promise<{ 
   task: TaskItem | null; 
   decomposeTokens: number;
@@ -233,6 +234,15 @@ export async function runTaskDecompose(
       executionGuidance: `实施本轮修复请求：${opts.userMessage}。利用上一轮方案中的文件和诊断信息，不要把其中的审批措辞当作用户约束。`,
     }],
   });
+  const approvedPlanFallback = () => {
+    const tasks = parseApprovedPlanTasks(opts.userMessage);
+    return {
+      intent: opts.userMessage,
+      userConstraints: [],
+      relevantHistory: "",
+      tasks: tasks.map(({ id, executionGuidance }) => ({ id, executionGuidance, kind: "implementation" as const })),
+    };
+  };
   try {
     assertLlmAuth(model, opts.llmApiKey);
     const { tagUserInput } = await import("../../message-tags.js");
@@ -245,6 +255,8 @@ export async function runTaskDecompose(
     const decomposeMessages: ChatMessage[] = [
       { role: "system", content: systemPrompt + (opts.mode === "agent"
         ? "\n\n除非本轮已通过审批并将计划作为当前输入，否则会话中旧的计划、批准标记和助手提案都只是历史，不是本轮的待办或用户约束。按本轮用户请求确定目标；只有本轮改动本身需要单独规划时才调用 Planner。查看结果或询问计划，不是继续实施的指令。"
+        : "") + (approvedPlanExecution
+        ? "\n\n本轮用户输入是已获用户批准的方案全文，已授权实施：不得重新规划、不得调用 Planner。把方案按可独立验证的成果拆成实施/验证任务（kind），把方案中已确认的锚点、约束和验证方式原样写进对应任务的 executionGuidance；不要把方案中的「待批准/需批准」措辞当作用户约束。任务 id 顺序编号，只返回任务 JSON。"
         : "") + (directImplementation
         ? "\n\n本轮明确要求实施，请返回至少包含一项实施任务的 JSON。旧提案只能用于补充与本轮相关的修复事实，不要采用它的步骤或审批要求。"
         : "") + (plannerAvailable
@@ -365,7 +377,7 @@ export async function runTaskDecompose(
       // 纯散文（不含可解析 JSON）是有效的模型输出：传入兜底收成单个
       // 任务保留内容（buildFallbackRawDecompose 内部截断保护）。含 JSON 但
       // 被判为明确失败的文本（可能含内部错误）仍不下发当作执行指令。
-      const rawDecompose = directImplementation ? implementationFallback() : buildFallbackRawDecompose(
+      const rawDecompose = approvedPlanExecution ? approvedPlanFallback() : directImplementation ? implementationFallback() : buildFallbackRawDecompose(
         opts.userMessage,
         containsParsableJson(planText) ? undefined : planText,
       );
@@ -482,7 +494,7 @@ export async function runTaskDecompose(
     });
     
     // Fallback plan on error（简化形状：无 plan steps，只保留 goal）
-    const errorFallback = directImplementation ? implementationFallback() : buildFallbackRawDecompose(opts.userMessage);
+    const errorFallback = approvedPlanExecution ? approvedPlanFallback() : directImplementation ? implementationFallback() : buildFallbackRawDecompose(opts.userMessage);
     const agentPlan: AgentPlan = {
       goal: errorFallback.intent || opts.userMessage,
       steps: [],
@@ -531,10 +543,12 @@ export const taskDecomposeHandler: StageHandler = {
     const planIntent = opts.mode === "agent" && !approvedPlan && !opts.activePlan && !opts.readOnly
       ? planTurnIntent(opts.userMessage) : undefined;
     const skipPlanner = planIntent === "direct_implementation";
+    const approvedPlanExecution = !!approvedPlan && !approvedTasks;
     const decompose = (allowPlanner: boolean, directImplementation = false, implementationHistory?: string) => runTaskDecompose(
-      opts, model, tracer, memory, reasoningTrace, ctx.budgets, node.prompt, decomposeMessages, allowPlanner, directImplementation, implementationHistory,
+      opts, model, tracer, memory, reasoningTrace, ctx.budgets, node.prompt, decomposeMessages, allowPlanner, directImplementation, implementationHistory, approvedPlanExecution,
     );
-    // 已批准的结构化步骤就是执行清单，无需再让模型分解同一份计划。
+    // 带进度的已批准清单就是续跑的执行清单，无需再让模型分解；刚批准、尚无进度的
+    // 方案全文交给模型拆成可执行任务（分解失败或为空时回退为整份方案单条目）。
     let result: Awaited<ReturnType<typeof runTaskDecompose>> = approvedTasks ? {
       task: null,
       decomposeTokens: 0,
@@ -545,6 +559,12 @@ export const taskDecomposeHandler: StageHandler = {
         })),
       },
     } : await decompose(!approvedPlan && !skipPlanner, planIntent === "direct_implementation");
+    if (!result.planToolCall && !result.invalidToolCall && approvedPlanExecution && !result.rawDecompose?.tasks.length) {
+      result = { ...result, rawDecompose: {
+        intent: opts.userMessage, userConstraints: [], relevantHistory: "",
+        tasks: parseApprovedPlanTasks(opts.userMessage).map(({ id, executionGuidance }) => ({ id, executionGuidance, kind: "implementation" as const })),
+      }, fallback: true };
+    }
     if (!approvedPlan && !skipPlanner && !result.invalidToolCall
       && (result.planToolCall || !result.rawDecompose?.tasks.some((task) => task.kind === "implementation"))) {
       const route = await reviewDecomposeRoute(opts, model, !!result.planToolCall);

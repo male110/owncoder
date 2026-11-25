@@ -132,7 +132,7 @@ export const SUBMIT_REPORT_TOOL_DEF: ToolDef = {
     description:
       "Submit the finished research report and end the exploration loop. This is the ONLY successful way to finish: " +
       "when the research question is established by the evidence already gathered, call this tool with the complete report as the `report` parameter. " +
-      "The complete report text: concise summary of findings, each finding cited with workspace-relative file paths and line numbers, " +
+      "The complete report text: concise summary of findings, each finding cited with workspace-relative file paths and line numbers as `path:Lx-Ly` plus a verbatim excerpt of up to 3 lines per cited range (line-number prefixed; keep all excerpts within roughly 1500 characters), " +
       "distinguish confirmed facts from inference, state explicitly what could not be found, and end with a conclusion the parent can act on immediately. " +
       "Gaps are stated, not researched further. After calling this, stop: issue no further tool calls.",
     parameters: {
@@ -142,7 +142,7 @@ export const SUBMIT_REPORT_TOOL_DEF: ToolDef = {
           type: "string",
           description:
             "The complete report text: concise summary of findings, per-finding evidence " +
-            "(workspace-relative paths and line numbers), searched patterns, and a clear conclusion.",
+            "(workspace-relative paths and line numbers as `path:Lx-Ly`, with a line-number-prefixed verbatim excerpt of up to 3 lines per cited range; excerpts may be stale — the parent must read_file again before patching), searched patterns, and a clear conclusion.",
         },
       },
       required: ["report"],

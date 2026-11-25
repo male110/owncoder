@@ -44,7 +44,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "owncoder-approved-plan-"));
   const informationFile = join(root, PROJECT_INFORMATION_FILE);
   await mkdir(dirname(informationFile), { recursive: true });
-  await writeFile(informationFile, "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 保持现有导出约定\n");
+  await writeFile(informationFile, "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 保持现有导出约定\n");
   model.mockReset();
 });
 afterEach(async () => {
@@ -67,6 +67,15 @@ async function runTurn(runtime: AgentTurnContext["runtime"], turnId: string, con
     enqueueActivePlanUpdate: <T>(work: () => Promise<T>) => work(), ...overrides,
   } as unknown as AgentTurnContext);
 }
+
+/** 模型把已批准方案拆成可执行任务时返回的分解 JSON。 */
+const splitDecompose = (tasks: Array<{ id: string; dependsOn?: string[]; kind?: string }>) => response(JSON.stringify({
+  intent: "实施已批准的导出方案",
+  userConstraints: [],
+  tasks: tasks.map(({ id, dependsOn, kind }) => ({
+    id, title: `执行 ${id}`, description: `执行 ${id}`, prompt: `按方案完成 ${id}`, dependsOn: dependsOn ?? [], kind: kind ?? "implementation",
+  })),
+}));
 
 function mockExecutor(replies: (taskId: string, prompt: string) => Awaited<ReturnType<typeof chatCompletionStream>>) {
   const seen: string[] = [];
@@ -103,22 +112,29 @@ function taskTransitions(events: ReturnType<typeof vi.fn<NonNullable<AgentTurnCo
 }
 
 describe("获批计划连续执行", () => {
-  it("文字批准后整份自由格式方案作为单个条目执行，一次收口即结束", async () => {
+  it("文字批准后方案全文经任务分解拆成多个任务，按顺序执行并在末项后结束", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     const runtime = createSessionRuntime(sessionId, "agent");
     runtime.history.push({ role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n<!--plan_saved:${saved.path}-->` });
     const events = vi.fn<NonNullable<AgentTurnContext["onEvent"]>>();
-    const seen = mockExecutor((id, prompt) => {
+    const seen: string[] = [];
+    model.mockImplementation(async (_ref, messages, config) => {
+      if (config?.purpose === "task_decompose") return splitDecompose([{ id: "task_1" }, { id: "task_2", dependsOn: ["task_1"] }]);
+      if (!config?.purpose?.startsWith("react_loop")) return response("无额外发现。");
+      const prompt = messages.map(({ content }) => content).join("\n");
+      const id = /^ID: (task_\d+)$/m.exec(prompt)?.[1] ?? "missing";
+      seen.push(id);
       expect(events.mock.calls.some(([event]) => event.type === "turn_complete")).toBe(false);
-      // 编号步骤只是方案正文，不再拆成独立任务。
+      // 方案全文作为用户输入进入分解；执行提示包含方案正文。
       expect(prompt).toContain("3. 检查导出结果");
-      return outcome(id, reports[0]!);
+      return outcome(id, reports[Number(id.slice(5)) - 1] ?? `${id} 已完成`);
     });
     const result = await runTurn(runtime, "success", "批准执行", events);
-    expect(seen).toEqual(["task_1"]);
+    expect(seen).toEqual(["task_1", "task_2"]);
     expect(taskTransitions(events)).toEqual([
-      ["task_1", ["in_progress"]],
-      [null, ["completed"]],
+      ["task_1", ["in_progress", "pending"]],
+      ["task_2", ["completed", "in_progress"]],
+      [null, ["completed", "completed"]],
     ]);
     expect(result.assistantText).toContain(reports[0]);
     expect(result.assistantText).not.toContain("计划未完成");
@@ -126,7 +142,9 @@ describe("获批计划连续执行", () => {
     const finalEvents = events.mock.calls.flatMap(([event]) => event.type === "turn_complete" ? [event] : []);
     expect(finalEvents).toHaveLength(1);
     expect(finalEvents[0]?.parts).toContainEqual({ type: "text", text: result.assistantText });
-    expect(await readActiveMeta(root, sessionId)).toMatchObject({ status: "completed", currentTaskId: null });
+    expect(await readActiveMeta(root, sessionId)).toMatchObject({ status: "completed", currentTaskId: null, tasks: [
+      { id: "task_1", status: "completed", dependsOn: [] }, { id: "task_2", status: "completed", dependsOn: ["task_1"] },
+    ] });
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ status: "completed" });
   });
 

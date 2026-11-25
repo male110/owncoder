@@ -5,7 +5,7 @@ import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AskUserRequest } from "./harness/tools/types.ts";
-import { PROJECT_INFORMATION_FILE, readProjectInformationVersion, updateProjectInformationFile } from "./project-information.ts";
+import { PROJECT_INFORMATION_FILE, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
 import { maintainProjectInformation, ProjectInformationChanges } from "./project-information-maintenance.ts";
 
 vi.mock("@owncoder/llm", () => ({ chatCompletion: vi.fn() }));
@@ -13,8 +13,9 @@ vi.mock("@owncoder/llm", () => ({ chatCompletion: vi.fn() }));
 let root: string;
 let changes: ProjectInformationChanges;
 const model = {} as ModelRef;
-const seed = "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 目标：离线记账\n- ! 不向网络发送账目\n";
-const indexed = `${seed}\n## 定位索引\n- web | 界面 | packages/web | 界面职责 | 改界面时\n- cli | 命令行 | packages/cli | 命令行职责 | 改命令行时\n`;
+const seed = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 目标：离线记账\n- ! 不向网络发送账目\n";
+const indexed = `${seed}\n## 子项目索引\n- web | 界面 | packages/web | 界面职责 | 改界面时 | packages/web/${PROJECT_INFORMATION_FILE}\n- cli | 命令行 | packages/cli | 命令行职责 | 改命令行时 | packages/cli/${PROJECT_INFORMATION_FILE}\n`;
+const childSeed = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 项目概述\n- 目标：离线记账\n- ! 不向网络发送账目\n";
 const child = `packages/web/${PROJECT_INFORMATION_FILE}`;
 const response = (...updates: unknown[]) => ({
   choices: [{ message: { role: "assistant", content: JSON.stringify({ updates }) } }],
@@ -94,8 +95,8 @@ describe("真实改动后的资料维护", () => {
 
   it("局部净改动只更新相符的子文件，验证命令归属子项目", async () => {
     await put(PROJECT_INFORMATION_FILE, indexed);
-    await put(child, seed);
-    await put(`packages/cli/${PROJECT_INFORMATION_FILE}`, seed);
+    await put(child, childSeed);
+    await put(`packages/cli/${PROJECT_INFORMATION_FILE}`, childSeed);
     await edit("packages/web/src/form.ts", "export {};\n");
     await edit("packages/web/package.json", '{"scripts":{"test":"node --test"}}');
     await changes.recordVerification("pnpm --dir packages/web run test");
@@ -103,7 +104,7 @@ describe("真实改动后的资料维护", () => {
     await maintain();
     await expect(load()).resolves.toBe(indexed);
     await expect(load(child)).resolves.toContain("验证命令（在本层目录运行）：pnpm run test");
-    await expect(load(`packages/cli/${PROJECT_INFORMATION_FILE}`)).resolves.toBe(seed);
+    await expect(load(`packages/cli/${PROJECT_INFORMATION_FILE}`)).resolves.toBe(childSeed);
   });
 
   it("全局约定以用户原文维护，保留索引及所有未受影响的子档", async () => {
@@ -114,7 +115,7 @@ describe("真实改动后的资料维护", () => {
     await maintain();
     const saved = await load();
     expect(saved).toContain("全局约定：保留离线兼容性");
-    expect(saved).toContain(indexed.split("## 定位索引")[1]);
+    expect(saved).toContain(indexed.split("## 子项目索引")[1]);
     await expect(load(child)).resolves.toBe(seed);
   });
 
@@ -151,8 +152,12 @@ describe("真实改动后的资料维护", () => {
     await maintain();
     const saved = await load();
     expect(saved).toContain("- ! 不向网络发送账目");
-    expect(saved).toMatch(/## 拟议／待确认\n- 冲突待确认：/u);
+    expect(saved).toMatch(/## 5\. 配置 & 环境约定\n- 冲突待确认：不向网络发送账目/u);
     expect(saved).not.toContain("全局约定：保留离线兼容性");
+    // 冲突条目只供人工确认：注入快照的渲染文本不得包含它，原约束仍保留。
+    const snapshot = validateProjectInformation(saved, "workspace");
+    expect(snapshot).toMatchObject({ status: "available", text: expect.stringContaining("- ! 不向网络发送账目") });
+    expect(snapshot.status === "available" && snapshot.text).not.toContain("冲突待确认");
   });
 
   it("传入保留路径集合时，只根据集合内的净改动维护资料", async () => {
@@ -221,15 +226,31 @@ describe("真实改动后的资料维护", () => {
 
   it("核实已有子项目整体迁移后，更正索引但不重写迁移后的子档", async () => {
     await put(PROJECT_INFORMATION_FILE, indexed);
-    await put(child, seed);
+    await put(child, childSeed);
+    await put("packages/web/form.ts", "export const form = 1;\n");
+    const before = await changes.beforeTerminal();
+    await rename(join(root, "packages/web"), join(root, "packages/web-next"));
+    await changes.afterTerminal(before);
+    output({ directory: "", moveIndexes: [`web | 界面 | packages/web | 界面职责 | 改界面时 | packages/web/${PROJECT_INFORMATION_FILE}`] });
+    await maintain();
+    const moved = await load();
+    expect(moved).toContain(`web | 界面 | packages/web-next | 界面职责 | 改界面时 | packages/web-next/${PROJECT_INFORMATION_FILE}`);
+    expect(moved).not.toContain("packages/web/");
+    await expect(load(`packages/web-next/${PROJECT_INFORMATION_FILE}`)).resolves.toBe(childSeed);
+  });
+
+  it("五段旧格式索引仍可迁移：改写目录且不追加路径列", async () => {
+    await put(PROJECT_INFORMATION_FILE, `${seed}\n## 子项目索引\n- web | 界面 | packages/web | 界面职责 | 改界面时\n`);
+    await put(child, childSeed);
     await put("packages/web/form.ts", "export const form = 1;\n");
     const before = await changes.beforeTerminal();
     await rename(join(root, "packages/web"), join(root, "packages/web-next"));
     await changes.afterTerminal(before);
     output({ directory: "", moveIndexes: ["web | 界面 | packages/web | 界面职责 | 改界面时"] });
     await maintain();
-    expect(await load()).toContain("web | 界面 | packages/web-next | 界面职责 | 改界面时");
-    await expect(load(`packages/web-next/${PROJECT_INFORMATION_FILE}`)).resolves.toBe(seed);
+    const moved = await load();
+    expect(moved).toContain("- web | 界面 | packages/web-next | 界面职责 | 改界面时\n");
+    expect(moved.split("\n").some((line) => line.startsWith("- web |") && line.trim().endsWith(".owncoder/project-information.md"))).toBe(false);
   });
 
   it("Git 之外的终端写入以实际净差为准；核实索引目录撤除后才更新总档", async () => {
@@ -239,7 +260,7 @@ describe("真实改动后的资料维护", () => {
     const before = await changes.beforeTerminal();
     await rm(join(root, "packages/web"), { recursive: true });
     await changes.afterTerminal(before);
-    output({ directory: "", removeIndexes: ["web | 界面 | packages/web | 界面职责 | 改界面时"] });
+    output({ directory: "", removeIndexes: [`web | 界面 | packages/web | 界面职责 | 改界面时 | packages/web/${PROJECT_INFORMATION_FILE}`] });
     await maintain();
     const saved = await load();
     expect(saved).not.toContain("packages/web");

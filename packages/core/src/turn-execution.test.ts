@@ -68,24 +68,25 @@ async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: 
   return runtime;
 }
 
-it.each(["approved", "completed"] as const)("任务回写只接受本轮采用的仍活动计划：%s", async (status) => {
+it.each(["executing", "completed"] as const)("任务回写只接受本轮采用的仍活动计划：%s", async (status) => {
   const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
   const oldTask: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2,
-    status: status === "completed" ? "completed" : "pending" };
+    status: status === "completed" ? "completed" : "in_progress" };
   const meta: ActivePlanMeta = { path: saved.path, sessionId: sid, approvedAt: saved.createdAt, status,
     tasks: [oldTask], currentTaskId: status === "completed" ? null : oldTask.id };
   await writeActiveMeta(root, meta, sid);
 
+  // 刚批准、全 pending 的占位清单不再预采用（交给任务分解）；这里种子带进度的快照覆盖续跑路径。
   await runTurn(false, async ({ activePlan, activeTasks, onTaskUpdate }) => {
-    expect(activePlan?.path).toBe(status === "approved" ? saved.path : undefined);
-    expect(activeTasks?.[0]?.id).toBe(status === "approved" ? oldTask.id : undefined);
+    expect(activePlan?.path).toBe(status === "executing" ? saved.path : undefined);
+    expect(activeTasks?.[0]?.id).toBe(status === "executing" ? oldTask.id : undefined);
     const unrelated = [{ ...oldTask, id: "billing", status: "completed" as const }];
     await onTaskUpdate!(unrelated, null);
     await onTaskUpdate!(unrelated, null, `${saved.path}-other`);
     if (status === "completed") await onTaskUpdate!(unrelated, null, saved.path);
     expect(await readActiveMeta(root, sid)).toMatchObject(meta);
 
-    if (status === "approved") {
+    if (status === "executing") {
       const mutable: TaskItem[] = [{ ...oldTask, status: "in_progress" }];
       const writing = onTaskUpdate!(mutable, oldTask.id, saved.path);
       mutable[0]!.status = "failed";
@@ -137,10 +138,33 @@ it("将本轮工作区绑定的惰性资料快照传入代理循环", async () =
     expect(draftProjectInformation).toBeTypeOf("function");
     const target = join(root, PROJECT_INFORMATION_FILE);
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 本轮长期资料\n");
+    await writeFile(target, "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 本轮长期资料\n");
     const current = loadProjectInformationSnapshot!();
     expect(await current).toMatchObject({ status: "available", text: expect.stringContaining("本轮长期资料") });
     expect(loadProjectInformationSnapshot!()).toBe(current);
+  });
+});
+
+it("agent 回合在普通目录下传入的起草器真实落盘 project-information.md，并可被快照读到", async () => {
+  await writeFile(join(root, "config.ts"), "export {};\n");
+  vi.mocked(chatCompletion).mockImplementation(async (_model, messages, config) => {
+    if (config?.purpose === "project_information_draft") {
+      const round = messages.filter(({ role }) => role === "assistant").length;
+      return {
+        choices: [{ message: round === 0
+          ? { role: "assistant", content: null, tool_calls: [{ id: "root", type: "function", function: { name: "list_dir", arguments: JSON.stringify({ path: "." }) } }] }
+          : { role: "assistant", content: JSON.stringify({ facts: [{ entry: "config.ts" }], decisions: ["介绍这个项目"] }) } }],
+      } as Awaited<ReturnType<typeof chatCompletion>>;
+    }
+    return { choices: [{ message: { role: "assistant", content: "已完成。" } }] } as Awaited<ReturnType<typeof chatCompletion>>;
+  });
+  await runTurn(false, async ({ workspaceRoot, draftProjectInformation, loadProjectInformationSnapshot, mode }) => {
+    expect(mode).toBe("agent");
+    const result = await draftProjectInformation!({ model: {} as ModelRef, effectiveInput: "介绍这个项目" });
+    expect(result.status).toBe("saved");
+    const target = join(workspaceRoot, PROJECT_INFORMATION_FILE);
+    expect((await readFile(target, "utf8")).startsWith("# 项目架构文档 v2")).toBe(true);
+    expect(await loadProjectInformationSnapshot!()).toMatchObject({ status: "available", omitted: false });
   });
 });
 
@@ -181,15 +205,13 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
   const user = { role: "user" as const, content: "新增账目入口", turnId };
   await beginTurn(root, sid, user, turnId);
   const file = join(root, PROJECT_INFORMATION_FILE);
-  const seed = "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 目标：离线账本\n";
+  const seed = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 目标：离线账本\n";
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, seed);
   const events: string[] = [];
-  let answer: (() => void) | undefined;
-  const askUser = vi.fn<NonNullable<AgentTurnContext["askUser"]>>((request) => new Promise((resolve) => {
-    events.push("ask");
-    answer = () => resolve(request.options[0]!.value);
-  }));
+  const factFiles = { "ledger.ts": "export const ledger = [];\n", "account.ts": "export const account = [];\n" };
+  // 维护为全自动落盘，askUser 只作守卫，不应被调用。
+  const askUser = vi.fn<NonNullable<AgentTurnContext["askUser"]>>(() => new Promise(() => {}));
   vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
     updates: [{ directory: "", locations: ["ledger.ts", "account.ts"] }],
   }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
@@ -198,8 +220,8 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
       opts.fileSnapshots?.push({ path, existed: false });
       opts.touchedPaths?.push(path);
       await opts.projectInformationChanges!.before(path);
-      await writeFile(join(root, path), "export {};\n");
-      opts.projectInformationChanges!.after(path, "export {};\n");
+      await writeFile(join(root, path), factFiles[path as keyof typeof factFiles]);
+      opts.projectInformationChanges!.after(path, factFiles[path as keyof typeof factFiles]);
     }
     opts.onProjectInformationMaintenanceReady?.({} as ModelRef, opts.userMessage);
     return { history: [user, { role: "assistant", content: "已完成", turnId }], assistantText: "已完成", presentChanges: review };
@@ -214,41 +236,40 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
     workspaceRoot: () => root, sessionWorkspaceRoot: () => root, rtOpt: () => runtime,
     persist: async () => {}, index: { invalidate: vi.fn() },
   } as unknown as PlansHost;
-  return { runtime, host, file, seed, events, askUser, confirm: () => answer?.() };
+  return { runtime, host, file, events, askUser };
 }
 
-it("自动保留时先交付回合，不等待资料确认，也不依赖检查点开关", async () => {
-  const { runtime, file, seed, events, askUser, confirm } = await runModifiedTurn(false, false);
+it("自动保留时先交付回合，随后全自动落盘维护，不询问用户，也不依赖检查点开关", async () => {
+  const { runtime, file, events, askUser } = await runModifiedTurn(false, false);
   expect(runtime.lastCheckpointId).toBeNull();
-  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
-  expect(events.indexOf("turn_complete")).toBeLessThan(events.indexOf("ask"));
-  await expect(readFile(file, "utf8")).resolves.toBe(seed);
-  confirm();
   await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
+  // 回合先交付结束，维护在交付后全自动落盘。
+  expect(events.indexOf("turn_complete")).toBeGreaterThanOrEqual(0);
+  expect(askUser).not.toHaveBeenCalled();
 });
 
-it("人工保留全部后才起草，重复保留不会重复请求", async () => {
-  const { host, file, askUser, confirm } = await runModifiedTurn(true);
+it("人工保留全部后才起草，重复保留不会重复请求；校验通过后自动落盘", async () => {
+  const { host, file, askUser } = await runModifiedTurn(true);
   expect(chatCompletion).not.toHaveBeenCalled();
   await keepAllChanges(host, sid);
   await keepAllChanges(host, sid);
-  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
-  confirm();
   await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：account.ts"));
+  expect(chatCompletion).toHaveBeenCalledOnce();
+  expect(askUser).not.toHaveBeenCalled();
 });
 
 it("人工审阅先保留一项、再撤销另一项，只用最终保留的证据", async () => {
-  const { host, file, askUser, confirm } = await runModifiedTurn(true);
+  const { host, file, askUser } = await runModifiedTurn(true);
   vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
     updates: [{ directory: "", locations: ["ledger.ts"] }],
   }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
   await keepChange(host, "ledger.ts", sid);
   expect(chatCompletion).not.toHaveBeenCalled();
   await undoChange(host, "account.ts", sid);
-  await vi.waitFor(() => expect(askUser).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(chatCompletion).toHaveBeenCalledOnce());
   const input = vi.mocked(chatCompletion).mock.calls[0]![1][1]?.content;
   expect(input).toContain("ledger.ts");
   expect(input).not.toContain("account.ts");
-  confirm();
   await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
+  expect(askUser).not.toHaveBeenCalled();
 });

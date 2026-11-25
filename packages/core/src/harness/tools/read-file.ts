@@ -43,9 +43,20 @@ export async function toolRead(
   // 未变 → 只回一行 wasted-call 提示，不再把同一份正文第二次灌进上下文
   // （同一轮内该 tool_result 已在消息历史里）。readSet 已在上面更新，
   // 先读后写约束不受影响。
+  // 例外（方案 B）：命中的是子代理（Explore）留下的条目时，父循环上下文里
+  // 还没有那份正文 → 回放缓存正文并带可见命中标记，省掉一次磁盘读。
   if (ctx.evidenceStore) {
     const cached = ctx.evidenceStore.lookupRead(rel, offset, limit, `${stat.size}:${stat.mtimeMs}`);
     if (cached) {
+      if (cached.origin === "subagent") {
+        return {
+          ok: true,
+          output:
+            `[replayed from Explore subagent read at ${rel}:${cached.rangeLabel}; file unchanged since — re-read with a fresh range or after editing if you need to patch]` +
+            `\n${cached.result.output}`,
+          metadata: cached.result.metadata ? { ...cached.result.metadata } : undefined,
+        };
+      }
       return {
         ok: true,
         output:
@@ -144,9 +155,11 @@ export async function toolRead(
       evidenceKind: "source",
     },
   };
-  // Cache the final redacted output for this turn; writes invalidate the path.
+  // Cache the final redacted output; writes invalidate the path. Subagent loops
+  // (exploreLoop / plannerLoop) write with origin "subagent" so a parent-loop
+  // hit replays the body instead of a wasted-call stub.
   if (ctx.evidenceStore) {
-    ctx.evidenceStore.recordRead(rel, offset, limit, `${stat.size}:${stat.mtimeMs}`, result);
+    ctx.evidenceStore.recordRead(rel, offset, limit, `${stat.size}:${stat.mtimeMs}`, result, ctx.subagentOrigin ? "subagent" : "self");
   }
   return result;
 }

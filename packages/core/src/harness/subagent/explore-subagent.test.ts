@@ -91,12 +91,20 @@ test("Explore prompt 不再要求 Final Report 标题（runner 统一包装）",
   assert.ok(prompt.includes("clear conclusion"));
 });
 
-test("Explore prompt 摘录纪律对齐 ZCode：只贴载荷性代码，不复述读过的内容", () => {
+test("Explore prompt 引用式报告契约：每条结论附路径+行范围+预算内原文摘录", () => {
   const prompt = buildExploreSubagentPrompt();
-  // 报告保持结论密度：绝对不搬运读过的代码，只在原文承载关键事实时引用
-  // （找到的 bug、被点名要的签名）；父循环需要正文时自己读引用区间。
-  assert.ok(prompt.includes("Include code snippets only when the exact text is load-bearing"));
-  assert.ok(prompt.includes("do not recap code you merely read"));
+  // 引用式结构：结论 → path:Lx-Ly → ≤3 行带行号前缀的 verbatim 摘录。
+  assert.ok(prompt.includes("workspace-relative file paths and line numbers in the form `path:Lx-Ly`"));
+  assert.ok(prompt.includes("verbatim excerpt of up to 3 source lines"));
+  assert.ok(prompt.includes("prefixed with its original line number"));
+  // 硬预算：全部摘录合计约 ≤1500 字符。
+  assert.ok(/1500 characters/.test(prompt));
+  // 摘录可能过期：patch 前必须重新 read_file。
+  assert.ok(prompt.includes("Excerpts may go stale"));
+  assert.ok(/read_file a file again before patching it/.test(prompt));
+  // 旧策略（不复述读过的内容）已反转。
+  assert.ok(!prompt.includes("Include code snippets only when the exact text is load-bearing"));
+  assert.ok(!prompt.includes("do not recap code you merely read"));
 });
 
 test("Explore prompt 把 submit_report 声明为唯一成功出口", () => {

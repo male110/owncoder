@@ -79,6 +79,12 @@ export async function prepareTurnProjectInformation(
         if (result.status === "failed") {
           writeEventLog({ category: "stage_error", message: "项目信息未完整保存，继续使用可用资料", details: { reason: result.reason, created: result.created } });
         }
+        // 起草失败或未成稿不再静默：沿用回合 warning 事件给用户一句可见提示，不中断本轮；措辞按实际状态区分。
+        if ((result.status === "failed" || result.status === "skipped") && result.reason && !opts.signal?.aborted) {
+          opts.onEvent?.({ type: "warning", message: result.status === "skipped"
+            ? `项目信息已跳过自动生成（${result.reason}），本轮继续。`
+            : `项目信息未能完整生成（${result.reason}），本轮继续。` });
+        }
       } else if (status === "present" && opts.askUser && !opts.signal?.aborted) {
         try {
           await autoPublishRepair(opts);

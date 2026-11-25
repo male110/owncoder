@@ -21,6 +21,8 @@ export type TaskStatus = "pending" | "in_progress" | "partial" | "completed" | "
 
 /** Checkbox markers recognized in task documents. */
 const CHECKBOX_PATTERN = "[ xX\\-/]";
+/** One checkbox task line: `- [ ] …`, `1. [x] …`, `- [-] …`, `- [/] …`. */
+const TASK_CHECKBOX_LINE = new RegExp(`^\\s*(?:[-*]|\\d+[.、)])\\s+\\[(${CHECKBOX_PATTERN})\\]\\s+(.+)$`);
 /** Same line split as (bullet prefix, marker, rest) so only the marker is rewritten. */
 const TASK_CHECKBOX_PARTS = new RegExp(`^(\\s*(?:[-*]|\\d+[.、)])\\s+)\\[(${CHECKBOX_PATTERN})\\](\\s.*)?$`);
 
@@ -537,6 +539,16 @@ export function allPlanTasksCompleted(tasks: TaskItem[]): boolean {
     && tasks.every((task) => task?.status === "completed" || task?.status === "skipped");
 }
 
+/**
+ * 已批准但尚未开始执行的快照：清单全为 pending 且没有任何执行报告。
+ * approvePlan 写入的单条目占位清单即为此形态；它不代表真实执行进度，
+ * 执行前应由任务分解阶段把方案全文拆成可执行任务。
+ */
+export function isUntouchedPlanSnapshot(meta: Pick<ActivePlanMeta, "status" | "tasks">): boolean {
+  return meta.status === "approved" && meta.tasks.length > 0
+    && meta.tasks.every((task) => task.status === "pending" && !task.result);
+}
+
 export function isActivePlanCompleted(meta: ActivePlanMeta): boolean {
   if (!allPlanTasksCompleted(meta.tasks)) return false;
   // 旧版只写子任务快照。至少要有一项执行报告，避免把刚批准的预勾选清单误认作已执行。
@@ -712,6 +724,132 @@ export function normalizeTasks(value: unknown): TaskItem[] {
     const task = normalizeTask((raw ?? {}) as Partial<TaskItem>);
     if (task.id) tasks.push({ ...task, id: task.id });
   }
+  return tasks;
+}
+
+/** 旧 Markdown 计划沿用「编号步骤」标题定位；Spec/复选框文档直接走结构化解析。 */
+function parseLegacyPlanSteps(content: string): TaskItem[] {
+  const headings = fromMarkdown(content).children.filter((node) => node.type === "heading");
+  const steps = headings.find((heading) => {
+    const label = heading.children.map((node) => node.type === "text" ? node.value : "").join("").trim();
+    return /^(?:\d+[.、)]\s*|[（(]\d+[）)]\s*)?(?:编号步骤|步骤|steps)\s*[:：]?$/i.test(label);
+  });
+  if (!steps) return parseStructuredTasks(content, false);
+  const end = headings.find((heading) => heading.position!.start.line > steps.position!.end.line
+    && heading.depth <= steps.depth);
+  return parseStructuredTasks(content.split(/\r?\n/)
+    .slice(steps.position!.end.line, end ? end.position!.start.line - 1 : undefined).join("\n"), false);
+}
+
+/** 从 Kiro 风格 tasks.md / 旧 Markdown 计划中提取任务清单（Spec 与历史文档专用，Planner 自由格式方案不走此路径）。 */
+export function parseTasksFromMarkdown(content: string, specDocument = false): TaskItem[] {
+  const tasks = specDocument ? parseStructuredTasks(content, true) : parseLegacyPlanSteps(content);
+  if (!specDocument && tasks.length === 0) {
+    const compact = content.trim();
+    if (compact) {
+      tasks.push({
+        id: "task_1",
+        executionGuidance: compact,
+        status: "pending",
+        dependsOn: [],
+        retryCount: 0,
+        maxRetries: 2,
+      });
+    }
+  }
+  return tasks;
+}
+
+function parseStructuredTasks(content: string, specDocument: boolean): TaskItem[] {
+  const lines = content.split(/\r?\n/);
+  const tasks: TaskItem[] = [];
+  const taskEntries: Array<{ index: number; title: string; marker: string }> = [];
+  let fence: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1]!.startsWith(fence) && !marker[2]!.trim()) fence = undefined;
+      continue;
+    }
+    if (marker) { fence = marker[1]; continue; }
+    const checkbox = line.match(TASK_CHECKBOX_LINE);
+    if (checkbox) {
+      taskEntries.push({ index: i, title: checkbox[2]!.trim(), marker: checkbox[1]! });
+      continue;
+    }
+    // 普通计划允许编号动作，Spec 文件仍只识别复选框。
+    const ordered = specDocument ? null : line.match(/^\s*(?:\d+[.、)]\s+|[（(]\d+[）)]\s*)(.+)$/);
+    if (ordered) taskEntries.push({ index: i, title: ordered[1]!.trim(), marker: " " });
+  }
+
+  const fieldPattern = /^\s*(?:[-*+]\s+|>\s*)?(依赖|depends?\s*on|前置|文件|模块|files?|modules?|实现(?:要求)?|implementation|验收|验证|acceptance|verification|需求|requirement)\s*[:：]\s*(.*)$/i;
+  const cleanContinuation = (line: string): string => line.replace(/^\s*(?:[-*+]\s+|>\s*)/, "").trim();
+  const fieldValue = (fields: Map<string, string[]>, names: string[]): string => {
+    for (const name of names) {
+      const value = fields.get(name)?.join(" ").trim();
+      if (value) return value;
+    }
+    return "";
+  };
+  const normalizeDependency = (value: string, position: number): string[] => {
+    if (!value || /^(?:无|none|nil|n\/a|-)$/.test(value.trim().toLowerCase())) return [];
+    return [...value.matchAll(/(?:task[_ -]?)?(\d+)/gi)]
+      .map((match) => `task_${match[1]}`)
+      .filter((id, index, all) => all.indexOf(id) === index)
+      .filter((id) => specDocument || Number(id.slice(5)) <= position);
+  };
+
+  for (let entryIndex = 0; entryIndex < taskEntries.length; entryIndex++) {
+    const entry = taskEntries[entryIndex]!;
+    const end = taskEntries[entryIndex + 1]?.index ?? lines.length;
+    const fields = new Map<string, string[]>();
+    const extraLines: string[] = [];
+    let currentField = "";
+    for (const line of lines.slice(entry.index + 1, end)) {
+      if (/^\s*#{1,6}\s/.test(line)) break;
+      const match = line.match(fieldPattern);
+      if (match) {
+        const label = match[1]!.toLowerCase().replace(/\s+/g, " ");
+        currentField = label;
+        const values = fields.get(label) ?? [];
+        if (match[2]!.trim()) values.push(match[2]!.trim());
+        fields.set(label, values);
+      } else if (currentField && line.trim()) {
+        fields.get(currentField)?.push(cleanContinuation(line));
+      } else if (line.trim()) {
+        extraLines.push(cleanContinuation(line));
+      }
+    }
+
+    const files = fieldValue(fields, ["文件", "模块", "file", "files", "module", "modules"]);
+    const implementation = fieldValue(fields, ["实现", "实现要求", "implementation"]);
+    const requirements = fieldValue(fields, ["需求", "requirement"]);
+    const acceptance = fieldValue(fields, ["验收", "验证", "acceptance", "verification"]);
+    const dependencies = fieldValue(fields, ["依赖", "depends on", "前置"]);
+    const guidance = [
+      entry.title.replace(/\s*[—–-]\s*$/, ""),
+      ...extraLines,
+      files ? `文件/模块: ${files}` : "",
+      implementation ? `实现: ${implementation}` : "",
+      requirements ? `需求: ${requirements}` : "",
+    ].filter(Boolean).join("\n").trim();
+    if (!guidance) continue;
+    const id = `task_${tasks.length + 1}`;
+    const hasDependencyField = ["依赖", "depends on", "前置"].some((name) => fields.has(name));
+    const explicitDeps = normalizeDependency(dependencies, tasks.length);
+    tasks.push({
+      id,
+      ...(specDocument ? { sourceLine: entry.index + 1 } : {}),
+      executionGuidance: guidance,
+      status: taskStatusFromCheckbox(entry.marker),
+      acceptance: acceptance || undefined,
+      dependsOn: hasDependencyField ? explicitDeps : tasks.length > 0 ? [`task_${tasks.length}`] : [],
+      retryCount: 0,
+      maxRetries: 2,
+    });
+  }
+
   return tasks;
 }
 

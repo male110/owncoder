@@ -5,7 +5,7 @@ import type { ToolCall } from "@owncoder/llm";
 import { PLANNER_SUBAGENT_TYPE } from "../../subagent/planner-subagent.ts";
 import { isPlanStart, planTurnIntent } from "../plan-intent.ts";
 import { pushCurrentUserMessageOnce } from "./history.ts";
-import { approvePlannerPlan, isPlannerPlanPath, parseApprovedPlanTasks, readPlannerPlan, revisePlannerPlan, savePlannerPlan, selectNextPendingTask, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
+import { approvePlannerPlan, isPlannerPlanPath, parseApprovedPlanTasks, readPlannerPlan, revisePlannerPlan, savePlannerPlan, validatePlannerPlan, type PlannerPlan } from "../../../plans.ts";
 
 // `toolCtx` 是必需成员：planner 交付计划走非工具路径（直接调 savePlannerPlan），
 // 不会经过 save-plan/write-file 等工具的 `ctx.lastPlanPath` 赋值点。若不在这里
@@ -137,27 +137,30 @@ async function generatePlanRevision(ctx: Omit<StageHandlerContext, "node">, plan
   });
 }
 
-/** 从既有计划目录恢复；计划生成轮不调用此处的审批分支。 */
+/**
+ * 绑定已批准方案：经 bindApprovedPlan 回调读取磁盘清单——带执行进度的清单
+ * 原样续跑；刚批准、全 pending 的占位清单（或尚无清单）不绑定任务（回调返回
+ * undefined），方案全文随后作为用户输入经任务分解拆成可执行任务。
+ */
 async function bindApprovedAgentPlan(ctx: Omit<StageHandlerContext, "node">, plan: PlannerPlan, content: string): Promise<void> {
   const { opts, state } = ctx;
-  const sameActivePlan = opts.activePlan?.path === plan.path;
-  if (!sameActivePlan) {
+  const bound = await opts.bindApprovedPlan?.(plan, content, parseApprovedPlanTasks(content));
+  if (opts.signal?.aborted) { state.aborted = true; return; }
+  adoptApprovedPlan(ctx, plan, content);
+  if (bound) {
+    opts.activeTasks = bound.tasks;
+    opts.currentTaskId = bound.currentTaskId;
+  }
+}
+
+/** 只绑定审批身份；换计划时清掉旧计划的运行态，不绑定任何任务清单。 */
+function adoptApprovedPlan(ctx: Omit<StageHandlerContext, "node">, plan: PlannerPlan, content: string): void {
+  const { opts, state } = ctx;
+  if (opts.activePlan?.path !== plan.path) {
     opts.activeTasks = undefined;
     opts.currentTaskId = null;
     opts.taskRunState = null;
     state.taskRunState = null;
-  }
-  // 整份自由格式方案作为单个执行条目绑定，不再拆成任务清单。
-  const tasks = parseApprovedPlanTasks(content);
-  if (!tasks.length) throw new Error("计划没有可执行内容，请重新生成");
-  const bound = await opts.bindApprovedPlan?.(plan, content, tasks);
-  if (opts.signal?.aborted) { state.aborted = true; return; }
-  if (bound) {
-    opts.activeTasks = bound.tasks;
-    opts.currentTaskId = bound.currentTaskId;
-  } else if (!opts.activeTasks?.length && tasks.length) {
-    opts.activeTasks = tasks;
-    opts.currentTaskId = selectNextPendingTask(tasks)?.id ?? null;
   }
   state.approvedAgentPlan = content;
   state.planApproval = "approved";

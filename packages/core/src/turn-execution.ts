@@ -17,7 +17,7 @@ import type { AskUserRequest } from "./harness/tools/types.ts";
 import { appendTurnEvent, completeTurn } from "./conversation-store.ts";
 import { saveSessionById } from "./session-store.ts";
 import { newCheckpointId, persistCheckpoint, type FileSnapshot } from "./harness/checkpoint.ts";
-import { allPlanTasksCompleted, clearPlanChangeTracking, extractTitle, isActivePlanCompleted, readActiveMeta, readPlanFile, selectNextPendingTask, validatePlannerPlan, writeActiveMeta, type TaskItem } from "./plans.ts";
+import { allPlanTasksCompleted, clearPlanChangeTracking, extractTitle, isActivePlanCompleted, isUntouchedPlanSnapshot, readActiveMeta, readPlanFile, selectNextPendingTask, validatePlannerPlan, writeActiveMeta, type TaskItem } from "./plans.ts";
 import { assertSpecTaskReady, isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import { applyTaskEvent, taskRunMetricsSnapshot, taskRunPhaseLabel, taskRunTotalDurationMs } from "./task-run.ts";
 import type { McpManager } from "./mcp/client.ts";
@@ -245,7 +245,8 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
         completedActivePlan = isActivePlanCompleted(meta);
         if (!completedActivePlan) {
           activePlan = { path, content: await readPlanFile(workspaceRoot, path, sessionId) };
-          if (meta.tasks.length > 0) {
+          // 刚批准的占位清单尚未执行：不预采用，让方案全文经任务分解拆成可执行任务后再写入进度。
+          if (meta.tasks.length > 0 && !isUntouchedPlanSnapshot(meta)) {
             activeTasks = meta.tasks;
             currentTaskId = meta.currentTaskId;
           }
@@ -330,15 +331,19 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
           throw new Error("活动计划已切换，拒绝接管过期的执行回合");
         }
         // 已批准但尚未执行的旧清单可从同一份批准正文重建；有进度的一律保留，不能重置或错配任务 ID。
-        if (meta?.path !== plan.path || !meta.tasks.length
-          || (meta.status === "approved" && meta.tasks.every((task) => task.status === "pending" && !task.result))) {
+        if (meta?.path !== plan.path || !meta.tasks.length || isUntouchedPlanSnapshot(meta)) {
           if (!tasks.length) return undefined;
+          // 刚批准的占位清单不绑定：只登记活动计划与占位清单，任务由分解结果经 onTaskUpdate 写入。
           meta = {
             path: plan.path, sessionId, approvedAt: meta?.path === plan.path ? meta.approvedAt : new Date().toISOString(), title: extractTitle(content, plan.path),
-            tasks, currentTaskId: selectNextPendingTask(tasks)?.id ?? null, status: "approved",
+            tasks, currentTaskId: null, status: "approved",
           };
           ctx.abortController.signal.throwIfAborted();
           await writeActiveMeta(workspaceRoot, meta, sessionId);
+          r.activePlanPath = plan.path;
+          r.lastPlanPath = plan.path;
+          activePlan = { path: plan.path, content };
+          return undefined;
         }
         if (isActivePlanCompleted(meta)) throw new Error("计划已完成，不可重复执行");
         r.activePlanPath = plan.path;

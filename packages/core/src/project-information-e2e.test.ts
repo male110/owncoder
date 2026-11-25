@@ -25,7 +25,7 @@ const code = "export const ledger: string[] = [];\n";
 const sourcePath = "src/ledger.ts";
 const sourceLocation = `仓库定位：${sourcePath}`;
 const seed = { seed: { 目标: goal, 首阶段完成定义: "首阶段可以新增账目", 技术栈: "使用 TypeScript", 结构约定: "源码放在 src" } };
-const workspaceBText = "# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- 工作区乙的独立约定\n";
+const workspaceBText = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 工作区乙的独立约定\n";
 const legacyRule = "旧规则辨识文本，不得注入";
 
 function respond(content: string, calls?: ToolCall[]) {

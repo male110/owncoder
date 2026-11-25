@@ -103,6 +103,8 @@ export interface DispatchSubagentDeps {
   onEvent?: (ev: TurnEventInput) => void;
   /** Parent request ledger shared by this isolated child loop. */
   budget?: import("../budget-ledger.ts").BudgetLedger;
+  /** 父循环的共享读取缓存；子代理的 read_file 写入其中（origin="subagent"）。缺省时子循环自建私有实例。 */
+  evidenceStore?: import("../evidence-store.ts").EvidenceStore;
 }
 
 /**
@@ -227,6 +229,7 @@ export async function runExploreSubagent(
       // 预算耗尽时追加一次无工具强制总结，保证父智能体拿到已收集的发现。
       forcedFinalReportOnLimit: true,
       budget: deps.budget,
+      ...(deps.evidenceStore ? { evidenceStore: deps.evidenceStore } : {}),
       // 子代理结构性收口：注册对应提交工具（Planner→submit_plan /
       // Explore→submit_report）、子代理版预算提示、报告契约的强制总结。
       // 主循环两者皆不设置，永远看不到提交工具。

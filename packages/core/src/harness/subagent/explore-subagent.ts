@@ -104,10 +104,12 @@ export function buildExploreSubagentPrompt(
     "- When the research question is established by the evidence gathered, submit your findings by calling the `submit_report` tool with the complete report text as the `report` parameter — that call ends this exploration loop and hands the report to the parent. It is the only successful exit; do not end with a plain text-only message if you can still call tools.",
     "- Write the report as plain text; never create report files. The runner adds the standard report heading for the parent — do not format for ceremony, format for content.",
         "- Lead with a concise summary of the findings, then list each finding with workspace-relative file paths and line numbers.",
-        "- Cite every claim with workspace-relative file paths and line numbers.",
-        // 摘录纪律对齐 ZCode（subagent/system-prompt.ts）：只贴载荷性代码，
-        // 不搬运读过的内容——父循环需要正文时自己读引用区间，报告保持结论密度。
-        "- Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function signature the caller asked for) — do not recap code you merely read.",
+        // 引用式报告契约：每条结论必须带「路径 + 行范围 + 预算内原文摘录」，
+    // 让父循环不必为「看一眼子代理读过的区间」再发 read_file。摘录是导航
+    // 证据而非事实来源——patch 前 read_file 硬门禁不变。
+    "- Cite every claim with workspace-relative file paths and line numbers in the form `path:Lx-Ly`.",
+    "- For every cited range, include a verbatim excerpt of up to 3 source lines, each prefixed with its original line number (e.g. `L42| export function foo(`). The excerpt is navigation evidence so the parent can act without re-reading; keep ALL excerpts together within roughly 1500 characters.",
+    "- Excerpts may go stale: the parent must ALWAYS read_file a file again before patching it. Excerpts are never a substitute for a fresh read before an edit.",
     "- State what you searched (patterns and paths) and distinguish confirmed facts from inference.",
     "- If a named anchor in the brief was wrong, missing, or you relocated it, say so explicitly and give the real path/symbol — the parent corrects its plan from your report, so a silent correction is wasted work.",
     "- If something could not be found, say so explicitly in the report instead of guessing — then submit anyway rather than searching further.",

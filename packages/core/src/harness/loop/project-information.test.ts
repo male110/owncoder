@@ -7,10 +7,11 @@ import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { approvePlannerPlan, readPlannerPlan, savePlannerPlan, type TaskItem } from "../../plans.ts";
 import { closeConversationStore } from "../../conversation-store.ts";
 import { ProjectInformationChanges } from "../../project-information-maintenance.ts";
-import { createProjectInformationSnapshotLoader, PROJECT_INFORMATION_FILE, validateProjectInformation } from "../../project-information.ts";
+import { createProjectInformationSnapshotLoader, PROJECT_INFORMATION_FILE, PROJECT_INFORMATION_LIMITS, validateProjectInformation } from "../../project-information.ts";
 import { runAgentLoop } from "../loop.ts";
 import { executeTool, type ToolContext } from "../execute.ts";
 import { READ_CHILD_PROJECT_INFORMATION_TOOL as childTool } from "../enhanced-tools/read-tools.ts";
+import { PLAN_TASK_OUTCOME_TOOL } from "./plan-task-outcome.ts";
 import { contextBudgets } from "../budget.ts";
 import { estimateTokens } from "../observability.ts";
 import { buildDecomposeContext } from "./stage-handlers/decompose-context.ts";
@@ -41,8 +42,9 @@ vi.mock("node:fs/promises", async (original) => {
 
 const oldRule = "旧规则不得出现在提示中";
 const child = "子项目正文不得自动注入";
-const source = (entry: string) => `# 项目信息 v1\n更新日期: 2024-02-29\n## 已确认决定\n- ${entry}\n`;
-const indexed = (...ids: string[]) => `${source("全局长期约定")}\n## 定位索引\n`
+const source = (entry: string) => `# 项目架构文档 v2\n更新日期: 2024-02-29\n## 项目概述\n- ${entry}\n`;
+const workspaceSource = (entry: string) => `# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- ${entry}\n`;
+const indexed = (...ids: string[]) => `${workspaceSource("全局长期约定")}\n## 子项目索引\n`
   + ids.map((id) => `- ${id} | ${id} | packages/${id} | ${id} 的职责 | 修改 ${id} 时`).join("\n");
 const plan = "# 目标\n支持导出\n\n## 编号步骤\n1. 新增 src/export.ts 的导出入口\n\n## 相关文件\n- src/export.ts\n\n## 风险与不确定性\n- 无\n\n## 验证方式\n- 定向测试";
 function plannerResponse(task: string) {
@@ -61,6 +63,18 @@ const response = (content: string) => ({
 const decompose = response(JSON.stringify({
   intent: "实现导出功能", userConstraints: [], tasks: [{ id: "t1", title: "实现导出", description: "实现导出", prompt: "实现导出", dependsOn: [] }],
 }));
+// 获批 Planner 计划要求执行器经 submit_plan_task_outcome 提交终态；纯文本不算完成。
+const taskOutcome = (taskId: string, result: string) => ({
+  choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: `outcome-${taskId}`, type: "function", function: {
+    name: PLAN_TASK_OUTCOME_TOOL, arguments: JSON.stringify({ taskId, status: "completed", result, verification: "已核对预期结果" }),
+  } }] }, finish_reason: "tool_calls" }],
+}) as Awaited<ReturnType<typeof chatCompletionStream>>;
+// 按 react 提示中的当前任务 ID 提交终态；非执行阶段返回普通完成文本。
+const outcomeExecutor = async (_ref: unknown, messages: Array<{ content?: string | null }>, config?: { purpose?: string }) => {
+  if (!config?.purpose?.startsWith("react_loop")) return response("已完成。");
+  const id = /^ID: (\S+)$/m.exec(messages.map(({ content }) => content ?? "").join("\n"))?.[1];
+  return id ? taskOutcome(id, `${id} 已完成。`) : response("已完成。");
+};
 
 let root: string;
 async function put(path: string, text: string) {
@@ -117,7 +131,7 @@ describe("项目资料回合前置", () => {
   it("先准备草稿再冻结快照；开始上下文收集前已可见", async () => {
     const draft = vi.fn(async () => {
       expect(model).not.toHaveBeenCalled();
-      await put(PROJECT_INFORMATION_FILE, source("本轮保存的长期约定"));
+      await put(PROJECT_INFORMATION_FILE, workspaceSource("本轮保存的长期约定"));
       return { status: "saved" as const, created: [PROJECT_INFORMATION_FILE] };
     });
     const events = vi.fn();
@@ -280,6 +294,10 @@ describe("项目资料回合前置", () => {
     const planNotice = { role: "assistant" as const, content: `${saved.planId} v${saved.version} ${saved.digest}\n${plan}\n\n<!--plan_saved:${saved.path}-->` };
     const execute = { role: "user" as const, content: "开始执行", turnId: "execute-turn" };
     const opts = options({ userMessage: execute.content, history: [planNotice, execute] });
+    // 刚批准的方案全文经任务分解拆成任务后再执行。
+    model.mockImplementation(async (ref, messages, config) => config?.purpose === "task_decompose"
+      ? response(JSON.stringify({ intent: "实现导出", tasks: [{ id: "export", title: "实现导出", executionGuidance: "新增导出入口", dependsOn: [] }] }))
+      : outcomeExecutor(ref, messages, config));
     const completed = await runAgentLoop(opts);
 
     expect(opts.draftProjectInformation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ effectiveInput: `${plan}\n` }));
@@ -300,6 +318,9 @@ describe("项目资料回合前置", () => {
 
   it("文字批准的计划完成后，无关报错在同一会话创建独立任务", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
+    model.mockImplementation(async (ref, messages, config) => config?.purpose === "task_decompose"
+      ? response(JSON.stringify({ intent: "实现导出", tasks: [{ id: "task_1", title: "实现导出", executionGuidance: "新增导出入口", dependsOn: [] }] }))
+      : outcomeExecutor(ref, messages, config));
     const completed = await runAgentLoop(options({
       userMessage: "批准执行",
       history: [{ role: "assistant", content: `${saved.planId} v${saved.version} ${saved.digest}\n${plan}\n<!--plan_saved:${saved.path}-->` }],
@@ -320,6 +341,7 @@ describe("项目资料回合前置", () => {
         if (config.tools?.some((tool) => tool.function.name === "dispatch_agent")) return plannerResponse("为账单日期报错生成修复方案");
         return response(JSON.stringify({ intent: request, tasks: [{ id: "billing", title: "修复账单日期", executionGuidance: "修复月底日期解析", dependsOn: [] }] }));
       }
+      // 新任务不挂获批计划，纯文本完成即任务终态。
       return response("已修复账单日期解析。");
     });
     const onTaskUpdate = vi.fn();
@@ -374,21 +396,23 @@ describe("项目资料回合前置", () => {
   it("未完成计划在交还后仍能续接同一份任务", async () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     const content = await approvePlannerPlan(root, sessionId, saved);
-    const task: TaskItem = { id: "export", executionGuidance: "实现导出入口", status: "pending", dependsOn: [], retryCount: 0, maxRetries: 2 };
+    // planChangedPaths 记录已执行轮次的后验路径（空数组=已知无改动）；缺失会被归档门禁拒绝。
+    const task: TaskItem = { id: "export", executionGuidance: "实现导出入口", status: "in_progress", dependsOn: [], retryCount: 0, maxRetries: 2, planChangedPaths: [] };
     const onTaskUpdate = vi.fn();
     model.mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose" ? decompose : ({
       choices: [{ message: { role: "assistant", tool_calls: [{ id: "handoff", type: "function", function: {
         name: "report_blocker", arguments: JSON.stringify({ reason: "needs_user_decision", summary: "需要导出格式", userAction: "确认导出格式" }),
       } }] }, finish_reason: "tool_calls" }],
     }) as Awaited<ReturnType<typeof chatCompletionStream>>);
-    const first = await runAgentLoop(options({ userMessage: "开始执行", activePlan: { path: saved.path, content }, activeTasks: [task], onTaskUpdate }));
+    // in_progress 快照属有进度续跑：须带 currentTaskId 才能复用该任务（调度器只另选 pending）。
+    const first = await runAgentLoop(options({ userMessage: "开始执行", activePlan: { path: saved.path, content }, activeTasks: [task], currentTaskId: task.id, onTaskUpdate }));
     expect(first.taskRunState?.phase).toBe("blocked");
     expect(first.completedPlanPath).toBeUndefined();
     expect(await readPlannerPlan(root, sessionId)).toMatchObject({ path: saved.path, status: "approved" });
     expect(onTaskUpdate).toHaveBeenCalledWith([expect.objectContaining({ id: "export" })], "export", saved.path);
 
     onTaskUpdate.mockClear();
-    model.mockClear().mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose" ? decompose : response("已完成导出。"));
+    model.mockClear().mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose" ? decompose : taskOutcome("export", "已完成导出。"));
     const next = await runAgentLoop(options({ history: first.history, userMessage: "格式用 CSV，继续上一项", activePlan: { path: saved.path, content },
       activeTasks: [{ ...task, status: "in_progress" }], currentTaskId: task.id, onTaskUpdate }));
     expect(modelPrompt("react_loop")).toContain(`<user_input>\n${plan}\n\n本轮用户补充：\n格式用 CSV，继续上一项`);
@@ -412,9 +436,10 @@ describe("项目资料回合前置", () => {
     const saved = await savePlannerPlan(root, sessionId, "agent", plan);
     const content = await approvePlannerPlan(root, sessionId, saved);
     const onTaskUpdate = vi.fn();
-    const task = { id: "export", executionGuidance: "实现导出", dependsOn: [], status: "pending" as const, retryCount: 0, maxRetries: 2 };
+    const task = { id: "export", executionGuidance: "实现导出", dependsOn: [], status: "in_progress" as const, retryCount: 0, maxRetries: 2 };
+    model.mockImplementation(async (_ref, _messages, config) => config?.purpose === "task_decompose" ? decompose : taskOutcome("export", "导出已完成。"));
     const result = await runAgentLoop(options({ userMessage: "开始执行", activePlan: { path: saved.path, content }, onTaskUpdate,
-      activeTasks: [{ ...task, id: "previous", status: "failed" }, task] }));
+      activeTasks: [{ ...task, id: "previous", status: "failed" }, task], currentTaskId: "export" }));
     expect(result.taskRunState?.phase).toBe("failed");
     expect(result.blocked).toBe(true);
     expect(result.assistantText).toContain("计划未完成（1/2）");
@@ -466,12 +491,26 @@ describe("项目资料回合前置", () => {
   });
 
   it("文件已存在时走修复分支，不重新起草；修复自动落盘不询问用户", async () => {
-    await put(PROJECT_INFORMATION_FILE, source("既有的长期约定"));
+    await put(PROJECT_INFORMATION_FILE, workspaceSource("既有的长期约定"));
     const askUser = vi.fn();
     const opts = options({ userMessage: "如何实现导出功能", askUser });
     await runAgentLoop(opts);
     expect(opts.draftProjectInformation).not.toHaveBeenCalled();
     expect(askUser).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "failed" as const, reason: "模型未返回可校验的草稿格式" },
+    { status: "skipped" as const, reason: "模型未完成根目录探索，未形成草稿" },
+  ])("文件缺失且起草 $status 时，通过回合事件向用户提示原因，本轮继续：$reason", async ({ status, reason }) => {
+    const events = vi.fn();
+    const opts = options({ onEvent: events, draftProjectInformation: vi.fn(async () => ({ status, created: [], reason })) });
+    await runAgentLoop(opts);
+    expect(opts.loadProjectInformationSnapshot).toHaveBeenCalledTimes(1);
+    expect(modelPrompt("task_decompose")).toBeDefined();
+    const warnings = events.mock.calls.flatMap(([event]) => event.type === "warning" ? [event.message] : []);
+    expect(warnings).toEqual([expect.stringContaining(reason)]);
+    expect(warnings[0]).toContain(status === "skipped" ? "项目信息已跳过自动生成" : "项目信息未能完整生成");
   });
 
   it("前置等待期间中止则不进入下游", async () => {
@@ -561,11 +600,11 @@ describe("项目资料的两条模型提示链", () => {
   it.each(["available", "missing", "invalid-format"] as const)("总文件 %s；不注入旧规则或子项目正文", async (status) => {
     await put(".owncoder/rules/old.md", oldRule);
     await put(`packages/exporter/${PROJECT_INFORMATION_FILE}`, source(child));
-    const original = `${source("冻结版本的长期约定")}\n## 定位索引\n- exporter | 导出器 | packages/exporter | 实现导出 | 导出任务\n`;
+    const original = `${workspaceSource("冻结版本的长期约定")}\n## 子项目索引\n- exporter | 导出器 | packages/exporter | 实现导出 | 导出任务\n`;
     const snapshot = validateProjectInformation(original, "workspace");
     if (status !== "missing") await put(PROJECT_INFORMATION_FILE, status === "available" ? original : "不支持的版本");
     model.mockImplementationOnce(async () => {
-      if (status === "available") await put(PROJECT_INFORMATION_FILE, source("本轮不应读到的新版本"));
+      if (status === "available") await put(PROJECT_INFORMATION_FILE, workspaceSource("本轮不应读到的新版本"));
       return decompose;
     });
     // 即使旧调用方仍传入遗留字段，提示链也不得消费它。
@@ -588,7 +627,7 @@ describe("项目资料的两条模型提示链", () => {
   });
 
   it("historyOnly 不附加该段；分解预算不足时完整省略", async () => {
-    const opts = options({ projectInformationSnapshot: validateProjectInformation(source("必须作为完整条目提供"), "workspace") });
+    const opts = options({ projectInformationSnapshot: validateProjectInformation(workspaceSource("必须作为完整条目提供"), "workspace") });
     const budgets = contextBudgets(opts.workflow);
     expect(await buildDecomposeContext(opts, budgets, "", { historyOnly: true })).not.toContain("【项目信息｜");
     const inputLimit = Math.floor(budgets.total * opts.workflow.context.inputRatio / 100 * 0.85);
@@ -603,23 +642,25 @@ describe("项目资料的两条模型提示链", () => {
 
 describe("按可见索引读取子项目", () => {
   it("单项目无索引时不开放工具，也不自动读子项目正文", async () => {
-    await put(PROJECT_INFORMATION_FILE, source("单项目约定"));
+    await put(PROJECT_INFORMATION_FILE, workspaceSource("单项目约定"));
     await put(`packages/exporter/${PROJECT_INFORMATION_FILE}`, source(child));
     await runAgentLoop(options());
     expect(reactToolNames()).not.toContain(childTool);
     expect(modelPrompt("react_loop")).toContain("单项目约定");
     expect(modelPrompt("react_loop")).not.toContain(child);
-    expect(await readChild(childToolContext(source("单项目约定")), { project_id: "exporter" }))
+    expect(await readChild(childToolContext(workspaceSource("单项目约定")), { project_id: "exporter" }))
       .toMatchObject({ ok: false, output: expect.stringContaining("未出现在本轮可见索引") });
   });
 
   it("跨项目任务只补读模型点名的项目，并使用本轮冻结的索引", async () => {
     await put(PROJECT_INFORMATION_FILE, indexed("exporter", "shared", "unrelated"));
     await put(`packages/exporter/${PROJECT_INFORMATION_FILE}`, source("导出器本地约定"));
-    await put(`packages/shared/${PROJECT_INFORMATION_FILE}`, source("共享模块本地约定") + "## 拟议／待确认\n- 不可返回的提议\n");
+    await put(`packages/shared/${PROJECT_INFORMATION_FILE}`, source("共享模块本地约定") + "## 开发红线禁令\n- 拟议：不可返回的提议\n");
     await put(`packages/unrelated/${PROJECT_INFORMATION_FILE}`, source("第三个项目未请求正文"));
     model.mockImplementationOnce(async () => {
       await put(PROJECT_INFORMATION_FILE, indexed("unrelated"));
+      // 前置阶段（旧档清理、快照）已结束；从此处起 open 只应来自模型点名的子项目读取工具。
+      vi.mocked(open).mockClear();
       return decompose;
     }).mockImplementationOnce(async () => ({
       choices: [{ message: { role: "assistant", content: "", tool_calls: ["exporter", "shared"].map((project_id) => ({
@@ -665,7 +706,8 @@ describe("按可见索引读取子项目", () => {
   });
 
   it("未索引、因预算不可见或传入路径时不尝试读取", async () => {
-    const ctx = childToolContext(`${indexed("exporter")}\n- hidden | ${"中".repeat(1400)} | packages/hidden | 职责 | 时机\n`);
+    // 预算取 PROJECT_INFORMATION_LIMITS.renderedBytes；超出总预算的索引项不进入 visibleIndex，也不开放读取。
+    const ctx = childToolContext(`${indexed("exporter")}\n- hidden | ${"中".repeat(PROJECT_INFORMATION_LIMITS.renderedBytes / 3)} | packages/hidden | 职责 | 时机\n`);
     await put(`packages/hidden/${PROJECT_INFORMATION_FILE}`, source("不可见项正文"));
     const noIndex = await readChild(ctx, { project_id: "unlisted" });
     const hidden = await readChild(ctx, { project_id: "hidden" });
