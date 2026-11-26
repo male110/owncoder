@@ -156,7 +156,11 @@ export async function handleTextResponse(
       cost: (responseUsage.promptTokens / 1000) * 0.002 + (responseUsage.completionTokens / 1000) * 0.01,
     });
     ctx.history.push({ role: "assistant", content });
-    const failureKind = classifyFailureReport(content);
+    // 仅实现/验证类任务做失败文本分类；无 kind 的纯回复/解释任务直接完成，
+    // 避免解释失败文案的回答本身因出现「失败/未完成」等字样被误判为 failed。
+    const failureKind = ctx.currentTask.kind === "implementation" || ctx.currentTask.kind === "verification"
+      ? classifyFailureReport(content)
+      : undefined;
     return advanceTask(ctx, { status: failureKind ? "failed" : "completed", report: content, failureKind });
   }
 

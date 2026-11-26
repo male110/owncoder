@@ -7,7 +7,6 @@ import { formatWithLines, normalizeRel } from "./harness/tools/shared.ts";
 
 export const DRAFT_EXPLORATION_LIMITS = Object.freeze({
   argumentBytes: 2048,
-  subdirectories: 4,
   filesPerDirectory: 2,
   scannedEntries: 256,
   returnedEntries: 64,
@@ -163,7 +162,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   const listed = new Map<string, DraftDirectoryEvidence>();
   // 键为已列目录，值为从该目录选取过的文件数（含失败）。
   const filesByDirectory = new Map<string, number>();
-  const attemptedDirectories = new Set<string>();
   const attemptedFiles = new Set<string>();
 
   // 工具调用次数不设上限；单条与累计结果字节仍受限制，防止异常响应无界增长。
@@ -184,10 +182,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   async function listDirectory(key: string, budget: number) {
     if (key !== ".") {
       if (!root || discovered.get(key)?.kind !== "directory") throw new EvidenceError("只能列出已返回的子目录");
-      if (attemptedDirectories.has(key) || attemptedDirectories.size >= limits.subdirectories) {
-        throw new EvidenceError("目录探索额度已用尽或已尝试过该目录");
-      }
-      attemptedDirectories.add(key);
     } else if (root) {
       throw new EvidenceError("根目录已经列出");
     }

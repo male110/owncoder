@@ -54,7 +54,10 @@ export function ErrorBanner({ error, onDismiss, onOpenSettings }: Props) {
 
 // ── Helpers consumed by App.tsx / hooks ──────────────────────────────────────
 
-/** 验证门禁 / 自动修复达上限 / 导出移除类警告：只在 LLM 正文区提示，不走顶部 ErrorBanner。 */
+/**
+ * 验证门禁 / 自动修复达上限 / 导出移除类警告，以及「任务清单未完成」汇总与
+ * 「Explore 未完成」子代理终止提示：只在 LLM 正文区/任务清单内联展示，不走顶部 ErrorBanner。
+ */
 export function isVerificationGateError(raw: unknown): boolean {
   if (raw == null) return false;
   const texts: string[] = [];
@@ -80,7 +83,11 @@ export function isVerificationGateError(raw: unknown): boolean {
       text.includes("无法报告成功") ||
       text.includes("成功门禁未通过") ||
       text.includes("自动修复达到上限") ||
-      text.includes("移除了导出"),
+      text.includes("移除了导出") ||
+      // 任务清单未全部完成的汇总（含旧会话快照透传的 terminalReason）非真实错误。
+      text.includes("任务清单未完成") ||
+      // Explore 子代理提前终止（run-subagent 的 warning 前缀），结果已内联展示。
+      text.includes("Explore 未完成"),
   );
 }
 
