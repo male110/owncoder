@@ -17,7 +17,7 @@ import {
   TYPE_CHECK_TOOL_DEF,
   ANALYZE_ISSUE_TOOL_DEF,
 } from "./enhanced-tools/analysis.ts";
-import { REPORT_BLOCKER_TOOL_DEF, ASK_USER_TOOL_DEF, SUBMIT_PLAN_TOOL_DEF, SUBMIT_REPORT_TOOL_DEF } from "./enhanced-tools/interaction.ts";
+import { REPORT_BLOCKER_TOOL_DEF, ASK_USER_TOOL_DEF, SUBMIT_REPORT_TOOL_DEF } from "./enhanced-tools/interaction.ts";
 import {
   SAVE_MEMORY_TOOL_DEF,
   UPDATE_MEMORY_TOOL_DEF,
@@ -59,7 +59,6 @@ export {
 export {
   REPORT_BLOCKER_TOOL_DEF,
   ASK_USER_TOOL_DEF,
-  SUBMIT_PLAN_TOOL_DEF,
   SUBMIT_REPORT_TOOL_DEF,
 } from "./enhanced-tools/interaction.ts";
 export {
@@ -152,8 +151,6 @@ export function allEnhancedTools(opts?: {
   enableLsp?: boolean;
   enableWebSearch?: boolean;
   enableVerification?: boolean;
-  /** Planner 子代理循环：追加 submit_plan 结构性收口工具（主循环不可见）。 */
-  plannerLoop?: boolean;
   /** Explore 子代理循环：追加 submit_report 结构性收口工具（主循环不可见）。 */
   exploreLoop?: boolean;
   /**
@@ -161,7 +158,7 @@ export function allEnhancedTools(opts?: {
    * 不注册任何发现类搜索工具（glob、grep、search_、read_outline、read_symbol、
    * repo_map、graph_search、project_deps、web_、lsp_ 各前缀工具）。模型要找任何东西都
    * 必须走 dispatch_agent；read_file 保留用于读取已确定路径的编辑目标。
-   * 子代理循环（exploreLoop/plannerLoop）与 readOnly 分析型循环不设此项，
+   * 子代理循环（exploreLoop）与 readOnly 分析型循环不设此项，
    * 白名单照常解析。
    */
   delegateExploration?: boolean;
@@ -254,10 +251,7 @@ export function allEnhancedTools(opts?: {
   }
 
   // 10.5) 子代理结构性收口：只读控制流工具，提交即结束循环。
-  //      门控注册——主循环永远看不到它们，防止误用。
-  if (opts?.plannerLoop) {
-    push(SUBMIT_PLAN_TOOL_DEF);
-  }
+  //      门控注册——主循环永远看不到它，防止误用。
   if (opts?.exploreLoop) {
     push(SUBMIT_REPORT_TOOL_DEF);
   }

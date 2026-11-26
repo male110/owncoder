@@ -156,8 +156,8 @@ export async function toolRead(
     },
   };
   // Cache the final redacted output; writes invalidate the path. Subagent loops
-  // (exploreLoop / plannerLoop) write with origin "subagent" so a parent-loop
-  // hit replays the body instead of a wasted-call stub.
+  // (exploreLoop) write with origin "subagent" so a parent-loop hit replays the
+  // body instead of a wasted-call stub.
   if (ctx.evidenceStore) {
     ctx.evidenceStore.recordRead(rel, offset, limit, `${stat.size}:${stat.mtimeMs}`, result, ctx.subagentOrigin ? "subagent" : "self");
   }

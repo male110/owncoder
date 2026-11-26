@@ -104,10 +104,6 @@ export const en = {
     "This file has unsaved changes. Close it anyway? Unsaved changes will be lost.",
   "正在停止…": "Stopping…",
   "停止失败，请再次点击停止。": "Could not stop. Click Stop to try again.",
-  "计划已批准，但没有可执行任务；请修订计划并补充具体实施步骤与验证要求。":
-    "The plan was approved but has no runnable tasks. Revise it to include concrete implementation steps and verification requirements.",
-  "计划没有可执行任务；请修订计划并补充具体实施步骤与验证要求。":
-    "The plan has no runnable tasks. Revise it to include concrete implementation steps and verification requirements.",
   "选择项目目录，输入任务描述开始": "Choose a project folder, then describe your task to begin",
   "拖动调整左侧宽度": "Drag to resize the left pane",
   "拖动调整右侧宽度": "Drag to resize the right pane",
@@ -266,19 +262,9 @@ export const en = {
   "双击打开文件": "Double-click to open file",
   "查看变更": "View changes",
 
-  // ── 计划条 ────────────────────────────────────────────────────────────────
-  "计划": "Plans",
-  "文档交付物，无需批准": "Document deliverable; no approval needed",
   "文档": "Document",
   "关闭预览": "Close preview",
-  "文档交付物 · 无需批准（如需执行请生成实施计划）":
-    "Document deliverable \u00b7 no approval needed (generate an implementation plan to execute)",
-  "批准此计划并自动执行": "Approve this plan and run it automatically",
-  "查看完整计划": "Open the full plan",
   "未知会话": "Unknown session",
-  "批准计划": "Approve plan",
-  "批准中…": "Approving…",
-  "已批准": "Approved",
 
   // ── 询问用户卡片 ──────────────────────────────────────────────────────────
   "Agent 需要你确认": "Agent needs your confirmation",
@@ -391,7 +377,6 @@ export const en = {
   "已压缩内容": "Compressed content",
   "压缩{{percent}}%": "Compressed {{percent}}%",
   "保留的重要片段：": "Retained snippets: ",
-  "已生成计划": "Plan generated",
   "压缩信息：": "Compression info: ",
   "原因：": "Reason: ",
   "上下文限制": "Context limit",
@@ -422,7 +407,6 @@ export const en = {
   "列出目录": "List directory",
   "搜索文本": "Grep text",
   "运行命令": "Run command",
-  "保存计划": "Save plan",
   "仓库地图": "Repo map",
   "生成仓库地图": "Generate repo map",
   "Git 状态": "Git status",
@@ -467,11 +451,11 @@ export const en = {
   "已跳过：{{name}}": "Skipped: {{name}}",
   "失败：{{name}}": "Failed: {{name}}",
   "正在分解任务…": "Breaking down the task…",
+  "正在思考…": "Thinking…",
   "任务分解失败，未能生成可靠计划。可检查模型配置或网络后重新发送请求。": "Task decomposition failed to produce a reliable plan. Check your model settings or network, then resend the request.",
   "阶段：{{label}}": "Stage: {{label}}",
 
   // ── 聊天动作 / 会话同步 ───────────────────────────────────────────────────
-  "计划已生成：{{name}}": "Plan generated: {{name}}",
   "已保留原始历史；下次请求将由模型生成任务摘要":
     "Original history kept; the model will generate a task summary on the next request",
   "已切换到 Plan 模式": "Switched to Plan mode",
@@ -481,10 +465,7 @@ export const en = {
     "Available commands:\n/compact — compress history\n/clear — clear the chat\n/plan — Plan mode\n/agent — Agent mode\n/undo — undo the last change\n/help — show this help",
   "未配置 LLM API Key": "LLM API key not configured",
   "工作区尚未就绪，请稍候…": "The workspace is not ready yet; please wait…",
-  "计划已批准。请先配置 LLM，再发送消息开始执行。":
-    "Plan approved. Configure the LLM first, then send a message to start.",
   "开始执行": "Start execution",
-  "计划已批准，自动开始执行 {{count}} 个任务…": "Plan approved; starting {{count}} tasks automatically…",
   "任务已准备好。请先配置 LLM，再发送消息开始执行。": "Tasks are ready. Configure an LLM, then send a message to start execution.",
   "开始执行 {{count}} 个任务…": "Starting {{count}} tasks…",
   "任务已准备好，请打开任务详情后点击执行。": "Tasks are ready. Open the task details and click Execute.",

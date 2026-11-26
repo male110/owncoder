@@ -1,6 +1,5 @@
 import type { ChatMessage } from "@owncoder/llm";
 import type { PipelineNode } from "@owncoder/settings";
-import { extractPathsFromPlan } from "../../plans.ts";
 import { extractMentionPaths, formatMentionsBlock, loadMentionedFiles } from "../../mentions.ts";
 import { contextBudgets, computeContextBudget, type ContextBudget, type FixedSegments } from "../budget.ts";
 import { estimateTokens, PerformanceTimer } from "../observability.ts";
@@ -29,7 +28,6 @@ export interface BuildContextArgs {
   tokenBudget?: ContextBudget;
   systemPrompt: string;
   contextNode: PipelineNode | undefined;
-  anchorsNode: PipelineNode | undefined;
   messages: ChatMessage[];
 }
 
@@ -92,7 +90,7 @@ export async function buildIndexNavigationCandidate(
  * model to the right files.
  */
 export async function buildInitialContext(args: BuildContextArgs): Promise<BuildContextResult> {
-  const { opts, memory, budgets, systemPrompt, contextNode, anchorsNode, messages } = args;
+  const { opts, memory, budgets, systemPrompt, contextNode, messages } = args;
   const timer = new PerformanceTimer();
   const log = (step: string, detail?: Record<string, unknown>) => {
     console.log(`[context] ${step} +${timer.elapsedFormatted()}`, detail ?? "");
@@ -107,7 +105,8 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
   const anchorsEnabled =
     opts.mode === "agent" && ctxParams.injectAnchors !== false;
   const mentionPaths = extractMentionPaths(opts.userMessage);
-  const activePaths = opts.activePlan ? extractPathsFromPlan(opts.activePlan.content) : [];
+  // 活动任务声明的写入范围作为最小上下文选择的路径提示（Spec 单任务同样生效）。
+  const activePaths = [...new Set((opts.activeTasks ?? []).flatMap((task) => task.planWriteFiles ?? []))];
   const selectionMode = resolveMinimumContextConfig(ctxParams.contextSelection, 0).mode;
 
   if (contextNode) emitStage(opts.onEvent, "start", contextNode);
@@ -330,34 +329,14 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
     }
   }
 
-  if (anchorsEnabled) {
-    if (anchorsNode) emitStage(opts.onEvent, "start", anchorsNode);
-    if (opts.activePlan) {
-      const planBody = opts.activePlan.content;
-      addCandidate({
-        source: "spec",
-        path: opts.activePlan.path,
-        content: [
-          "## ACTIVE PLAN",
-          `Path: ${opts.activePlan.path}`,
-          activePaths.length ? `Hint writable files: ${activePaths.slice(0, 20).join(", ")}` : "",
-          "",
-          planBody,
-        ].filter(Boolean).join("\n"),
-        provenance: "active plan",
-        freshness: "current",
-        mandatory: true,
-      });
-    } else if (opts.todoAnchor?.trim()) {
-      addCandidate({
-        source: "todo",
-        content: `## ACTIVE TODO\n${opts.todoAnchor.trim()}`,
-        provenance: "active todo",
-        freshness: "current",
-        mandatory: true,
-      });
-    }
-    if (anchorsNode) emitStage(opts.onEvent, "done", anchorsNode);
+  if (anchorsEnabled && opts.todoAnchor?.trim()) {
+    addCandidate({
+      source: "todo",
+      content: `## ACTIVE TODO\n${opts.todoAnchor.trim()}`,
+      provenance: "active todo",
+      freshness: "current",
+      mandatory: true,
+    });
   }
 
   if (opts.documentWorkflow) {
@@ -398,7 +377,6 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
     toolDefs: 0,                          // @reserved — currently included in systemPrompt
     userInput: estimateTokens(opts.userMessage),
     taskDecomposition: 0,                 // @reserved — no independent task decomposition step yet
-    activePlan: opts.activePlan ? estimateTokens(opts.activePlan.content) : 0,
     documentWorkflow: 0,                  // @reserved — tracked separately when workflow is active
   };
   const tokenBudget = computeContextBudget(opts.workflow.context, fixedSegments);
@@ -515,7 +493,7 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
   const snapshot = opts.projectInformationSnapshot;
   let projectInformationShown = false;
   if (snapshot?.status === "available" && snapshot.text) {
-    const nonMessageTokens = fixedSegments.userInput + fixedSegments.activePlan;
+    const nonMessageTokens = fixedSegments.userInput;
     const actualMessageTokens = messages.reduce((total, message) => total + estimateTokens(message.content ?? ""), 0);
     if (actualMessageTokens + nonMessageTokens + estimateTokens(snapshot.text) <= tokenBudget.inputBudget) {
       pushSystem(snapshot.text);

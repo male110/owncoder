@@ -10,7 +10,6 @@ export function buildSessionPersistPayload(r: SessionRuntime) {
     mode: r.mode,
     history: r.history,
     terminalLog: r.terminalLog.slice(-80),
-    lastPlanPath: r.lastPlanPath,
     currentFeature: r.currentFeature,
     todoAnchor: r.todoAnchor,
     lastCheckpointId: r.lastCheckpointId,

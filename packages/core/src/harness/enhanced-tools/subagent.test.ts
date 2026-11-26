@@ -3,7 +3,7 @@
  *
  * 锁住的语义：
  * - 传入 relevantHistory → 请求携带原值 → 系统提示出现「任务分解阶段相关历史」背景块
- * - 缺失或空白 → 请求不带 relevantHistory（planner.ts 自动注入 / loop.ts 兜底路径不受影响），
+ * - 缺失或空白 → 请求不带 relevantHistory（loop.ts 兜底路径不受影响），
  *   loop.ts 式兜底（activeTasks 首个非空）仍能注入；无兜底时不产生空占位段落
  * - schema 中 relevantHistory 为可选参数，不得进入 required
  */
@@ -12,7 +12,6 @@ import type { IndexClient } from "@owncoder/index";
 import { executeTool } from "../execute.ts";
 import type { ToolContext } from "../tools/types.ts";
 import { DISPATCH_AGENT_TOOL_DEF } from "./subagent.ts";
-import { DECOMPOSE_PLANNER_TOOL_DEF } from "../loop/stage-handlers/task-decompose.ts";
 import { runExploreSubagent } from "../subagent/run-subagent.ts";
 import type { DispatchSubagentRequest } from "../subagent/run-subagent.ts";
 import type { AgentLoopResult } from "../loop/types.ts";
@@ -86,7 +85,7 @@ describe("dispatch_agent — relevantHistory 端到端", () => {
     const ctx = { dispatchSubagent: requestSpy, workflow: {} } as unknown as ToolContext;
     const result = await executeTool(ctx, call({ agent_type: "Explore", task: "检查实现", ...args }));
     expect(result.ok).toBe(true);
-    // 请求不带 relevantHistory，planner.ts 自动注入与 loop.ts 兜底仍按原逻辑生效
+    // 请求不带 relevantHistory，loop.ts 兜底仍按原逻辑生效
     expect(requestSpy.mock.calls[0]![0].relevantHistory).toBeUndefined();
     const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
     expect(prompt).toContain("任务分解阶段相关历史");
@@ -112,26 +111,18 @@ describe("dispatch_agent — relevantHistory 端到端", () => {
     expect(params.properties.continueAgentId).toBeDefined();
     expect(params.required).toEqual(["task"]);
   });
-
-  it("Planner schema 不继承续接参数（结构性一次性子代理）", () => {
-    const params = DECOMPOSE_PLANNER_TOOL_DEF.function.parameters as {
-      properties: Record<string, unknown>;
-    };
-    expect(params.properties.continueAgentId).toBeUndefined();
-    expect(params.properties.relevantHistory).toBeDefined();
-  });
 });
 
-describe("dispatch_agent — Planner 派发入口收敛", () => {
-  it("executeTool 层放行 Planner：任务分解的 runAgentPlanner 经此派发（ReAct 入口另有硬拦截）", async () => {
+describe("dispatch_agent — 派发入口收敛", () => {
+  it("executeTool 层拒绝 Explore 之外的 agent_type，不触达派发回调", async () => {
     const requestSpy = vi.fn(async () => "## Final Report");
     const ctx = { dispatchSubagent: requestSpy, workflow: {} } as unknown as ToolContext;
     const result = await executeTool(ctx, call({ agent_type: "Planner", task: "生成执行计划" }));
-    expect(result.ok).toBe(true);
-    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(false);
+    expect(requestSpy).not.toHaveBeenCalled();
   });
 
-  it('agent_type="Explore" 不受影响，正常派发', async () => {
+  it('agent_type="Explore" 正常派发', async () => {
     const requestSpy = vi.fn((request: DispatchSubagentRequest) => runExploreSubagent(request, deps()));
     const ctx = { dispatchSubagent: requestSpy, workflow: {} } as unknown as ToolContext;
     const result = await executeTool(ctx, call({ agent_type: "Explore", task: "检查实现" }));

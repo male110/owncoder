@@ -3,10 +3,8 @@ import { chatCompletionStream } from "@owncoder/llm";
 import {
   forcedFinalReport,
   forcedFinalReportWithStatus,
-  PLANNER_FORCED_REPORT_INSTRUCTION,
 } from "./react-forced-report.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
-import { parseApprovedPlanTasks } from "../../plans.ts";
 
 vi.mock("@owncoder/llm", async (importOriginal) => ({
   ...await importOriginal<typeof import("@owncoder/llm")>(),
@@ -55,7 +53,11 @@ describe("forcedFinalReport", () => {
     expect(out).toBe(report);
     const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
     expect(instruction.content).toMatch(/Markdown/);
-    expect(instruction.content).toContain("## Searched");
+    // 统一四段契约：结论 → 发现+证据 → 已验证/仅判断 → 未覆盖。
+    expect(instruction.content).toContain("fixed order, four parts");
+    expect(instruction.content).toContain("the conclusion");
+    expect(instruction.content).toContain("what this run did not cover");
+    expect(instruction.content).toContain("label them as partial");
   });
 
   it("空回答时回退到历史中已有的 assistant 文本", async () => {
@@ -99,63 +101,35 @@ describe("forcedFinalReport", () => {
   });
 });
 
-describe("forcedFinalReportWithStatus — Planner 契约强制收口", () => {
+describe("forcedFinalReportWithStatus — 产出状态", () => {
   beforeEach(() => {
     vi.mocked(chatCompletionStream).mockReset();
   });
 
-  it("Planner 降级方案原样交付并保留长正文，父级解析为单个条目", async () => {
-    const plan = [
-      "目标",
-      "### 目标", "优化 Planner 收口。",
-      "### 编号步骤", "1. 调整终态分支", "   - 成果: 终态可区分",
-      "   - 写入文件: packages/core/src/harness/loop/react.ts", "   - 依赖: 无",
-      "   - 实现: 区分成功和缺少报告", "   - 验收: 无报告时不得成功", "   - 验证命令: pnpm test",
-      "### 相关文件", "- `packages/core/src/harness/loop/react.ts`",
-      "### 风险与不确定性", "- 下游调用未确认。".repeat(400),
-      "### 验证方式", "- 运行 pnpm test，退出码非零即失败。",
-    ].join("\n");
-    mockResponse(plan);
-    const ctx = makeCtx({ lastAssistant: "现在读取下一个文件…" });
-    const out = await forcedFinalReportWithStatus(ctx, "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
-    expect(out.fromModel).toBe(true);
-    expect(out.text).toBe(plan);
-    expect(parseApprovedPlanTasks(out.text, true)).toMatchObject([
-      { id: "task_1", executionGuidance: plan, verificationCommands: ["pnpm test"] },
-    ]);
-    const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
-    // 收口指令只要求自由格式方案，不再强制五段式与步骤字段模板。
-    expect(instruction.content).toContain("没有固定格式、必需章节、步骤字段模板或任务拆解");
-    expect(instruction.content).toContain("仍需用户批准");
-    for (const template of ["按五段 Markdown", "编号步骤", "风险与不确定性", "验证方式", "task_N"]) {
-      expect(instruction.content).not.toContain(template);
-    }
-  });
-
-  it.each(["先检查登录重试逻辑，再补回归测试。", "## Searched\n## Findings\n## Gaps"])("自由格式的非空方案 %# 不因缺少章节被判为不完整", async (text) => {
+  it.each(["先检查登录重试逻辑，再补回归测试。", "## Searched\n## Findings\n## Gaps"])("自由格式的非空报告 %# 不因缺少章节被判为不完整", async (text) => {
     mockResponse(text);
-    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap");
     expect(out.fromModel).toBe(true);
     expect(out.text).toBe(text);
   });
 
-  it("空文本仍不作为已提交方案", async () => {
+  it("空文本不算模型产出，回退占位说明", async () => {
     mockResponse("   ");
-    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    const out = await forcedFinalReportWithStatus(makeCtx(), "iteration cap");
     expect(out.fromModel).toBe(false);
-    expect(out.text).toContain("Planner 未能生成完整的可批准计划");
+    expect(out.text).toContain("no report text was produced");
   });
 
-  it("达到模型输出上限的计划不能作为完整报告交付", async () => {
-    mockResponse("## 验证方式\n已输出第一条检查，但后续被截断", "length");
-    const out = await forcedFinalReportWithStatus(makeCtx({ lastAssistant: "仍在规划" }), "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
-    expect(out).toEqual({ text: "仍在规划", fromModel: false });
+  it("达到模型输出上限的报告不能作为完整报告交付", async () => {
+    mockResponse("## Findings\n已输出第一条发现，但后续被截断", "length");
+    const out = await forcedFinalReportWithStatus(makeCtx({ lastAssistant: "仍在调研" }), "iteration cap");
+    expect(out).toEqual({ text: "仍在调研", fromModel: false });
   });
 
   it("强制调用失败回退到历史文本时 fromModel=false（维持 blocked 终态）", async () => {
     vi.mocked(chatCompletionStream).mockRejectedValueOnce(new Error("network down"));
     const ctx = makeCtx({ lastAssistant: "现在读取下一个文件…" });
-    const out = await forcedFinalReportWithStatus(ctx, "iteration cap", PLANNER_FORCED_REPORT_INSTRUCTION);
+    const out = await forcedFinalReportWithStatus(ctx, "iteration cap");
     expect(out.fromModel).toBe(false);
     expect(out.text).toBe("现在读取下一个文件…");
   });

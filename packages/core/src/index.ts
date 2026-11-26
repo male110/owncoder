@@ -33,15 +33,10 @@ import { assertSpecTaskReady, readApprovedSpecTask, type SpecTaskRef } from "./s
 export type { SpecTaskRef } from "./spec-task-document.ts";
 import { applyLoadedSession, type LoadedSession, type SessionLoadHost } from "./session-load.ts";
 import {
-  approvePlan,
-  clearActivePlan,
-  getActivePlan,
   getPendingChanges,
   keepAllChanges,
   keepChange,
   listCheckpoints,
-  listPlans,
-  readPlan,
   rollbackCheckpoint,
   undoChange,
   updateTask,
@@ -124,8 +119,6 @@ import { BUNDLED_SKILLS } from "./skills-bundled.ts";
 import { readActiveMeta } from "./plans.ts";
 import type {
   ActivePlanMeta,
-  PlanInfo,
-  TaskItem,
   TaskStatus,
 } from "./plans.ts";
 import { UserMemoryStore } from "./user-memories.ts";
@@ -150,8 +143,6 @@ export class SessionOrchestrator {
     mode: "spec",
     workspace: null,
     workflow: BUILTIN_WORKFLOW,
-    activePlanPath: null,
-    lastPlanPath: null,
     currentFeature: null,
     todoAnchor: null,
     lastCheckpointId: null,
@@ -183,7 +174,7 @@ export class SessionOrchestrator {
             const runtime = this.rt(sessionId);
             const root = this.sessionWorkspaceRoot(sessionId);
             if (runtime.mode !== "agent") throw new Error("请从任务清单启动执行");
-            const { meta, task } = await readApprovedSpecTask(root, sessionId, runtime.activePlanPath, taskRef);
+            const { meta, task } = await readApprovedSpecTask(root, sessionId, runtime.activeTaskPath, taskRef);
             assertSpecTaskReady(meta, task);
             signal.throwIfAborted();
           }
@@ -357,19 +348,15 @@ export class SessionOrchestrator {
   /** Desktop IndexHost sink: forward dirty paths to the writable UtilityProcess. */
   private indexDirtySink: ((batch: { files: string[]; directories: string[] }) => void) | null = null;
 
-  /** Plans/tasks/checkpoints/changes 子系统桥（见 session-plans.ts）。 */
+  /** Tasks/checkpoints/changes 子系统桥（见 session-plans.ts）。 */
   private readonly plansHost: PlansHost = {
     rt: (id) => this.rt(id),
     rtOpt: (id) => this.rtOpt(id),
     sessionWorkspaceRoot: (id) => this.sessionWorkspaceRoot(id),
     workspaceRoot: () => this.state.workspace?.root ?? null,
     focusSessionId: () => this.state.activeSessionId,
-    setFocusMode: (mode) => {
-      this.state.mode = mode;
-    },
     index: this.index,
     persist: (sessionId, activityUpdatedAt) => this.persist(sessionId, activityUpdatedAt),
-    getState: (sessionId) => this.getState(sessionId),
     enqueueActivePlanUpdate: (update, sessionId) => this.enqueueActivePlanUpdate(update, sessionId),
   };
 
@@ -539,8 +526,6 @@ export class SessionOrchestrator {
       mode: r?.mode ?? this.state.mode,
       workspace: this.state.workspace ? { ...this.state.workspace } : null,
       workflow: this.state.workflow,
-      activePlanPath: r?.activePlanPath ?? null,
-      lastPlanPath: r?.lastPlanPath ?? null,
       currentFeature: r?.currentFeature ?? null,
       todoAnchor: r?.todoAnchor ?? null,
       lastCheckpointId: r?.lastCheckpointId ?? null,
@@ -811,7 +796,7 @@ export class SessionOrchestrator {
     }
     const active = await readActiveMeta(root, this.state.activeSessionId ?? undefined);
     const r = this.rtOpt();
-    if (r) r.activePlanPath = active?.path ?? null;
+    if (r) r.activeTaskPath = active?.path ?? null;
   }
 
   async openWorkspace(root: string, name: string): Promise<void> {
@@ -874,7 +859,7 @@ export class SessionOrchestrator {
       this.state.sessionTitle = existing.sessionTitle;
       await setActiveSessionId(root, id);
       const r = this.rtOpt();
-      if (r) r.activePlanPath = (await readActiveMeta(root, r.id))?.path ?? null;
+      if (r) r.activeTaskPath = (await readActiveMeta(root, r.id))?.path ?? null;
       return;
     }
     const saved = await loadSessionById(root, id);
@@ -884,9 +869,9 @@ export class SessionOrchestrator {
       const created = await createSessionFile(root, { mode: "agent", title: "新会话" });
       this.applyLoadedSession(created.session);
     }
-    // Apply the workspace-level active plan path to the focus runtime.
+    // Apply the session's active task document path to the focus runtime.
     const r = this.rtOpt();
-    if (r) r.activePlanPath = (await readActiveMeta(root, r.id))?.path ?? null;
+    if (r) r.activeTaskPath = (await readActiveMeta(root, r.id))?.path ?? null;
   }
 
   /**
@@ -1196,7 +1181,6 @@ export class SessionOrchestrator {
     if (r) {
       r.history = [];
       r.terminalLog = [];
-      r.lastPlanPath = null;
       r.todoAnchor = null;
       r.lastCheckpointId = null;
       r.documentWorkflow = null;
@@ -1380,24 +1364,6 @@ export class SessionOrchestrator {
     return this.index;
   }
 
-  /**
-   * List plan files. Plans are scoped to the chat session that saved them:
-   * when `sessionId` is given only that session's plans are returned, so a
-   * freshly created session no longer surfaces plans from older sessions.
-   * 省略 sessionId 时只查询焦点会话。
-   */
-  async listPlans(sessionId?: string): Promise<PlanInfo[]> {
-    return listPlans(this.plansHost, sessionId);
-  }
-
-  async readPlan(relPath: string, sessionId?: string): Promise<string> {
-    return readPlan(this.plansHost, relPath, sessionId);
-  }
-
-  async getActivePlan(sessionId?: string): Promise<ActivePlanMeta | null> {
-    return getActivePlan(this.plansHost, sessionId);
-  }
-
   async updateTask(taskId: string, status: TaskStatus, result?: string, sessionId?: string, taskRef?: SpecTaskRef): Promise<ActivePlanMeta | null> {
     if (taskRef && (!sessionId || this.coordinator.isActive(sessionId))) throw new Error("当前会话正在执行或不可用");
     return updateTask(this.plansHost, taskId, status, result, sessionId, taskRef);
@@ -1444,19 +1410,6 @@ export class SessionOrchestrator {
     checkpointId: string;
   }> {
     return rollbackCheckpoint(this.plansHost, id, sessionId);
-  }
-
-  async approvePlan(opts?: {
-    path?: string;
-    content?: string;
-    title?: string;
-    tasks?: TaskItem[];
-  }, sessionId?: string): Promise<SessionState> {
-    return approvePlan(this.plansHost, opts, sessionId);
-  }
-
-  async clearActivePlan(sessionId?: string): Promise<SessionState> {
-    return clearActivePlan(this.plansHost, sessionId);
   }
 
   // ── Spec 工作流（Kiro 风格 spec → design → tasks）────────────

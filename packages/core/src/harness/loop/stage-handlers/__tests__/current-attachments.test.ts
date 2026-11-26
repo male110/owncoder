@@ -39,7 +39,7 @@ function makeContext(attachments: ChatAttachment[], withHistory: boolean, packed
     model: { model: "test-model" },
     budgets: contextBudgets(BUILTIN_WORKFLOW),
     tracer: { startSpan: vi.fn(), endSpan: vi.fn(), recordTokenUsage: vi.fn() },
-    memory: { setActivePlan: vi.fn() },
+    memory: { setTaskPlan: vi.fn() },
     reasoningTrace: { steps: [] },
   } as unknown as SchedulerContext;
 }

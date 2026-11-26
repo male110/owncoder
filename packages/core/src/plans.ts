@@ -1,23 +1,24 @@
 import { promises as fs } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
-import upath from "upath";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { isAbsolute, relative, resolve } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
-export { parseApprovedPlanTasks } from "./approved-plan-tasks.ts";
-
-export interface PlanInfo {
-  /** Workspace-relative path using forward slashes */
-  path: string;
-  title: string;
-  mtimeMs: number;
-  size: number;
-  /** 文件种类：执行计划可批准；文档交付物（PRD/TDD 等）仅查看。 */
-  kind: PlanKind;
-  /** 归属的聊天会话 ID；null 表示无法归属（手放文件或会话记录已丢失）。 */
-  sessionId: string | null;
-}
 
 export type TaskStatus = "pending" | "in_progress" | "partial" | "completed" | "failed" | "skipped";
+
+/**
+ * 任务失败的类别（仅用于汇总标注，不再影响调度）：
+ * - verification：仅验证/测试未通过，实现已产出；
+ * - implementation：其它失败（无法完成、被阻塞等）。
+ * 两类失败都视为依赖已满足，不阻断后继任务——失败明细经上游接力包带给下游。
+ */
+export type TaskFailureKind = "verification" | "implementation";
+
+/** 任务的终态是否满足后继任务的依赖：completed/skipped/failed（失败不阻断后继，明细随接力包下发）。 */
+export function isDependencySatisfied(task: TaskItem): boolean {
+  return task.status === "completed"
+    || task.status === "skipped"
+    || task.status === "failed";
+}
 
 /** Checkbox markers recognized in task documents. */
 const CHECKBOX_PATTERN = "[ xX\\-/]";
@@ -77,12 +78,6 @@ export function normalizeTaskCheckboxes(content: string): string {
 export function taskDocumentDigest(content: string): string {
   return createHash("sha256").update(normalizeTaskCheckboxes(content)).digest("hex");
 }
-
-/** 计划生命周期状态。旧 .active.json 无此字段时按 "approved" 处理（向后兼容）。 */
-export type PlanStatus = "pending_approval" | "approved" | "executing" | "completed";
-
-/** 计划文件种类：可批准的执行计划 vs 仅查看的文档交付物（PRD/TDD 等）。 */
-export type PlanKind = "plan" | "document";
 
 export interface TaskEvidence {
   needId: string;
@@ -168,16 +163,16 @@ export interface TaskItem {
   guidance?: string;
   status: TaskStatus;
   acceptance?: string;
-  /** 普通 Planner 声明的成果与写入范围；旧 Markdown 可能未声明写入范围。 */
+  /** 任务声明的成果与写入范围；旧 Markdown 可能未声明写入范围。 */
   planDeliverable?: string;
   planWriteFiles?: string[];
-  /** Planner 任务中必须实际执行并返回零退出码的验收命令。 */
+  /** 任务中必须实际执行并返回零退出码的验收命令。 */
   verificationCommands?: string[];
   /** 尚待后验的工作区路径；执行中的空数组表示已追踪但未改动，缺省表示未知。 */
   planChangedPaths?: string[];
   /** 路径 → 首次计划写入前的内容指纹；null 表示当时不存在，未记录则无法确认撤销结果。 */
   planChangeBaselines?: Record<string, string | null>;
-  /** 已提交的普通 Planner 结果；result 仍保留兼容的可读报告。 */
+  /** 旧版已提交的任务结果（历史数据兼容）；result 仍保留兼容的可读报告。 */
   planTaskOutcome?: {
     submittedStatus: "completed" | "failed";
     result: string;
@@ -188,6 +183,8 @@ export interface TaskItem {
   dependsOn: string[];
   /** 任务类型：implementation 产出变更，verification 验证正确性（由任务分解写入）。 */
   kind?: "implementation" | "verification";
+  /** status 为 failed 时的失败类别；缺省视为 implementation（阻断后继）。 */
+  failureKind?: TaskFailureKind;
   result?: string;
   retryCount: number;
   maxRetries: number;
@@ -212,6 +209,7 @@ export interface TaskItem {
   relevantHistory?: TaskRelevantHistory;
 }
 
+/** 会话任务执行快照元数据（Spec 任务工作流使用；沿用历史 .active.json 落盘形状）。 */
 export interface ActivePlanMeta {
   path: string;
   approvedAt: string;
@@ -219,178 +217,14 @@ export interface ActivePlanMeta {
   title?: string;
   tasks: TaskItem[];
   currentTaskId: string | null;
-  /** 计划生命周期状态。缺省视为 "approved"（旧数据兼容）。 */
-  status?: PlanStatus;
-  /** 归属的会话 ID。用于多会话场景下的计划隔离。 */
+  /** 执行生命周期状态。缺省视为 "approved"（旧数据兼容）。 */
+  status?: "pending_approval" | "approved" | "executing" | "completed";
+  /** 归属的会话 ID。用于多会话场景下的任务隔离。 */
   sessionId?: string | null;
-}
-
-export interface PlannerPlanRef {
-  sessionId: string;
-  planId: string;
-  version: number;
-  digest: string;
-  path: string;
-}
-
-export interface PlannerPlan extends PlannerPlanRef {
-  sessionId: string;
-  mode: "agent" | "spec";
-  createdAt: string;
-  status: "pending_approval" | "approved" | "revising" | "completed";
-  originalRequest?: string;
-  approval?: PlannerPlanRef;
-  completedTasks?: TaskItem[];
-}
-
-function plannerMetaPath(workspaceRoot: string, sessionId: string): string {
-  if (!sessionId) throw new Error("计划缺少会话标识");
-  return resolve(workspaceRoot, ACTIVE_DIR, `planner-${createHash("sha256").update(sessionId).digest("hex")}.json`);
-}
-
-function plannerDigest(content: string): string {
-  return createHash("sha256").update(content).digest("hex");
-}
-
-export function samePlannerPlan(a: PlannerPlanRef, b: PlannerPlanRef): boolean {
-  return !!a.sessionId && a.sessionId === b.sessionId && a.planId === b.planId && a.version === b.version && a.digest === b.digest && a.path === b.path;
-}
-
-async function withPlannerLock<T>(workspaceRoot: string, sessionId: string, operation: () => Promise<T>): Promise<T> {
-  const target = plannerMetaPath(workspaceRoot, sessionId);
-  await fs.mkdir(resolve(workspaceRoot, ACTIVE_DIR), { recursive: true });
-  const lock = `${target}.lock`;
-  try {
-    await fs.mkdir(lock);
-  } catch {
-    throw new Error("计划状态正在更新，请稍后重试；未授权执行");
-  }
-  try {
-    return await operation();
-  } finally {
-    await fs.rmdir(lock);
-  }
-}
-
-async function writePlannerMeta(workspaceRoot: string, plan: PlannerPlan): Promise<void> {
-  const target = plannerMetaPath(workspaceRoot, plan.sessionId);
-  const temp = `${target}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(temp, `${JSON.stringify(plan, null, 2)}\n`, "utf8");
-    await fs.rename(temp, target);
-    const saved = await readPlannerPlan(workspaceRoot, plan.sessionId);
-    if (!saved || JSON.stringify(saved) !== JSON.stringify(plan)) throw new Error("计划状态回读失败");
-  } finally {
-    await fs.unlink(temp).catch(() => undefined);
-  }
-}
-
-export async function readPlannerPlan(workspaceRoot: string, sessionId: string): Promise<PlannerPlan | null> {
-  let raw: string;
-  try {
-    raw = await fs.readFile(plannerMetaPath(workspaceRoot, sessionId), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
-  const plan = JSON.parse(raw) as PlannerPlan;
-  if (!plan || !/^[a-f0-9-]{36}$/.test(plan.planId) || !Number.isSafeInteger(plan.version) || plan.version < 1
-    || !/^[a-f0-9]{64}$/.test(plan.digest) || plan.sessionId !== sessionId
-    || (plan.mode !== "agent" && plan.mode !== "spec") || !plan.createdAt
-    || !["pending_approval", "approved", "revising", "completed"].includes(plan.status)
-    || plan.path !== `${sessionArtifactDir("plans", sessionId)}/${plan.planId}-v${plan.version}.md`
-    || (plan.originalRequest !== undefined && typeof plan.originalRequest !== "string")
-    || ((plan.status === "approved" || plan.status === "completed") && !plan.approval)
-    || (plan.completedTasks !== undefined && (plan.status !== "completed" || !allPlanTasksCompleted(plan.completedTasks)))
-    || (plan.approval && !samePlannerPlan(plan, plan.approval))) {
-    throw new Error("计划版本元数据无效，禁止执行");
-  }
-  return plan;
-}
-
-export async function validatePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef, approved = false, allowRevising = false): Promise<string> {
-  const current = await readPlannerPlan(workspaceRoot, sessionId);
-  if (!current || !samePlannerPlan(current, expected) || (current.status === "revising" && !allowRevising)
-    || (approved && (current.status !== "approved" || !current.approval || !samePlannerPlan(current, current.approval)))) {
-    throw new Error("计划版本或批准已失效，请查看并批准当前版本");
-  }
-  const content = await readPlanFile(workspaceRoot, current.path, sessionId);
-  if (plannerDigest(content) !== current.digest) throw new Error("计划文件内容与摘要不一致，禁止执行");
-  const latest = await readPlannerPlan(workspaceRoot, sessionId);
-  if (!latest || !samePlannerPlan(latest, current) || latest.status !== current.status
-    || (approved && (!latest.approval || !samePlannerPlan(latest, latest.approval)))) {
-    throw new Error("校验期间计划发生变化，禁止执行");
-  }
-  return content;
-}
-
-export async function revisePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef): Promise<void> {
-  await withPlannerLock(workspaceRoot, sessionId, async () => {
-    const current = await readPlannerPlan(workspaceRoot, sessionId);
-    if (!current || current.status === "completed" || !samePlannerPlan(current, expected)) throw new Error("修改请求引用了旧版或已完成的计划");
-    await writePlannerMeta(workspaceRoot, { ...current, status: "revising", approval: undefined });
-  });
-}
-
-export async function savePlannerPlan(workspaceRoot: string, sessionId: string, mode: "agent" | "spec", content: string, expected?: PlannerPlanRef, originalRequest?: string, supersede?: PlannerPlan): Promise<PlannerPlan> {
-  return withPlannerLock(workspaceRoot, sessionId, async () => {
-    const latest = await readPlannerPlan(workspaceRoot, sessionId);
-    if (expected) {
-      if (supersede || !latest || !samePlannerPlan(latest, expected) || latest.status === "completed") throw new Error("保存时计划版本已变化");
-    } else if (supersede) {
-      if (!latest || !samePlannerPlan(latest, supersede) || latest.status !== supersede.status) throw new Error("保存时计划版本或审批状态已变化");
-    } else if (latest && latest.status !== "completed") {
-      throw new Error("保存时计划版本已变化");
-    }
-    const current = expected ? latest : null;
-    if (!content.trim()) throw new Error("不能保存空计划");
-    const planId = current?.planId ?? randomUUID();
-    const version = (current?.version ?? 0) + 1;
-    const body = `${content.trim()}\n`;
-    const path = await writePlanFile(workspaceRoot, body, { filename: `${planId}-v${version}.md`, sessionId });
-    const request = current?.originalRequest ?? originalRequest;
-    const plan: PlannerPlan = {
-      planId, version, path, sessionId, mode, digest: plannerDigest(body), createdAt: new Date().toISOString(), status: "pending_approval",
-      ...(request !== undefined ? { originalRequest: request } : {}),
-    };
-    if (await readPlanFile(workspaceRoot, path, sessionId) !== body) throw new Error("计划文件回读失败");
-    await writePlannerMeta(workspaceRoot, plan);
-    await validatePlannerPlan(workspaceRoot, sessionId, plan);
-    return plan;
-  });
-}
-
-export async function approvePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef): Promise<string> {
-  return withPlannerLock(workspaceRoot, sessionId, async () => {
-    const content = await validatePlannerPlan(workspaceRoot, sessionId, expected);
-    const current = (await readPlannerPlan(workspaceRoot, sessionId))!;
-    if (current.status === "completed") throw new Error("已完成的计划不能再次批准");
-    // 方案是自由格式文本：可执行性只看正文非空，不再按任务结构判定。
-    if (current.mode === "agent" && !content.trim()) throw new Error("计划没有可执行内容，请重新生成");
-    await writePlannerMeta(workspaceRoot, { ...current, status: "approved", approval: { sessionId, planId: current.planId, version: current.version, path: current.path, digest: current.digest } });
-    await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
-    return content;
-  });
-}
-
-export async function completePlannerPlan(workspaceRoot: string, sessionId: string, expected: PlannerPlanRef, tasks: TaskItem[]): Promise<void> {
-  if (!allPlanTasksCompleted(tasks)) throw new Error("计划仍有未成功的任务，无法归档");
-  const completedTasks = structuredClone(tasks);
-  await withPlannerLock(workspaceRoot, sessionId, async () => {
-    const current = await readPlannerPlan(workspaceRoot, sessionId);
-    if (!current || !samePlannerPlan(current, expected)) throw new Error("完成状态引用了旧版计划");
-    if (current.status === "completed") return;
-    await validatePlannerPlan(workspaceRoot, sessionId, expected, true);
-    if (current.mode === "agent") for (const task of completedTasks) clearPlanChangeTracking(task);
-    await writePlannerMeta(workspaceRoot, { ...current, status: "completed", completedTasks });
-  });
 }
 
 const PLANS_DIR = ".owncoder/plans";
 
-export function isPlannerPlanPath(path: string): boolean {
-  return /^\.owncoder\/plans\/sessions\/[a-f0-9]{64}\/[a-f0-9-]{36}-v[1-9]\d*\.md$/.test(path);
-}
 /** 会话标识摘要作为稳定目录名，避免路径穿越和命名歧义。 */
 export function sessionArtifactDir(kind: "plans" | "specs", sessionId: string): string {
   if (!sessionId?.trim()) throw new Error("文档缺少会话标识");
@@ -411,101 +245,10 @@ export function plansDirAbs(workspaceRoot: string): string {
   return resolve(workspaceRoot, PLANS_DIR);
 }
 
-/** 按路径前缀识别 `.owncoder/plans/` 与 `.owncoder/specs/` 下的路径。
- * 此处不区分文档种类或元数据文件；写入限制由调用方另行校验。 */
-export function isPlanPath(relPath: string): boolean {
-  const norm = relPath.split(/[/\\]/).join("/").replace(/^\.\//, "");
-  return (
-    norm === PLANS_DIR ||
-    norm.startsWith(`${PLANS_DIR}/`) ||
-    norm.startsWith(".owncoder/plans/") ||
-    norm.startsWith(".owncoder/specs/")
-  );
-}
-
-export function assertPlanPath(relPath: string): void {
-  if (!isPlanPath(relPath)) {
-    throw new Error(`Plan writes only allowed under ${PLANS_DIR}/ (got ${relPath})`);
-  }
-  const base = relPath.split(/[/\\]/).pop() ?? "";
-  if (base === ".active.json" || base === ".index.json") {
-    throw new Error("Cannot overwrite plan metadata files via tools");
-  }
-}
-
 export async function ensurePlansDir(workspaceRoot: string): Promise<string> {
   const dir = plansDirAbs(workspaceRoot);
   await fs.mkdir(dir, { recursive: true });
   return dir;
-}
-
-export function suggestPlanFilename(title?: string): string {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const slug = (title ?? "plan")
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff]+/gi, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 40);
-  return `${stamp}-${slug || "plan"}.md`;
-}
-
-export async function writePlanFile(
-  workspaceRoot: string,
-  content: string,
-  opts?: { filename?: string; title?: string; sessionId?: string | null },
-): Promise<string> {
-  const sessionId = opts?.sessionId;
-  if (!sessionId) throw new Error("计划缺少会话标识");
-  const dir = sessionArtifactDir("plans", sessionId);
-  await fs.mkdir(resolve(workspaceRoot, dir), { recursive: true });
-  let name = opts?.filename?.trim() || suggestPlanFilename(opts?.title);
-  name = upath.basename(name);
-  if (!name.endsWith(".md")) name += ".md";
-  if (name.startsWith(".")) throw new Error("invalid plan filename");
-  const rel = `${dir}/${name}`;
-  const abs = resolve(workspaceRoot, rel);
-  // safety: must stay in plans dir
-  if (!isPlanPath(rel)) throw new Error("invalid plan path");
-  const body = content.trim().startsWith("#")
-    ? content
-    : `# ${opts?.title ?? name.replace(/\.md$/, "")}\n\n${content}`;
-  await fs.writeFile(abs, body.endsWith("\n") ? body : `${body}\n`, "utf8");
-  await fs.writeFile(`${abs}.owner.json`, JSON.stringify({ sessionId }), "utf8");
-  return rel.split(/[/\\]/).join("/");
-}
-
-export async function listPlans(workspaceRoot: string, sessionId?: string): Promise<PlanInfo[]> {
-  if (!sessionId) return [];
-  const dir = resolve(workspaceRoot, sessionArtifactDir("plans", sessionId));
-  let entries;
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const mdFiles = entries.filter(
-    (ent) => ent.isFile() && ent.name.endsWith(".md") && !ent.name.startsWith("."),
-  );
-
-  const out: PlanInfo[] = [];
-  for (const ent of mdFiles) {
-    const abs = join(dir, ent.name);
-    const st = await fs.stat(abs);
-    const rel = `${sessionArtifactDir("plans", sessionId)}/${ent.name}`;
-    const text = await readPlanFile(workspaceRoot, rel, sessionId).catch(() => null);
-    if (text === null) continue;
-    const title = extractTitle(text, ent.name);
-    out.push({
-      path: rel,
-      title,
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-      kind: classifyPlanKind(ent.name, title),
-      sessionId,
-    });
-  }
-  out.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return out;
 }
 
 export async function readPlanFile(workspaceRoot: string, relPath: string, sessionId?: string): Promise<string> {
@@ -534,26 +277,10 @@ async function ensureActiveDir(workspaceRoot: string): Promise<void> {
   await fs.mkdir(resolve(workspaceRoot, ACTIVE_DIR), { recursive: true });
 }
 
+/** 清单是否全部成功收尾：failed 虽放行依赖，但不算完成（收尾时仍需给出失败警告汇总）。 */
 export function allPlanTasksCompleted(tasks: TaskItem[]): boolean {
   return Array.isArray(tasks) && tasks.length > 0
-    && tasks.every((task) => task?.status === "completed" || task?.status === "skipped");
-}
-
-/**
- * 已批准但尚未开始执行的快照：清单全为 pending 且没有任何执行报告。
- * approvePlan 写入的单条目占位清单即为此形态；它不代表真实执行进度，
- * 执行前应由任务分解阶段把方案全文拆成可执行任务。
- */
-export function isUntouchedPlanSnapshot(meta: Pick<ActivePlanMeta, "status" | "tasks">): boolean {
-  return meta.status === "approved" && meta.tasks.length > 0
-    && meta.tasks.every((task) => task.status === "pending" && !task.result);
-}
-
-export function isActivePlanCompleted(meta: ActivePlanMeta): boolean {
-  if (!allPlanTasksCompleted(meta.tasks)) return false;
-  // 旧版只写子任务快照。至少要有一项执行报告，避免把刚批准的预勾选清单误认作已执行。
-  return meta.status === "completed" || (!isPlannerPlanPath(meta.path) && meta.status === "approved" && meta.tasks.some((task) =>
-    task.status === "completed" && task.result?.trim()));
+    && tasks.every((task) => !!task && (task.status === "completed" || task.status === "skipped"));
 }
 
 export async function readActiveMeta(workspaceRoot: string, sessionId?: string): Promise<ActivePlanMeta | null> {
@@ -562,17 +289,8 @@ export async function readActiveMeta(workspaceRoot: string, sessionId?: string):
     const raw = await fs.readFile(path, "utf8");
     const meta = JSON.parse(raw) as Partial<ActivePlanMeta>;
     if (!sessionId || meta.sessionId !== sessionId || !meta?.path) return null;
-    const body = await readPlanFile(workspaceRoot, meta.path, sessionId);
-    const active = normalizeActiveMeta(meta);
-    // 归档先于活动清单回写提交。中止或崩溃夹在两次落盘之间时，以同版本归档为准。
-    if (isPlannerPlanPath(active.path) && active.status !== "completed") {
-      const archived = await readPlannerPlan(workspaceRoot, sessionId);
-      if (archived?.status === "completed" && archived.path === active.path && archived.completedTasks
-        && archived.digest === plannerDigest(body)) {
-        return { ...active, status: "completed", currentTaskId: null, tasks: normalizeTasks(archived.completedTasks) };
-      }
-    }
-    return active;
+    await readPlanFile(workspaceRoot, meta.path, sessionId);
+    return normalizeActiveMeta(meta);
   } catch {
     // 无归属的旧全局数据安全失败，不自动认领。
     return null;
@@ -623,11 +341,6 @@ function foldExecutionGuidance(t: {
     parts.push(legacy);
   }
   return parts.filter(Boolean).join("\n");
-}
-
-export function clearPlanChangeTracking(task: TaskItem): void {
-  delete task.planChangedPaths;
-  delete task.planChangeBaselines;
 }
 
 function isPlanChangedPath(path: unknown): path is string {
@@ -699,6 +412,8 @@ function normalizeTask(t: Partial<TaskItem>): Omit<TaskItem, "id"> & { id?: stri
       ? { planChangeBaselines: Object.fromEntries(Object.entries(t.planChangeBaselines).filter(([path, hash]) =>
         isPlanChangedPath(path) && t.planChangedPaths!.includes(path) && (hash === null || (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))))) } : {}),
     dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d) => typeof d === "string") : [],
+    ...(t.kind === "implementation" || t.kind === "verification" ? { kind: t.kind } : {}),
+    ...(t.failureKind === "verification" || t.failureKind === "implementation" ? { failureKind: t.failureKind } : {}),
     result: typeof t.result === "string" ? t.result : undefined,
     ...(planTaskOutcome ? { planTaskOutcome } : {}),
     retryCount: typeof t.retryCount === "number" ? t.retryCount : 0,
@@ -741,7 +456,7 @@ function parseLegacyPlanSteps(content: string): TaskItem[] {
     .slice(steps.position!.end.line, end ? end.position!.start.line - 1 : undefined).join("\n"), false);
 }
 
-/** 从 Kiro 风格 tasks.md / 旧 Markdown 计划中提取任务清单（Spec 与历史文档专用，Planner 自由格式方案不走此路径）。 */
+/** 从 Kiro 风格 tasks.md / 旧 Markdown 计划中提取任务清单（Spec 与历史文档专用）。 */
 export function parseTasksFromMarkdown(content: string, specDocument = false): TaskItem[] {
   const tasks = specDocument ? parseStructuredTasks(content, true) : parseLegacyPlanSteps(content);
   if (!specDocument && tasks.length === 0) {
@@ -899,53 +614,13 @@ export function extractTitle(content: string, fallback: string): string {
   return fallback.replace(/\.md$/, "").trim().slice(0, 80);
 }
 
-const DOC_FILE_PREFIX_RE =
-  /^(PRD|TDD|BRD|HLD|LLD|SRS|PRODUCT_DOC|TECH_DOC|DESIGN_DOC|SPEC_DOC|PRODUCT-DOC|TECH-DOC)([._\-]|$)/i;
-const DOC_TITLE_KEYWORD_RE =
-  /(需求文档|产品文档|技术文档|设计文档|方案文档|产品需求文档|技术设计文档)/i;
-const DOC_TITLE_PREFIX_RE = /^(PRD|TDD|BRD|HLD|LLD|SRS)\b/i;
-
-/**
- * 启发式判断 `.owncoder/plans/` 下一个 .md 是"执行计划"还是"文档交付物"。
- * 保守策略：仅当文件名/标题明确匹配文档模式才判 document，其余默认 plan（可批准），
- * 避免把执行计划误判为文档导致用户无法批准。
- */
-export function classifyPlanKind(filename: string, title: string): PlanKind {
-  const base = filename.split(/[/\\]/).pop() ?? filename;
-  if (DOC_FILE_PREFIX_RE.test(base)) return "document";
-  const t = title.trim();
-  if (DOC_TITLE_KEYWORD_RE.test(t)) return "document";
-  if (DOC_TITLE_PREFIX_RE.test(t)) return "document";
-  return "plan";
-}
-
-/** Heuristic file paths mentioned in a plan (for writable-set hint). */
-export function extractPathsFromPlan(content: string): string[] {
-  const found = new Set<string>();
-  const re =
-    /(?:^|[\s`'"(])((?:[\w.-]+\/)+[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|md|json|toml|yml|yaml|css|html|vue|svelte))/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content))) {
-    const p = upath.normalize(m[1]!);
-    if (!p.startsWith(".owncoder/index")) found.add(p);
-    if (found.size >= 40) break;
-  }
-  return [...found];
-}
-
-/** Truncate plan text for context bucket (~4% of a soft window). */
-export function truncatePlanForContext(content: string, maxChars = 2500): string {
-  if (content.length <= maxChars) return content;
-  return `${content.slice(0, maxChars)}\n…[plan truncated for context]`;
-}
-
-/** Pick the next task whose dependencies are all done/skipped. */
+/** Pick the next task whose dependencies are all terminal (completed/skipped/failed — failures don't block). */
 export function selectNextPendingTask(tasks: TaskItem[]): TaskItem | null {
   for (const t of tasks) {
     if (t.status !== "pending") continue;
     const ready = t.dependsOn.every((dep) => {
       const d = tasks.find((x) => x.id === dep);
-      return d && (d.status === "completed" || d.status === "skipped");
+      return d ? isDependencySatisfied(d) : false;
     });
     if (ready) return t;
   }

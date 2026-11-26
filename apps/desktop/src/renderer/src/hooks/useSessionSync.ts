@@ -141,7 +141,6 @@ export function useSessionSync() {
     // Refreshers (used by chat hook after a turn)
     refreshGit: refreshers.refreshGit,
     refreshChanges: refreshers.refreshChanges,
-    refreshPlans: refreshers.refreshPlans,
     refreshSpecs: refreshers.refreshSpecs,
     refreshActivePlan: refreshers.refreshActivePlan,
     refreshSessions: refreshers.refreshSessions,

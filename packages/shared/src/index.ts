@@ -21,8 +21,6 @@ export const ErrorCode = {
 
   // Session / plan
   SESSION_NO_MESSAGE:     "SESSION_NO_MESSAGE",
-  PLAN_NOT_FOUND:         "PLAN_NOT_FOUND",
-  PLAN_ALREADY_APPROVED:  "PLAN_ALREADY_APPROVED",
 
   // LLM / agent
   LLM_CONTEXT_OVERFLOW:   "LLM_CONTEXT_OVERFLOW",

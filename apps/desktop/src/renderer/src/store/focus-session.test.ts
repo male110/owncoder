@@ -9,10 +9,6 @@ describe("focus session sync", () => {
       activeSessionId: null,
       activePlanMeta: null,
       activePlanMetaBySession: {},
-      activePlanPath: null,
-      activePlanPathBySession: {},
-      plans: [],
-      plansBySession: {},
       workspace: { root: "E:/proj", name: "proj" },
       activeSessionIdByProject: {},
     });

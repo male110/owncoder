@@ -6,7 +6,7 @@ import { chatCompletion } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW, type ModelRef } from "@owncoder/settings";
 import { beginTurn, closeConversationStore, loadTurn } from "./conversation-store.ts";
 import { runAgentLoop, type AgentLoopOpts } from "./harness/loop.ts";
-import { readActiveMeta, savePlannerPlan, writeActiveMeta, type ActivePlanMeta, type TaskItem } from "./plans.ts";
+import type { TaskItem } from "./plans.ts";
 import { PROJECT_INFORMATION_FILE } from "./project-information.ts";
 import { createSessionRuntime } from "./session-runtime.ts";
 import { keepAllChanges, keepChange, undoChange, type PlansHost } from "./session-plans.ts";
@@ -28,9 +28,8 @@ afterEach(async () => {
 });
 
 /** 与 spec-task-turns.test.ts 同款的最小 AgentTurnContext（无 taskRef）。 */
-async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: (options: AgentLoopOpts) => Promise<void>, activePlanPath?: string, text = "写一个长文件") {
+async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: (options: AgentLoopOpts) => Promise<void>, text = "写一个长文件") {
   const runtime = createSessionRuntime(sid, "agent");
-  if (activePlanPath) runtime.activePlanPath = activePlanPath;
   const turnId = "turn-abort-1";
   const user = { role: "user" as const, content: text, turnId };
   await beginTurn(root, sid, user, turnId);
@@ -68,68 +67,14 @@ async function runTurn(abort: "before" | "during" | false, inspectLoopOptions?: 
   return runtime;
 }
 
-it.each(["executing", "completed"] as const)("任务回写只接受本轮采用的仍活动计划：%s", async (status) => {
-  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
-  const oldTask: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2,
-    status: status === "completed" ? "completed" : "in_progress" };
-  const meta: ActivePlanMeta = { path: saved.path, sessionId: sid, approvedAt: saved.createdAt, status,
-    tasks: [oldTask], currentTaskId: status === "completed" ? null : oldTask.id };
-  await writeActiveMeta(root, meta, sid);
-
-  // 刚批准、全 pending 的占位清单不再预采用（交给任务分解）；这里种子带进度的快照覆盖续跑路径。
-  await runTurn(false, async ({ activePlan, activeTasks, onTaskUpdate }) => {
-    expect(activePlan?.path).toBe(status === "executing" ? saved.path : undefined);
-    expect(activeTasks?.[0]?.id).toBe(status === "executing" ? oldTask.id : undefined);
-    const unrelated = [{ ...oldTask, id: "billing", status: "completed" as const }];
-    await onTaskUpdate!(unrelated, null);
-    await onTaskUpdate!(unrelated, null, `${saved.path}-other`);
-    if (status === "completed") await onTaskUpdate!(unrelated, null, saved.path);
-    expect(await readActiveMeta(root, sid)).toMatchObject(meta);
-
-    if (status === "executing") {
-      const mutable: TaskItem[] = [{ ...oldTask, status: "in_progress" }];
-      const writing = onTaskUpdate!(mutable, oldTask.id, saved.path);
-      mutable[0]!.status = "failed";
-      await writing;
-      expect(await readActiveMeta(root, sid)).toMatchObject({ status: "executing", tasks: [{ id: oldTask.id, status: "in_progress" }] });
-    }
-  }, saved.path, "开始执行");
-});
-
-it("独立任务不读取或回写旧活动计划，即使旧快照已丢失", async () => {
-  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
-  await runTurn(false, async ({ activePlan, activeTasks, taskRunState, onTaskUpdate }) => {
-    expect(activePlan).toBeNull();
+it("独立回合不预采用任务清单，task_update 仍按快照下发给界面", async () => {
+  const task: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2, status: "in_progress" };
+  await runTurn(false, async ({ activeTasks, taskRunState, onTaskUpdate }) => {
     expect(activeTasks).toBeUndefined();
     expect(taskRunState).toBeNull();
-    await onTaskUpdate!([], null, saved.path);
-    expect(await readActiveMeta(root, sid)).toBeNull();
-  }, saved.path, "忽略旧计划，直接修复账单解析");
+    await onTaskUpdate!([task], task.id);
+  }, "直接修复账单解析");
   expect(runAgentLoop).toHaveBeenCalledTimes(1);
-});
-
-it.each(["completed", "failed"] as const)("归档前按同一路径复核磁盘任务快照：%s", async (status) => {
-  const saved = await savePlannerPlan(root, sid, "agent", "# 导出计划\n1. 实现导出");
-  const task: TaskItem = { id: "export", executionGuidance: "实现导出", dependsOn: [], retryCount: 0, maxRetries: 2, status: "pending" };
-  await writeActiveMeta(root, { path: saved.path, sessionId: sid, approvedAt: saved.createdAt, status: "approved", tasks: [task], currentTaskId: task.id }, sid);
-  const runtime = createSessionRuntime(sid, "agent");
-  runtime.activePlanPath = saved.path;
-  const turnId = "turn-plan-completion";
-  const user = { role: "user" as const, content: "开始执行", turnId };
-  await beginTurn(root, sid, user, turnId);
-  const ctx = {
-    sessionId: sid, text: user.content, turnId, runtime, workspaceRoot: root, workflow: BUILTIN_WORKFLOW,
-    checkpointEnabled: false, attachments: [], abortController: new AbortController(),
-    enqueueActivePlanUpdate: <T>(work: () => Promise<T>) => work(),
-  } as unknown as AgentTurnContext;
-  vi.mocked(runAgentLoop).mockImplementationOnce(async ({ onTaskUpdate }) => {
-    await onTaskUpdate!([{ ...task, status }], null, saved.path);
-    return { history: [user], assistantText: "本轮结束", completedPlanPath: saved.path };
-  });
-  if (status === "completed") await executeAgentTurn(ctx);
-  else await expect(executeAgentTurn(ctx)).rejects.toThrow("活动计划任务未全部成功");
-  expect(await readActiveMeta(root, sid)).toMatchObject({ path: saved.path,
-    status: status === "completed" ? "completed" : "executing", tasks: [{ id: task.id, status }], currentTaskId: null });
 });
 
 it("将本轮工作区绑定的惰性资料快照传入代理循环", async () => {

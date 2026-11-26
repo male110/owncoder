@@ -31,7 +31,6 @@ import { AgentSidebar } from "./components/AgentSidebar";
 import { SessionChatPanel } from "./components/SessionChatPanel";
 import { Composer } from "./components/Composer";
 import { ChangesBar } from "./components/ChangesBar";
-import { PlanActionsContext } from "./components/chat-log/AssistantBubble";
 import { TerminalDock } from "./components/TerminalDock";
 import { CommandPalette } from "./components/CommandPalette";
 import { EditorPane } from "./components/EditorPane";
@@ -58,7 +57,7 @@ export function App() {
     workspace, projects, sessions, sessionsByProject, activeSessionId, sessionTitle,
     expanded, mode, draftMode, creatingDraftSession, loadingModeSessionId, pendingMode,
     modelLabel, availableModels, providers, llmConfigured,
-    activePlanPathBySession, activePlanMetaBySession, plansBySession,
+    activePlanMetaBySession,
     gitStatus, changesBySession, thinkingEffort,
     separateStageModels, reactModelId, reactProviderId, reactThinkingEffort,
   } = useSessionStore();
@@ -69,11 +68,6 @@ export function App() {
   // Derive changes for the active session (session-scoped isolation)
   const changes = changesBySession[activeSessionId ?? ""] ?? [];
 
-  // 只读当前会话自己的计划缓存。禁止回退到全局字段：
-  // 那些字段可能仍是上一个会话的任务/已批准路径，切过去会把别人的计划当成当前会话的。
-  const sessionPlans = activeSessionId
-    ? (plansBySession[activeSessionId] ?? []).filter((plan) => plan.sessionId === activeSessionId)
-    : [];
   const historyLength = useChatStore((s) => s.history.length);
   const sending = useChatStore((s) => s.sending);
   const terminal = useChatStore((s) => s.terminal);
@@ -89,14 +83,6 @@ export function App() {
   } = useUiStore();
 
   // ── Layout refs ─────────────────────────────────────────────────────────────
-
-  /** 共享的 per-plan 批准飞行锁：key = sessionId → 正在批准中的 planPath 集合。
-   *  PlanCard 与应用层批准入口共用，避免同一计划被并发重复批准。 */
-  const [approvingPlanPathsBySession, setApprovingPlanPathsBySession] = useState<Record<string, Set<string>>>({});
-  const approvingPlanLocks = useRef(new Set<string>());
-
-  /** 空集合常量：无批准飞行锁时复用同一引用，避免 PlanActionsContext value 每次重建。 */
-  const EMPTY_PLAN_PATH_SET = useRef<Set<string>>(new Set()).current;
 
   /** 危险 bash 自动批准开关（settings modes.agent.autoApproveBash）。
    *  本地镜像：挂载时与设置面板保存后从 settings 刷新，变更后 debounce 自动保存，
@@ -155,7 +141,7 @@ export function App() {
 
   // ── Hooks ────────────────────────────────────────────────────────────────────
   const {
-    refreshChanges, refreshGit, refreshPlans, refreshActivePlan, refreshSpecs,
+    refreshChanges, refreshGit, refreshActivePlan, refreshSpecs,
     refreshSessions, applySessionState, applyOpened,
     onAddProject, onSelectProject, onRemoveProject, onMoveProject, onToggleExpand,
     onNewSession, onSwitchSession, onDeleteSession, onPinSession, onRenameSession,
@@ -166,7 +152,7 @@ export function App() {
 
   const {
     onSend, onRegenerate, onCancel,
-    onApprovePlan, onExecutePlan, onUpdateTask, onExecuteSpecTasks,
+    onUpdateTask, onExecuteSpecTasks,
     onRollback, onKeepAll, onKeepFile, onUndoFile,
     onSelectModel, onMode, onSelectThinkingEffort, onSelectReactThinkingEffort, sendQueued,
   } = useChatActions({
@@ -174,36 +160,12 @@ export function App() {
     refreshChanges,
     refreshGit,
     refreshSessions,
-    refreshPlans,
     refreshSpecs,
     refreshActivePlan,
     pendingNewSessionRef,
     createPendingSession,
     onNewSession,
   });
-
-  /** 批准计划包装：进入时登记 per-plan 飞行锁，结束后清除。
-   *  与 PlanCard 共享同一把锁，杜绝双入口并发批准。 */
-  const handleApprovePlan = useCallback(async (path: string, sid = useSessionStore.getState().activeSessionId) => {
-    if (!sid || sid !== useSessionStore.getState().activeSessionId) throw new Error("请切换至计划所属会话");
-    if (useSessionStore.getState().activePlanPathBySession[sid] === path) throw new Error("计划已批准");
-    const key = JSON.stringify([sid, path]);
-    if (approvingPlanLocks.current.has(key)) throw new Error("计划正在批准");
-    approvingPlanLocks.current.add(key);
-    setApprovingPlanPathsBySession((prev) => ({
-      ...prev, [sid]: new Set([...(prev[sid] ?? []), path]),
-    }));
-    try {
-      await onApprovePlan(path);
-    } finally {
-      approvingPlanLocks.current.delete(key);
-      setApprovingPlanPathsBySession((prev) => {
-        const next = new Set(prev[sid] ?? []);
-        next.delete(path);
-        return { ...prev, [sid]: next };
-      });
-    }
-  }, [onApprovePlan]);
 
   // pending 新会话时即使 activeSessionId 尚未清空，也必须读写 PENDING 键，
   // 与 onSend / resolveComposerDraftText 保持一致，否则会出现「有字点发送无反应」。
@@ -268,27 +230,16 @@ export function App() {
     if (artifactSession.current === activeSessionId) return;
     artifactSession.current = activeSessionId;
     for (const path of editorTabs) {
-      if (/[\\/]\.owncoder[\\/](plans|specs)[\\/]/i.test(`/${path}`)) handleCloseEditorTab(path);
+      if (/[\\/]\.owncoder[\\/]specs[\\/]/i.test(`/${path}`)) handleCloseEditorTab(path);
     }
   }, [activeSessionId, editorTabs, handleCloseEditorTab]);
 
-  /** 文档引用先确认当前会话归属，再允许打开编辑器缓存。 */
   const openEditorFile = useCallback((path: string, line?: number, column?: number) => {
-    const open = () => {
-      setEditorPath(path);
-      if (line !== undefined) {
-        setEditorLocation((current) => ({ path, line, column, requestId: (current?.requestId ?? 0) + 1 }));
-      }
-    };
-    if (/[\\/]\.owncoder[\\/](plans|specs)[\\/]/i.test(`/${path}`)) {
-      const sid = activeSessionId;
-      void window.owncoder.readPlan(path, sid ?? undefined).then(() => {
-        if (sid === useSessionStore.getState().activeSessionId) open();
-      }, () => {});
-    } else {
-      open();
+    setEditorPath(path);
+    if (line !== undefined) {
+      setEditorLocation((current) => ({ path, line, column, requestId: (current?.requestId ?? 0) + 1 }));
     }
-  }, [activeSessionId, setEditorPath]);
+  }, [setEditorPath]);
 
   const fileNameOf = useCallback((path: string) => {
     const parts = path.replace(/\\/g, "/").split("/");
@@ -420,26 +371,12 @@ export function App() {
   const handleSelectProject = useCallback((root: string) => onSelectProject(root), [onSelectProject]);
   const handleAddProject = useCallback(() => { void onAddProject(); }, [onAddProject]);
 
-  /** 编辑器当前打开的计划文件（若打开的是本会话的计划）。批准入口展示在文件页内，
-   *  与 ZCode plan_approval 的「内容 + 动作区」布局一致。 */
-  const editorPlan = editorPath ? sessionPlans.find((plan) => plan.path === editorPath) : undefined;
-  const editorPlanApproved = Boolean(editorPlan && editorPath && activePlanPathBySession[activeSessionId ?? ""] === editorPath);
-  const editorPlanApproving = Boolean(
-    editorPlan && editorPath && activeSessionId && approvingPlanPathsBySession[activeSessionId]?.has(editorPath),
-  );
-
   // ── Chat panel ────────────────────────────────────────────────────────────────
   const chatPanel = (
     <>
       {!showBlank && panelSessions.map((sid) => (
-        <PlanActionsContext.Provider key={sid} value={{
-          plans: sid === activeSessionId ? sessionPlans : (plansBySession[sid] ?? []),
-          activePlanPath: activePlanPathBySession[sid] ?? null,
-          busy: busy || sending || sid !== activeSessionId,
-          onApprovePlan: (path) => { if (sid === useSessionStore.getState().activeSessionId) void handleApprovePlan(path).catch(() => {}); },
-          approvingPlanPaths: approvingPlanPathsBySession[sid] ?? EMPTY_PLAN_PATH_SET,
-        }}>
         <SessionChatPanel
+          key={sid}
           sessionId={sid}
           isActive={sid === activeSessionId}
           llmConfigured={llmConfigured}
@@ -449,7 +386,6 @@ export function App() {
           onOpenSettings={openSettings}
           onSendQueuedMessage={(index) => void sendQueued(sid, index)}
         />
-        </PlanActionsContext.Provider>
       ))}
 
       {!showBlank && (
@@ -684,29 +620,6 @@ export function App() {
                     style={{ display: active ? "flex" : "none" }}
                     aria-hidden={!active}
                   >
-                    {active && editorPlan ? (
-                      /* 批准入口悬浮在计划正文上方（对齐 ZCode plan_approval 卡片式动作层）。 */
-                      <div className="editor-plan-float">
-                        {editorPlan.kind === "document" ? (
-                          <span className="editor-plan-float-note">{t("文档交付物 · 无需批准（如需执行请生成实施计划）")}</span>
-                        ) : editorPlanApproved ? (
-                          <span className="editor-plan-float-note">{t("已批准")}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="plan-approve-cta"
-                            disabled={busy || sending || editorPlanApproving}
-                            onClick={() => {
-                              if (editorPath && activeSessionId) {
-                                void handleApprovePlan(editorPath, activeSessionId).catch(() => {});
-                              }
-                            }}
-                          >
-                            {editorPlanApproving ? t("批准中…") : t("批准此计划并自动执行")}
-                          </button>
-                        )}
-                      </div>
-                    ) : null}
                     <EditorPane
                       path={tabPath}
                       active={active}
@@ -728,7 +641,6 @@ export function App() {
                       activePlanMeta={activePlanMetaBySession[activeSessionId ?? ""] as import("../../preload/index").ActivePlanMetaDto | undefined}
                       taskBusy={busy || sending}
                       sessionId={activeSessionId ?? undefined}
-                      onExecutePlan={() => activeSessionId && onExecutePlan(activeSessionId)}
                       onExecuteSpecTasks={activeSessionId ? (document, taskId) => void onExecuteSpecTasks(activeSessionId, document, taskId) : undefined}
                       onUpdateTask={(taskId, status, document) => activeSessionId && void onUpdateTask(taskId, status, activeSessionId, document)}
                     />

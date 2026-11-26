@@ -9,7 +9,6 @@ import {
 } from "./task-decompose-prompt.js";
 
 export const PipelineNodeTypeSchema = z.enum([
-  "agent_planner",
   "start",
   "context_gather",
   "history_compact", // deprecated: no-op under 方案A, handler removed; kept so old saved pipelines degrade gracefully
@@ -17,9 +16,9 @@ export const PipelineNodeTypeSchema = z.enum([
   "agent_intent_router",
   "task_decompose",
   "explore_tools",
-  "draft_plan",
-  "save_plan",
-  "load_anchors",
+  "draft_plan", // deprecated: plan workflow removed; kept so pipeline-migrator can migrate old saved pipelines
+  "save_plan", // deprecated: plan workflow removed; kept so pipeline-migrator can migrate old saved pipelines
+  "load_anchors", // deprecated: plan workflow removed; kept so pipeline-migrator can migrate old saved pipelines
   "execute_tools",
   "verify",
   "post_verify",
@@ -53,9 +52,6 @@ export const NODE_TYPE_REGISTRY: ReadonlyArray<NodeTypeDescriptor> = [
   { type: "agent_intent_router", label: "Agent 意图识别", positionConstraints: { deletable: true, repeatable: false, slot: "pre-model" } },
   { type: "task_decompose", label: "理解与任务分解", fixed: true, positionConstraints: { deletable: false, repeatable: false, slot: "pre-model" } },
   { type: "explore_tools", label: "调用模型", positionConstraints: { deletable: true, repeatable: true, slot: "mid" } },
-  { type: "draft_plan", label: "计划提示词", positionConstraints: { deletable: true, repeatable: false } },
-  { type: "save_plan", label: "保存计划", positionConstraints: { deletable: true, repeatable: false } },
-  { type: "load_anchors", label: "活动计划/TODO", positionConstraints: { deletable: true, repeatable: false } },
   { type: "execute_tools", label: "调用模型", positionConstraints: { deletable: false, repeatable: false, slot: "mid" } },
   { type: "verify", label: "检验", positionConstraints: { deletable: true, repeatable: true, slot: "post-model" } },
   { type: "post_verify", label: "执行验证", positionConstraints: { deletable: true, repeatable: false, slot: "post-model" } },
@@ -193,8 +189,8 @@ export const REACT_STEP_METAS: ReactStepMeta[] = [
     labelZh: "Git 自动快照",
     description: "Checkpoint before file-modifying tools execute.",
     descriptionZh: "文件修改工具执行前做检查点。",
-    conditional: "has file-modifying tool & not Plan",
-    conditionalZh: "含文件修改工具且非 Plan 模式",
+    conditional: "has file-modifying tool",
+    conditionalZh: "含文件修改工具",
   },
   {
     id: "tool_exec",
@@ -213,7 +209,7 @@ export const REACT_STEP_METAS: ReactStepMeta[] = [
     description: "Stop after writing PRD/TDD etc., wait for user confirmation.",
     descriptionZh: "写入 PRD/TDD 等后停止，等待确认。",
     conditional: "Spec mode",
-    conditionalZh: "Plan 模式",
+    conditionalZh: "Spec 模式",
   },
   {
     id: "auto_fix",
@@ -221,8 +217,8 @@ export const REACT_STEP_METAS: ReactStepMeta[] = [
     labelZh: "自动修复",
     description: "Type-check after file modifications; auto-correct errors.",
     descriptionZh: "文件修改后 type-check 并自动纠错。",
-    conditional: "has file modifications & not Plan",
-    conditionalZh: "有文件修改且非 Plan 模式",
+    conditional: "has file modifications",
+    conditionalZh: "有文件修改",
     paramFields: [
       { key: "maxAttempts", label: "修复次数", type: "number", min: 0, max: 10 },
     ],
@@ -308,7 +304,7 @@ export const PipelineNodeParamsSchema = z
     injectMentions: z.boolean().optional(),
     /** @deprecated Dependencies are no longer injected; use the `project_deps` tool on demand. */
     injectDeps: z.boolean().optional(),
-    /** Agent: inject ACTIVE PLAN / TODO before the model call. */
+    /** Agent: inject ACTIVE TODO before the model call. */
     injectAnchors: z.boolean().optional(),
     /** Spec: allow spec write tools during the model+tools loop. */
     allowSpecFiles: z.boolean().optional(),
@@ -471,7 +467,7 @@ export function builtinSpecPipeline(): ModePipeline {
 }
 
 /**
- * Agent = context → decompose (optional native planner tool and approval) → ReAct loop → post-verify → review writes.
+ * Agent = context → decompose → ReAct loop → post-verify → review writes.
  * This is a fixed product workflow; user pipeline overlays do not alter its stages.
  */
 export function builtinAgentPipeline(): ModePipeline {

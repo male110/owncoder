@@ -1304,20 +1304,7 @@ body,
 }
 
 
-.plan-kind-tag {
-  font-size: 11px;
-  color: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px 8px;
-  flex-shrink: 0;
-}
 
-.plan-kind-note {
-  font-size: 12px;
-  color: var(--muted);
-  padding: 4px 0;
-}
 
 
 button.ghost.accent {
@@ -2434,145 +2421,27 @@ button.ghost.accent {
   color: var(--text);
 }
 
-/* Plan Card */
-.plan-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 12px;
-  padding: 12px 16px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  transition: border-color 0.15s;
-}
 
-.plan-card:hover {
-  border-color: var(--accent, #4a9eff);
-}
 
-.plan-card-icon {
-  font-size: 24px;
-  flex-shrink: 0;
-}
 
-.plan-card-body {
-  flex: 1;
-  min-width: 0;
-}
 
 /* 标题即是打开入口：点击在主窗口编辑器标签页打开完整计划文件。 */
-.plan-card-title {
-  font-weight: 600;
-  color: var(--accent, #4a9eff);
-  font-size: 14px;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-  text-align: left;
-  transition: opacity 0.15s;
-}
 
-.plan-card-title:hover {
-  opacity: 0.8;
-}
 
-.plan-card-title:disabled {
-  color: var(--muted);
-  cursor: default;
-}
 
 /* 计划卡片的部分内容预览（等宽、限高、底部渐隐）；完整内容由点击标题打开的标签页查看。 */
-.plan-preview-body {
-  margin: 0;
-  padding: 8px 10px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.4;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 
-.plan-preview-wrap {
-  position: relative;
-  margin: 8px 0 0;
-}
 
 /* 批准按钮悬浮在遮罩正文 bottom 居中（对齐 ZCode switch-mode 卡片动作层）。 */
-.plan-approve-float {
-  position: absolute;
-  bottom: 80px;
-  left: 50%;
-  transform: translateX(-50%);
-  margin: 0;
-}
 
 /* 限高 + mask 渐隐必须落在同一节点，分层会导致渐隐按完整内容高度计算而失效
    （借鉴 ZCode switch-mode.tsx 卡片预览）。 */
-.plan-preview-body--masked {
-  max-height: 360px;
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 45%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 45%, transparent 100%);
-}
 
 /* 批准操作：计划卡片正文上方（未加载时）或悬浮在遮罩正文之上（对齐 ZCode 计划卡片）。 */
-.plan-approve-cta {
-  display: block;
-  margin: 8px 0 0;
-  padding: 8px 20px;
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-  background: var(--accent, #4a9eff);
-  border: none;
-  border-radius: 999px;
-  cursor: pointer;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-  transition: opacity 0.15s;
-}
 
-.plan-approve-cta:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
 
-/* 批准入口悬浮在计划正文上方（对齐 ZCode plan_approval 卡片式动作层）。 */
-.editor-plan-float {
-  position: absolute;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 20;
-  display: flex;
-  justify-content: center;
-  pointer-events: none;
-}
 
-.editor-plan-float .plan-approve-cta {
-  margin: 0;
-  pointer-events: auto;
-}
 
-.editor-plan-float-note {
-  pointer-events: auto;
-  max-width: 90%;
-  padding: 4px 14px;
-  font-size: 12px;
-  color: var(--text);
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-}
 
 /* Markdown */
 .md-body {
@@ -5509,7 +5378,7 @@ button.ghost {
   color: var(--accent);
 }
 
-/* Inline review/plans bars above composer */
+/* Inline review bars above composer */
 .review-bar {
   flex-shrink: 0;
   max-width: 860px;
@@ -5704,31 +5573,25 @@ button.ghost {
   opacity: 1;
 }
 
-.change-card,
-.plan-row {
+.change-card {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-1);
   overflow: hidden;
 }
 
-.change-card-head,
-.plan-row {
+.change-card-head {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.change-path,
-.plan-row-main {
-  flex: 1;
-  min-width: 0;
+.change-path {
   display: flex;
   align-items: center;
   gap: 8px;
   border: 0;
   background: transparent;
-  color: var(--text);
   text-align: left;
   padding: 8px 10px;
   cursor: pointer;
@@ -5759,14 +5622,6 @@ button.ghost {
 }
 
 .change-name,
-.plan-title {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-}
-
 .change-actions {
   display: flex;
   gap: 4px;
@@ -5788,17 +5643,6 @@ button.ghost {
   color: var(--muted);
 }
 
-.plan-active-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  margin-bottom: 10px;
-  border: 1px solid var(--primary-border);
-  border-radius: 10px;
-  background: var(--accent-dim);
-}
 
 
 /* ── Spec 工作流审批条（spec → design → tasks）────────────────────────────── */
@@ -5875,7 +5719,7 @@ button.ghost {
   font-size: 12px;
 }
 
-/* (context panel removed 鈥?changes/plans now inline above composer) */
+/* (context panel removed 鈥?changes now inline above composer) */
 
 .context-empty {
   padding: 20px 8px;

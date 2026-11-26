@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { chatCompletion, chatCompletionStream } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { closeConversationStore } from "../../conversation-store.ts";
-import { savePlannerPlan } from "../../plans.ts";
 import { readFeatureState, readSpecPhase, saveSpec, writeFeatureState } from "../../specs.ts";
 import { runAgentLoop } from "../loop.ts";
 import type { AgentLoopOpts } from "./types.ts";
@@ -61,7 +60,6 @@ describe("Spec 评审保存", () => {
   it.each(["awaiting_spec_approval", "spec_approved"] as const)("从 %s 按主模型的工具调用保存设计和任务", async (stage) => {
     await saveSpec(root, feature, requirements, sessionId);
     await writeFeatureState(root, feature, stage, sessionId);
-    await savePlannerPlan(root, sessionId, "spec", "# Old read-only plan");
     stream.mockResolvedValueOnce(saveReply("save_design", design));
     const first = options("请按这版需求写技术方案");
     await runAgentLoop(first);

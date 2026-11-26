@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useSessionStore } from "./session-store";
-import type { ActivePlanMetaDto, PlanInfoDto } from "../../../preload/index";
+import type { ActivePlanMetaDto } from "../../../preload/index";
 
 describe("session-store activity order", () => {
   it("preserves order on focus and list refresh, promotes only a submitted message", () => {
@@ -64,27 +64,12 @@ function plan(id: string, title: string): ActivePlanMetaDto {
   };
 }
 
-function pendingPlan(id: string, title: string): PlanInfoDto {
-  return {
-    path: `.owncoder/sdd/${id}/requirement.md`,
-    title,
-    mtimeMs: 1,
-    size: 10,
-    kind: "plan",
-    sessionId: id,
-  };
-}
-
-describe("session-store plan isolation", () => {
+describe("session-store task meta isolation", () => {
   beforeEach(() => {
     useSessionStore.setState({
       activeSessionId: null,
       activePlanMeta: null,
       activePlanMetaBySession: {},
-      activePlanPath: null,
-      activePlanPathBySession: {},
-      plans: [],
-      plansBySession: {},
     });
   });
 
@@ -139,34 +124,4 @@ describe("session-store plan isolation", () => {
     expect(store.getActivePlanMetaForSession("B")?.title).toBe("plan-B");
   });
 
-  it("does not hide session B's pending plans after A is approved", () => {
-    const store = useSessionStore.getState();
-    store.setActiveSessionId("A");
-    store.setPlans([pendingPlan("A", "plan-A")], "A");
-    store.setActivePlanPath(".owncoder/sdd/A/requirement.md", "A");
-
-    store.setPlans([pendingPlan("B", "plan-B")], "B");
-    store.setActiveSessionId("B");
-
-    expect(useSessionStore.getState().activePlanPath).toBeNull();
-    expect(store.getActivePlanPathForSession("B")).toBeNull();
-    expect(store.getActivePlanPathForSession("A")).toBe(".owncoder/sdd/A/requirement.md");
-    expect(useSessionStore.getState().plans.map((p) => p.title)).toEqual(["plan-B"]);
-    expect(store.getPlansForSession("B").map((p) => p.title)).toEqual(["plan-B"]);
-  });
-
-  it("does not let a background plan-path write overwrite the focused session", () => {
-    const store = useSessionStore.getState();
-    store.setActiveSessionId("A");
-    store.setPlans([pendingPlan("A", "plan-A")], "A");
-    store.setActivePlanPath(null, "A");
-
-    store.setActivePlanPath(".owncoder/sdd/B/requirement.md", "B");
-    store.setPlans([pendingPlan("B", "plan-B")], "B");
-
-    expect(useSessionStore.getState().activePlanPath).toBeNull();
-    expect(useSessionStore.getState().plans.map((p) => p.title)).toEqual(["plan-A"]);
-    expect(store.getActivePlanPathForSession("B")).toBe(".owncoder/sdd/B/requirement.md");
-    expect(store.getPlansForSession("B").map((p) => p.title)).toEqual(["plan-B"]);
-  });
 });

@@ -9,25 +9,13 @@
  */
 import { chatCompletionStream, type ChatMessage } from "@owncoder/llm";
 import type { ReActLoopContext } from "./react-loop-context.ts";
-
-export const PLANNER_BUDGET_DEGRADED_MARKER = "<!--planner-budget-degraded-->";
-
+import { FINAL_REPORT_CONTRACT_EN } from "./report-contract.ts";
 
 const FORCED_REPORT_INSTRUCTION = [
   "Your search budget is exhausted. Stop searching now.",
   "Write your final report immediately in Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
-  "Format the report with headings: `## Searched` (paths and patterns), `## Findings` (confirmed results with workspace-relative paths and line numbers as bullets), `## Gaps` (what remains unverified or could not be found). Partial findings are acceptable; returning no report is not.",
-].join(" ");
-
-/**
- * Planner 子代理的强制总结指令：按自由格式方案契约收口——基于已有证据
- * 写出可行方案，未知点显式写明，而不是继续猜测或搜索。不规定章节模板。
- */
-export const PLANNER_FORCED_REPORT_INSTRUCTION = [
-  "Your planning budget is exhausted. Stop researching now.",
-  "Write the complete solution proposal immediately in plain text or Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
-  "方案是面向复杂修改的可行方案（proposal），不是任务清单：没有固定格式、必需章节、步骤字段模板或任务拆解，用最能向用户讲清改动的结构自由撰写。基于真实代码锚点（工作区相对路径与行号或符号），区分已确认事实与未知点，说明改动范围与边界、风险以及如何验证；提交方案不等于授权实施，仍需用户批准。",
-  "Partial evidence is acceptable: state unresolved points explicitly in the proposal and label it partial when they block an actionable approach. Returning no proposal is not acceptable.",
+  FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " "),
+  "Use short Markdown headings for the four parts; fold what you searched (paths and patterns) into the evidence and the not-covered part instead of a separate dump. Partial findings are acceptable — label them as partial; returning no report is not.",
 ].join(" ");
 
 /** 收集历史中已有的 assistant 文本（去重、限量），作为无文本时的兜底。 */
@@ -47,7 +35,7 @@ function collectAssistantNotes(ctx: ReActLoopContext): string {
 /**
  * 发起一次无工具的强制总结调用并返回报告文本。任何失败都降级为已有文本，
  * 绝不抛错——调用方处于终态路径，不能再因报告失败而丢失全部结果。
- * instruction 允许调用方按循环类型覆盖收口契约（Planner 用计划报告契约）。
+ * instruction 允许调用方覆盖收口契约。
  */
 export async function forcedFinalReport(
   ctx: ReActLoopContext,
@@ -60,8 +48,7 @@ export async function forcedFinalReport(
 
 /**
  * 带产出状态的强制总结：fromModel=true 表示模型真的按指令生成了新文本，
- * 而不是失败后回退到历史过渡文本。Planner 循环据此决定打满上限时
- * 是否以"已降级的完整计划"成功收口，还是维持 blocked 终态。
+ * 而不是失败后回退到历史过渡文本。
  */
 export async function forcedFinalReportWithStatus(
   ctx: ReActLoopContext,
@@ -70,7 +57,6 @@ export async function forcedFinalReportWithStatus(
 ): Promise<{ text: string; fromModel: boolean }> {
   const existing = ctx.lastAssistant.trim() || collectAssistantNotes(ctx);
   const signal = ctx.opts.signal ?? ctx.toolCtx?.signal;
-  const planner = instruction === PLANNER_FORCED_REPORT_INSTRUCTION;
   if (signal?.aborted) return { text: existing, fromModel: false };
   const callMessages: ChatMessage[] = [
     ...ctx.messages,
@@ -91,8 +77,7 @@ export async function forcedFinalReportWithStatus(
     if (signal?.aborted) return { text: existing, fromModel: false };
     const choice = result.choices[0];
     const text = choice?.message?.content?.trim() ?? "";
-    // 方案是自由格式文本：只要非空且未被输出上限截断即视为已交付，
-    // 不再按章节/字段结构判定完整性（结构校验会误拒可行方案）。
+    // 报告是自由格式文本：只要非空且未被输出上限截断即视为已交付。
     if (text && choice?.finish_reason !== "length") {
       return { text, fromModel: true };
     }
@@ -106,9 +91,7 @@ export async function forcedFinalReportWithStatus(
   }
 
   return {
-    text: existing || (planner
-      ? `Planner 未能生成完整的可批准计划（${reason}），未提交计划。`
-      : `Explore reached the iteration limit (${reason}); no report text was produced.`),
+    text: existing || `Explore reached the iteration limit (${reason}); no report text was produced.`,
     fromModel: false,
   };
 }

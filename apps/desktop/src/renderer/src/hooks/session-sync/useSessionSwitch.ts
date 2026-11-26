@@ -35,7 +35,7 @@ export function useSessionSwitch(
     enqueueNavigation,
     isNavigationCurrent,
   } = ctx;
-  const { refreshChanges, refreshPlans, refreshSpecs, refreshActivePlan, refreshSessions } = refreshers;
+  const { refreshChanges, refreshSpecs, refreshActivePlan, refreshSessions } = refreshers;
 
   const switchSessionInternal = useCallback(
     async (
@@ -64,7 +64,6 @@ export function useSessionSwitch(
           const canApplySwitchSnapshot = watchIdleSession(id, isCurrent);
           const terminalAtStart = useChatStore.getState().bySession[id]?.terminal;
           const queueAtStart = useChatStore.getState().bySession[id]?.queuedMessages;
-          const planPathAtStart = useSessionStore.getState().activePlanPathBySession[id];
           const titleAtStart = useSessionStore.getState().sessionTitle;
 
           // 3. Always notify main so it can persist+unload the previous idle
@@ -88,9 +87,6 @@ export function useSessionSwitch(
           useSessionStore.setState({ loadingModeSessionId: null });
           const canRestore = canApplySwitchSnapshot();
           const runtime = useChatStore.getState().bySession[id];
-          if (canRestore && planPathAtStart === useSessionStore.getState().activePlanPathBySession[id]) {
-            session.setActivePlanPath(backendData.state.activePlanPath, id);
-          }
           if (canRestore && runtime?.terminal === terminalAtStart && !runtime?.terminal.length) {
             chat.setTerminal(backendData.terminal, id);
           }
@@ -139,8 +135,6 @@ export function useSessionSwitch(
             dropQueue(droppedId);
             session.setChanges(droppedId, []);
             session.setActivePlanMetaBySession(droppedId, null);
-            session.setActivePlanPath(null, droppedId);
-            session.setPlans([], droppedId);
           }
 
           // 5. 后台刷新其他数据（不阻塞切换完成）
@@ -149,9 +143,8 @@ export function useSessionSwitch(
           if (!isCurrent()) return;
           const canApplyPlan = watchIdleSession(id, isCurrent);
           void Promise.all([
-            refreshPlans(id).catch((err) => console.warn("[onSwitchSession] 刷新计划列表失败:", err)),
             refreshSpecs(id).catch((err) => console.warn("[onSwitchSession] 刷新 spec 列表失败:", err)),
-            refreshActivePlan(id, canApplyPlan).catch((err) => console.warn("[onSwitchSession] 刷新活动计划失败:", err)),
+            refreshActivePlan(id, canApplyPlan).catch((err) => console.warn("[onSwitchSession] 刷新任务清单失败:", err)),
             refreshSessions().catch((err) => console.warn("[onSwitchSession] 刷新会话列表失败:", err)),
           ]);
         } catch (error) {
@@ -174,7 +167,7 @@ export function useSessionSwitch(
         }
       });
     },
-    [applyHistory, isNavigationCurrent, refreshPlans, refreshActivePlan, refreshSessions, refreshChanges],
+    [applyHistory, isNavigationCurrent, refreshActivePlan, refreshSessions, refreshChanges],
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onSwitchSession = useCallback(

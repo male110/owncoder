@@ -36,7 +36,7 @@ import {
 
 import { toolLspDiagnostics } from "./tools/lsp.ts";
 import { toolTypeCheck } from "./tools/verify.ts";
-import { toolAskUser, toolReportBlocker, toolSemanticDiff, toolSubmitPlan, toolSubmitReport, toolWebFetch, toolWebSearch } from "./tools/misc.ts";
+import { toolAskUser, toolReportBlocker, toolSemanticDiff, toolSubmitReport, toolWebFetch, toolWebSearch } from "./tools/misc.ts";
 import {
   toolForgetMemory,
   toolListMemories,
@@ -322,10 +322,8 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         if (!ctx.dispatchSubagent) {
           return fail("dispatch_agent 当前不可用：宿主未提供子智能体运行环境。");
         }
-        // "Planner" 仅由任务分解阶段的 runAgentPlanner（planner.ts）经本分支派发；
-        // ReAct 执行入口（react-tool-exec.ts runOne）在调用本函数前已硬拒 Planner。
-        if (agentType !== "Explore" && agentType !== "Planner") {
-          return fail(`dispatch_agent 暂不支持 agent_type="${agentType}"，目前只支持 "Explore"（只读代码调研）与 "Planner"（只读计划子代理）。`);
+        if (agentType !== "Explore") {
+          return fail(`dispatch_agent 暂不支持 agent_type="${agentType}"，目前只支持 "Explore"（只读代码调研）。`);
         }
         const report = await ctx.dispatchSubagent({
           agentType,
@@ -401,10 +399,6 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
           str(args.userAction ?? ""),
           str(args.completed ?? ""),
         );
-
-      // ── Planner subagent: submit the finished plan and end the loop ──
-      case "submit_plan":
-        return await toolSubmitPlan(ctx, str(args.plan ?? ""));
 
       // ── Explore subagent: submit the finished report and end the loop ──
       case "submit_report":

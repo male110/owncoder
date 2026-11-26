@@ -14,8 +14,6 @@ export interface SessionState {
   mode: AgentMode;
   workspace: WorkspaceInfo | null;
   workflow: SystemWorkflowConfig;
-  activePlanPath: string | null;
-  lastPlanPath: string | null;
   /** Spec feature this session is working on (spec → design → tasks chain). */
   currentFeature: string | null;
   todoAnchor: string | null;
@@ -35,8 +33,8 @@ export interface SessionState {
 
 /**
  * Per-session runtime state. Multiple sessions can run concurrently in the
- * background; each has its own history, abort controller, terminal log, plan
- * state, checkpoint state, and persist/plan-update queues. Global resources
+ * background; each has its own history, abort controller, terminal log, task
+ * state, checkpoint state, and persist/task-update queues. Global resources
  * (workspace, index, codemap, mcp, memories, llmApiKey, workflow,
  * fileWatcher) remain on the orchestrator singleton.
  */
@@ -46,8 +44,8 @@ export interface SessionRuntime {
   abort: AbortController | null;
   terminalLog: TerminalEntry[];
   mode: AgentMode;
-  activePlanPath: string | null;
-  lastPlanPath: string | null;
+  /** 本会话已批准并在执行的 Spec 任务清单（tasks.md）相对路径。 */
+  activeTaskPath: string | null;
   currentFeature: string | null;
   todoAnchor: string | null;
   lastCheckpointId: string | null;
@@ -79,8 +77,7 @@ export function createSessionRuntime(id: string, mode: AgentMode = "agent"): Ses
     abort: null,
     terminalLog: [],
     mode,
-    activePlanPath: null,
-    lastPlanPath: null,
+    activeTaskPath: null,
     currentFeature: null,
     todoAnchor: null,
     lastCheckpointId: null,

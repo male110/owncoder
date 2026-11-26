@@ -36,7 +36,7 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
     isNavigationCurrent,
     enqueueNavigation,
   } = ctx;
-  const { refreshChanges, refreshPlans, refreshSpecs, refreshActivePlan, refreshGit, refreshProjects, refreshSessions } = refreshers;
+  const { refreshChanges, refreshSpecs, refreshActivePlan, refreshGit, refreshProjects, refreshSessions } = refreshers;
 
   const applySessionState = useCallback(
     async (
@@ -47,7 +47,6 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
       const {
         lastModeSelection: modeSelectionAtStart,
         sessionTitle: titleAtStart,
-        activePlanPathBySession,
       } = useSessionStore.getState();
       const runtimesAtStart = useChatStore.getState().bySession;
       const state = await window.owncoder.getSessionState();
@@ -56,9 +55,6 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
       workspaceRef.current = ws;
       session.setWorkspace(ws);
       const stateSid = state.activeSessionId;
-      const canApplyPlanPath = stateSid && !isSessionBusy(stateSid) &&
-        useChatStore.getState().bySession[stateSid] === runtimesAtStart[stateSid] &&
-        useSessionStore.getState().activePlanPathBySession[stateSid] === activePlanPathBySession[stateSid];
       // 用户刚切到 B1 时，后端 getSessionState 可能仍报告 A1。
       // renderer 已有明确焦点时，禁止用后端旧 id 把 UI/读写路径拽回去。
       // pending-new / suppressReapply 窗口里同样只对齐 renderer 当前焦点。
@@ -80,30 +76,10 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
           (latestSelection === modeSelectionAtStart || latestSelection?.sessionId !== focusAfterSync)) {
         session.setMode(state.mode);
       }
-      // 后端焦点仍停在 A1 时，不要把 A1 的标题/计划写到已经展示 B1 的界面上。
+      // 后端焦点仍停在 A1 时，不要把 A1 的标题写到已经展示 B1 的界面上。
       if ((!focusAfterSync || focusAfterSync === stateSid) &&
           useSessionStore.getState().sessionTitle === titleAtStart) {
         session.setSessionTitle(state.sessionTitle);
-      }
-      if (canApplyPlanPath && focusAfterSync === stateSid) {
-        session.setActivePlanPath(state.activePlanPath, stateSid);
-      }
-
-      // 历史重载持久化：后端 getSessionState 返回 lastPlanPath（最近一次保存的计划文件）。
-      // 若该计划尚未在前端 plansBySession 缓存中（injectPlanNotification 注入的是临时消息，
-      // 重载后丢失），则用 lastPlanPath 补登记一条最小 PlanInfoDto，
-      // 使所属助手轮次的 PlanCard 重新匹配到计划元数据并恢复批准按钮。
-      const persistedPlanPath = state.lastPlanPath;
-      const persistedSid = state.activeSessionId;
-      if (persistedPlanPath && persistedSid) {
-        const existing = session.getPlansForSession(persistedSid);
-        if (!existing.some((p) => p.path === persistedPlanPath)) {
-          const fileName = persistedPlanPath.split("/").pop() ?? persistedPlanPath;
-          session.setPlans(
-            [...existing, { path: persistedPlanPath, title: fileName, kind: "plan", sessionId: persistedSid, mtimeMs: 0, size: 0 }],
-            persistedSid,
-          );
-        }
       }
 
       const snap = await window.owncoder.getSettings();
@@ -150,14 +126,12 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         // 显式传入 sessionId 避免竞态条件
         const canApplyPlan = sid ? watchIdleSession(sid, isCurrent) : isCurrent;
         await Promise.all([
-          refreshPlans(sid ?? undefined),
           refreshSpecs(sid ?? undefined),
           refreshActivePlan(sid ?? undefined, canApplyPlan),
           refreshGit(ws.root),
         ]);
       } else {
         if (canClearPlan && canClearPlan()) {
-          session.setPlans([]);
           session.setActivePlanMeta(null);
         }
         session.setGitStatus(null);
@@ -168,7 +142,7 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
       else session.setSessions([]);
       return state;
     },
-    [refreshChanges, refreshPlans, refreshSpecs, refreshActivePlan, refreshGit, refreshProjects, refreshSessions],
+    [refreshChanges, refreshSpecs, refreshActivePlan, refreshGit, refreshProjects, refreshSessions],
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
   const applyHistory = useCallback((turns: ChatTurnDto[], sid?: string) => {
@@ -231,13 +205,9 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         }
 
         const canApplyPlan = watchIdleSession(sid, isCurrent);
-        const planState = useSessionStore.getState();
-        const previousPlan = planState.activePlanMetaBySession[sid];
-        const previousPath = planState.activePlanPathBySession[sid];
-        const meta = await window.owncoder.getActivePlan(sid);
-        const latestPlanState = useSessionStore.getState();
-        if (!canApplyPlan() || latestPlanState.activePlanMetaBySession[sid] !== previousPlan ||
-            latestPlanState.activePlanPathBySession[sid] !== previousPath) return;
+        const previousPlan = useSessionStore.getState().activePlanMetaBySession[sid];
+        const meta = await refreshActivePlan(sid, canApplyPlan);
+        if (!canApplyPlan() || useSessionStore.getState().activePlanMetaBySession[sid] !== previousPlan) return;
         if (meta && meta.tasks.length > 0) {
           const done = meta.tasks.filter(
             (t) => t.status === "completed" || t.status === "skipped",
@@ -255,7 +225,7 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         console.error("[applyOpened] 执行失败:", error);
       }
     },
-    [applySessionState, applyHistory, isNavigationCurrent],
+    [applySessionState, applyHistory, isNavigationCurrent, refreshActivePlan],
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
   const applyOpened = useCallback(

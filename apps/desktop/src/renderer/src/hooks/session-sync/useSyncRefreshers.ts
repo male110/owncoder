@@ -2,7 +2,7 @@
  * useSyncRefreshers
  *
  * Low-level IPC refreshers that pull server-side state into the stores:
- * git status, pending changes, plans, active plan, session list, project list.
+ * git status, pending changes, specs, active task list, session list, project list.
  * Each one is version-guarded so a stale response can never overwrite newer
  * state (e.g. after a workspace switch or a newer refresh).
  */
@@ -12,9 +12,10 @@ import { getFocusSessionId } from "../../store/focus-session";
 import { isDefaultSessionTitle } from "../../utils/sessionTitle";
 import { toAppError } from "../../components/ErrorBanner";
 import { t } from "../../../../shared/i18n/core";
+import type { ActivePlanMetaDto } from "../../../../preload/index";
 import type { SessionSyncContext } from "./types";
 
-/** Return type of useSyncRefreshers — the six version-guarded IPC refreshers. */
+/** Return type of useSyncRefreshers — the version-guarded IPC refreshers. */
 export type SyncRefreshers = ReturnType<typeof useSyncRefreshers>;
 
 export function useSyncRefreshers(ctx: SessionSyncContext) {
@@ -65,21 +66,6 @@ export function useSyncRefreshers(ctx: SessionSyncContext) {
     [],
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const refreshPlans = useCallback(
-    async (sessionId?: string) => {
-      try {
-        // Plans are scoped to the chat session that saved them: pass the focus
-        // session id so a new session does not surface other sessions' plans.
-        const sid = sessionId ?? getFocusSessionId() ?? undefined;
-        session.setPlans(await window.owncoder.listPlans(sid), sid);
-      } catch {
-        const sid = sessionId ?? getFocusSessionId() ?? undefined;
-        session.setPlans([], sid);
-      }
-    },
-    [],
-  ); // eslint-disable-line react-hooks/exhaustive-deps
-
   const refreshSpecs = useCallback(
     async (sessionId?: string) => {
       try {
@@ -93,25 +79,42 @@ export function useSyncRefreshers(ctx: SessionSyncContext) {
     [],
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /**
+   * 从 Spec 任务文档重建该会话的任务元数据（任务清单的唯一权威来源）。
+   * 版本守卫：期间若该会话的元数据已被更新的写入替换，则丢弃本次结果。
+   */
   const refreshActivePlan = useCallback(
     async (sessionId?: string, canApply: () => boolean = () => true) => {
       const sid = sessionId ?? getFocusSessionId();
       const previous = sid ? useSessionStore.getState().activePlanMetaBySession[sid] : null;
       const shouldApply = () => canApply() &&
         (!sid || useSessionStore.getState().activePlanMetaBySession[sid] === previous);
+      const apply = (meta: ActivePlanMetaDto | null) => {
+        if (!shouldApply()) return;
+        if (sid) session.setActivePlanMetaBySession(sid, meta);
+        else session.setActivePlanMeta(meta);
+      };
+      if (!sid || !previous?.path) {
+        apply(null);
+        return null;
+      }
       try {
-        if (!sid) {
-          if (shouldApply()) session.setActivePlanMeta(null);
+        const doc = await window.owncoder.getSpecTaskDocument(previous.path, sid);
+        if (!doc?.approvedAt) {
+          apply(null);
           return null;
         }
-        const meta = await window.owncoder.getActivePlan(sid);
-        if (shouldApply()) session.setActivePlanMetaBySession(sid, meta);
+        const meta: ActivePlanMetaDto = {
+          path: doc.path,
+          approvedAt: doc.approvedAt,
+          documentDigest: doc.version,
+          tasks: doc.tasks,
+          currentTaskId: doc.currentTaskId,
+        };
+        apply(meta);
         return meta;
       } catch {
-        if (shouldApply()) {
-          if (sid) session.setActivePlanMetaBySession(sid, null);
-          else session.setActivePlanMeta(null);
-        }
+        apply(null);
         return null;
       }
     },
@@ -195,7 +198,6 @@ export function useSyncRefreshers(ctx: SessionSyncContext) {
   return {
     refreshGit,
     refreshChanges,
-    refreshPlans,
     refreshSpecs,
     refreshActivePlan,
     refreshSessions,

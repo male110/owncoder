@@ -86,9 +86,9 @@ export function resolveStageModel(
  * context_gather is now included (T8-T10) so the PipelineScheduler dispatches it
  * through its StageHandler instead of being hardcoded before the midStages loop.
  *
- * Legacy node types (load_anchors/draft_plan/save_plan) are migrated out at load
- * time by pipeline-migrator (T3/T4), so no filter is needed here. Any residual
- * legacy node has no stage handler and is skipped by the scheduler.
+ * Legacy node types are migrated out at load time by pipeline-migrator, so no
+ * filter is needed here. Any residual legacy node has no stage handler and is
+ * skipped by the scheduler.
  *
  * Nodes have no enable switch: presence in the pipeline is the only condition,
  * so every node between context_gather and end is dispatched and stages such as

@@ -24,24 +24,36 @@ import type { SchedulerState, StageHandler } from "./types.ts";
 
 type PostVerifySchedulerState = Pick<
   SchedulerState,
-  "taskRunState" | "postVerifyFailed" | "successRejected" | "blocked" | "blockedReason" | "lastAssistant"
+  "taskRunState" | "postVerifyFailed" | "postVerifyWarning" | "successRejected" | "blocked" | "blockedReason" | "lastAssistant"
 >;
 
-/** post_verify 硬失败：统一收口为 failed + successRejected/blocked，禁止成功返回。 */
+/**
+ * post_verify 未通过的收口。
+ * - 有改动落盘（hasDiskChanges）：只记警告，phase 收口 completed，不 blocked/successRejected
+ * - 无落盘：保持原硬失败语义（failed + successRejected/blocked），禁止成功返回
+ */
 export function sealPostVerifyFailure(
   schedulerState: PostVerifySchedulerState,
   result: VerificationResult,
   reason?: string,
+  hasDiskChanges?: boolean,
 ): void {
   const normalized = normalizeVerificationResult(result);
-  schedulerState.postVerifyFailed = true;
-  schedulerState.successRejected = true;
-  schedulerState.blocked = true;
-  const terminalReason =
+  const detail =
     reason?.trim() ||
     normalized.summary?.trim() ||
     "post_verify 验证未通过";
-  schedulerState.blockedReason = terminalReason;
+  schedulerState.postVerifyFailed = true;
+  if (hasDiskChanges) {
+    schedulerState.postVerifyWarning = detail;
+  } else {
+    schedulerState.successRejected = true;
+    schedulerState.blocked = true;
+    schedulerState.blockedReason = detail;
+  }
+  const terminalReason = hasDiskChanges
+    ? `验证未通过（改动已落盘，任务按完成处理，请修复后复核）：${detail}`
+    : detail;
 
   if (schedulerState.taskRunState) {
     let next: TaskRunState = applyTaskEvent(schedulerState.taskRunState, {
@@ -52,7 +64,7 @@ export function sealPostVerifyFailure(
     next = applyTaskEvent(next, {
       type: "phase_changed",
       taskId: next.taskId,
-      phase: "failed",
+      phase: hasDiskChanges ? "completed" : "failed",
       reason: terminalReason,
     });
     schedulerState.taskRunState = next;
@@ -119,7 +131,8 @@ export async function runPostVerify(
     }
 
     if (schedulerState) {
-      sealPostVerifyFailure(schedulerState, verifResult);
+      // 能走到这里说明 touchedPaths 非空（L79 已守卫）：改动确已落盘，只警告不判失败。
+      sealPostVerifyFailure(schedulerState, verifResult, undefined, true);
     }
     tracer.endSpan(verifSpanId, "error");
     opts.onEvent?.({
@@ -182,7 +195,7 @@ export async function runPostVerify(
       suggestions: [],
     };
     if (schedulerState) {
-      sealPostVerifyFailure(schedulerState, result, `post_verify 执行异常: ${msg}`);
+      sealPostVerifyFailure(schedulerState, result, `post_verify 执行异常: ${msg}`, true);
     }
     memory.addError("verification_error", msg, "");
   } finally {
@@ -214,30 +227,9 @@ export const verifyHandler: StageHandler = {
 /** post_verify: execution-grounded verification (syntax checks, no LLM). */
 export const postVerifyHandler: StageHandler = {
   async run(ctx) {
-    const { opts, toolCtx, messages, memory, tracer, node, state, history } = ctx;
+    const { opts, toolCtx, messages, memory, tracer, node, state } = ctx;
     emitStage(opts.onEvent, "start", node);
-    const plan = state.executedPlan?.requiresPlanSeal ? state.executedPlan : undefined;
-    if (!plan) {
-      await runPostVerify(opts, toolCtx, messages, memory, tracer, state);
-    } else if (plan.tasks.every((task) => task.planChangedPaths !== undefined)) {
-      // 只使用该版本的路径记录，不混入会话 checkpoint 或其他阶段的 touchedPaths。
-      const paths = [...new Set(plan.tasks.flatMap((task) => task.planChangedPaths!))];
-      if (paths.length === 0) {
-        state.planPostVerify = "no_changed_files";
-      } else {
-        const previous = state.lastAssistant;
-        const outcome = await runPostVerify(opts, { ...toolCtx, touchedPaths: paths }, messages, memory, tracer, state);
-        if (outcome === "passed") state.planPostVerify = "passed";
-        if (outcome === "failed") {
-          const notice = `计划未归档：后验验证未通过。${state.blockedReason ?? ""} 下次续跑只重验，不重做已完成任务。`;
-          state.lastAssistant = [state.lastAssistant, notice].filter(Boolean).join("\n\n");
-          const last = history.at(-1);
-          if (last?.role === "assistant" && last.content === previous) last.content = state.lastAssistant;
-          else history.push({ role: "assistant", content: state.lastAssistant });
-          opts.onEvent?.({ type: "assistant_delta", text: previous ? state.lastAssistant.slice(previous.length) : state.lastAssistant });
-        }
-      }
-    }
+    await runPostVerify(opts, toolCtx, messages, memory, tracer, state);
     emitStage(opts.onEvent, "done", node);
   },
 };

@@ -126,7 +126,6 @@ export function slimTurnFinal(result: unknown): unknown {
     role: "assistant",
     content: assistantText,
   };
-  if (row.lastPlanPath !== undefined) slim.lastPlanPath = row.lastPlanPath;
   if (row.documentWorkflow !== undefined) slim.documentWorkflow = row.documentWorkflow;
   if (row.presentChanges !== undefined) slim.presentChanges = row.presentChanges;
   if (row.taskRunState !== undefined) slim.taskRunState = row.taskRunState;

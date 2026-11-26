@@ -1,17 +1,15 @@
 /**
- * 计划 / 任务 / 检查点 / 变更管理。
+ * 任务 / 检查点 / 变更管理。
  *
- * 从 index.ts (SessionOrchestrator) 拆分：活动计划批准与任务推进
- * （approvePlan/updateTask/clearActivePlan）、待定变更的 accept/undo
- * （getPendingChanges/keepAllChanges/keepChange/undoChange/rollbackCheckpoint）
- * 以及计划文件列表读取。这些操作只依赖会话运行时、会话绑定的项目根、
- * 索引失效与 persist，因此通过 PlansHost 桥接，编排器方法退化为委托。
+ * 从 index.ts (SessionOrchestrator) 拆分：Spec 任务清单的手动推进
+ * （updateTask）与待定变更的 accept/undo
+ * （getPendingChanges/keepAllChanges/keepChange/undoChange/rollbackCheckpoint）。
+ * 这些操作只依赖会话运行时、会话绑定的项目根、索引失效与 persist，
+ * 因此通过 PlansHost 桥接，编排器方法退化为委托。
  */
-import { promises as fs } from "node:fs";
-import type { AgentMode } from "@owncoder/shared";
 import type { IndexClient } from "@owncoder/index";
 import type { ChatTurn } from "./harness/loop.ts";
-import type { SessionRuntime, SessionState } from "./session-runtime.ts";
+import type { SessionRuntime } from "./session-runtime.ts";
 import {
   listCheckpoints as listCheckpointMetas,
   loadCheckpoint,
@@ -22,24 +20,10 @@ import { buildChangesFromCheckpoint, restoreSingleFile, type ChangeFile } from "
 
 import { isSpecTaskPath, readApprovedSpecTask, writeSpecTaskProgress, type SpecTaskRef } from "./spec-task-document.ts";
 import {
-  extractTitle,
-  isPlanPath,
-  isPlannerPlanPath,
-  listPlans as listPlanFiles,
   readActiveMeta,
-  readPlanFile,
-  readPlannerPlan,
-  approvePlannerPlan,
   writeActiveMeta,
-  writePlanFile,
-  parseTasksFromMarkdown,
-  parseApprovedPlanTasks,
-  normalizeTasks,
   selectNextPendingTask,
-  activeMetaPath,
   type ActivePlanMeta,
-  type PlanInfo,
-  type TaskItem,
   type TaskStatus,
 } from "./plans.ts";
 
@@ -54,38 +38,10 @@ export interface PlansHost {
   workspaceRoot(): string | null;
   /** 焦点会话 ID（this.state.activeSessionId）。 */
   focusSessionId(): string | null;
-  /** 焦点会话模式回写（this.state.mode）。 */
-  setFocusMode(mode: AgentMode): void;
   /** 全局查询索引（this.index）；用于 undo/rollback 后失效条目。 */
   index: IndexClient;
   persist(sessionId?: string, activityUpdatedAt?: string): Promise<void>;
-  getState(sessionId?: string): SessionState;
   enqueueActivePlanUpdate<T>(update: () => Promise<T>, sessionId?: string): Promise<T>;
-}
-
-/**
- * List plan files. Plans are scoped to the chat session that saved them:
- * when `sessionId` is given only that session's plans are returned, so a
- * freshly created session no longer surfaces plans from older sessions.
- * 省略 sessionId 时只查询焦点会话，不返回项目全局列表。
- */
-export async function listPlans(host: PlansHost, sessionId?: string): Promise<PlanInfo[]> {
-  const sid = sessionId ?? host.focusSessionId();
-  if (!sid) return [];
-  return listPlanFiles(host.sessionWorkspaceRoot(sid), sid);
-}
-
-export async function readPlan(host: PlansHost, relPath: string, sessionId?: string): Promise<string> {
-  const sid = sessionId ?? host.focusSessionId();
-  if (!sid) throw new Error("没有当前会话");
-  return readPlanFile(host.sessionWorkspaceRoot(sid), relPath, sid);
-}
-
-export async function getActivePlan(host: PlansHost, sessionId?: string): Promise<ActivePlanMeta | null> {
-  const sid = sessionId ?? host.focusSessionId();
-  const root = sid ? host.sessionWorkspaceRoot(sid) : host.workspaceRoot();
-  if (!root) return null;
-  return readActiveMeta(root, sid ?? undefined);
 }
 
 export async function updateTask(
@@ -101,13 +57,13 @@ export async function updateTask(
   if (!root) throw new Error(ERR_NO_WORKSPACE);
   return host.enqueueActivePlanUpdate(async () => {
     const active = await readActiveMeta(root, sid ?? undefined);
-    if (!active) throw new Error("没有活动计划");
+    if (!active) throw new Error("没有活动任务清单");
     let meta = active;
     if (taskRef || isSpecTaskPath(active.path)) {
       if (!sid || !taskRef || taskRef.taskId !== taskId || (status !== "pending" && status !== "skipped")) {
         throw new Error("任务清单已失效或不支持此操作");
       }
-      const checked = await readApprovedSpecTask(root, sid, host.rt(sid).activePlanPath, taskRef);
+      const checked = await readApprovedSpecTask(root, sid, host.rt(sid).activeTaskPath, taskRef);
       if (checked.meta.tasks.some((task) => task.status === "in_progress")) throw new Error("任务正在执行");
       if (status === "skipped" ? checked.task.status !== "pending" : !["failed", "skipped"].includes(checked.task.status)) {
         throw new Error("任务状态已变更");
@@ -305,106 +261,3 @@ export async function rollbackCheckpoint(
   return { restored, checkpointId: cp.id };
 }
 
-export async function approvePlan(
-  host: PlansHost,
-  opts?: {
-    path?: string;
-    content?: string;
-    title?: string;
-    tasks?: TaskItem[];
-  },
-  sessionId?: string,
-): Promise<SessionState> {
-  const r = host.rt(sessionId);
-  const root = host.sessionWorkspaceRoot(r.id);
-
-  let path = opts?.path?.trim();
-  if (path) {
-    if (!isPlanPath(path)) {
-      throw new Error("批准路径必须在 .owncoder/plans/ 下");
-    }
-  } else if (opts?.content?.trim()) {
-    path = await writePlanFile(root, opts.content, { title: opts.title, sessionId: r.id });
-  } else if (r.lastPlanPath) {
-    path = r.lastPlanPath;
-  } else {
-    const lastAssistant = [...r.history]
-      .reverse()
-      .find((h) => h.role === "assistant" && h.content.trim().length > 40);
-    if (!lastAssistant) {
-      throw new Error("没有可批准的计划 - 请先 save_plan 或传入内容");
-    }
-    path = await writePlanFile(root, lastAssistant.content, {
-      title: opts?.title ?? "已批准的计划",
-      sessionId: r.id,
-    });
-  }
-
-  // 防重复批准：该计划已是活动计划则拒绝，闭环状态机
-  if (r.activePlanPath === path) {
-    throw new Error("该计划已批准并切换到 Agent 模式，无需重复操作");
-  }
-
-  let body = await readPlanFile(root, path, r.id);
-  const versioned = isPlannerPlanPath(path);
-  if (versioned) {
-    const planner = await readPlannerPlan(root, r.id);
-    if (!planner || planner.path !== path || planner.mode !== r.mode) throw new Error("批准必须对应当前会话、模式和计划版本");
-    if (planner.mode === "spec") throw new Error("Spec 计划仅授权只读设计，请在会话中批准");
-    body = await approvePlannerPlan(root, r.id, planner);
-  }
-  // 版本化 Planner 计划：整份自由格式方案作为单个执行条目，不拆任务清单。
-  const tasks = versioned ? parseApprovedPlanTasks(body)
-    : normalizeTasks(opts?.tasks?.length ? opts.tasks : parseTasksFromMarkdown(body));
-  const firstPending = selectNextPendingTask(tasks);
-  const meta: ActivePlanMeta = {
-    path,
-    approvedAt: new Date().toISOString(),
-    title: extractTitle(body, path),
-    tasks,
-    currentTaskId: firstPending?.id ?? null,
-    status: "approved",
-    sessionId: r.id,
-  };
-  await writeActiveMeta(root, meta, r.id);
-
-  // 清除 checkpoint 引用：Plan 模式生成的文档文件（PRD/TDD 等）以 existed=false
-  // 记录在 checkpoint 中，若不清除，后续 rollback 会因 existed=false 将其删除。
-  // 批准即视为用户确认所有生成产物，无需保留回滚能力。
-  if (r.lastCheckpointId) {
-    await deleteCheckpoint(root, r.id, r.lastCheckpointId).catch(() => undefined);
-  }
-  r.keptPaths.clear();
-  r.lastCheckpointId = null;
-
-  r.activePlanPath = path;
-  r.lastPlanPath = path;
-  r.taskRunState = null;
-  r.mode = "agent";
-  r.todoAnchor = null;
-  if (r.id === host.focusSessionId()) {
-    host.setFocusMode("agent");
-  }
-
-  r.history.push({
-    role: "assistant",
-    content: `✅ 计划已批准 → 已切换到 Agent 模式。\n\n📋 **活动计划**：${path}\n📊 **任务总数**：${tasks.length}\n\n💡 **下一步**：发送“开始执行”以采用这份计划，或发送其他请求处理新任务。`,
-  });
-
-  await host.persist(sessionId);
-  return host.getState(sessionId);
-}
-
-export async function clearActivePlan(host: PlansHost, sessionId?: string): Promise<SessionState> {
-  const sid = sessionId ?? host.focusSessionId();
-  const root = sid ? host.sessionWorkspaceRoot(sid) : host.workspaceRoot();
-  if (root && sid) {
-    // 删除 session-scoped 的活动计划文件
-    const activePath = activeMetaPath(root, sid);
-    await fs.unlink(activePath).catch(() => undefined);
-  }
-  const r = host.rtOpt(sessionId);
-  if (r) r.activePlanPath = null;
-  await host.persist(sessionId);
-  return host.getState(sessionId);
-}

@@ -1,7 +1,9 @@
 import {
+  childProjectInformationPath,
   discoverProjectInformationDraftSources,
   probeIndexedChildProjectInformation,
   PROJECT_INFORMATION_FILE,
+  PROJECT_INFORMATION_HEADINGS,
   readProjectInformationVersion,
   validateProjectInformation,
   type ProjectInformationVersion,
@@ -46,7 +48,7 @@ function draftChildSource(facts: readonly string[], date: string): string | unde
   // 只保留经过目录探测核实的常见定位入口，不转述参考文件或推断用途；没有证据的章节直接省略，不写占位。
   const landmarks = childLandmarks.filter((name) => facts.includes(name)).slice(0, 4);
   if (!landmarks.length) return;
-  return ["# 项目架构文档 v2", `更新日期: ${date}`, "", "## 完整目录结构与逐目录说明",
+  return ["# 项目架构文档 v2", `更新日期: ${date}`, "", `## ${PROJECT_INFORMATION_HEADINGS.child.directory}`,
     ...landmarks.map((entry) => `- 仓库定位：${entry}`), ""].join("\n");
 }
 
@@ -89,7 +91,7 @@ export async function repairProjectInformation(workspaceRoot: string, signal?: A
     if (current.status !== "child-missing" || current.root.target !== version.root.target
       || !sameIdentity(current.root.info, version.root.info) || !sameIdentity(current.identity, child.identity)
       || current.identity.mtimeMs !== child.identity.mtimeMs || current.identity.ctimeMs !== child.identity.ctimeMs) continue;
-    return { kind: "create-child", directory, targetPath: `${directory}/${PROJECT_INFORMATION_FILE}`,
+    return { kind: "create-child", directory, targetPath: childProjectInformationPath(directory) ?? "",
       reason: `已索引的子项目缺少子档：${directory}`, source, version, childScope: { directory, identity: child.identity } };
   }
 }

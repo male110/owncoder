@@ -15,7 +15,7 @@ import type { SystemWorkflowConfig, ContextConfig } from "@owncoder/settings";
  * handled as candidates in the selection pipeline.
  *
  * The remaining budget is computed as:
- * `remaining = inputBudget - systemPrompt - platformInfo - userInput - taskDecomposition - activePlan`
+ * `remaining = inputBudget - systemPrompt - platformInfo - userInput - taskDecomposition`
  */
 export interface FixedSegments {
   /** Built-in system prompt template + tool definitions. Never trimmed. */
@@ -28,8 +28,6 @@ export interface FixedSegments {
   userInput: number;
   /** Task decomposition output (when active). */
   taskDecomposition: number;
-  /** Active plan content (when present). */
-  activePlan: number;
   /** @reserved Document workflow state — currently 0. */
   documentWorkflow: number;
 }
@@ -156,7 +154,6 @@ export function computeContextBudget(
     fixed.toolDefs +
     fixed.userInput +
     fixed.taskDecomposition +
-    fixed.activePlan +
     fixed.documentWorkflow;
 
   const remaining = Math.max(0, inputBudget - fixedTotal);
@@ -190,9 +187,9 @@ export function computeContextBudget(
  * Callers should migrate to `computeContextBudget()` + `FixedSegments`.
  *
  * **Known semantic gap**: `historyRatio` maps to the legacy `plan` budget,
- * which in `context.ts` controls `truncatePlanForContext()` — i.e. the active
- * plan document, NOT the conversation history. Increasing `historyRatio` will
- * enlarge the plan truncation budget, which may not be the user's intent.
+ * which sizes the task-decompose context window, NOT the conversation history.
+ * Increasing `historyRatio` enlarges that decompose budget, which may not be
+ * the user's intent.
  * This bridge exists only to avoid changing 20+ `budgets.xxx` call-sites at once.
  * Remove once all callers migrate to `computeContextBudget()`.
  */

@@ -14,8 +14,7 @@ import {
   taskRunTotalDurationMs,
 } from "../../task-run.ts";
 import { allPlanTasksCompleted, taskProgress, type TaskItem } from "../../plans.ts";
-import { formatFinalTaskReports } from "./task-reports.ts";
-import { hasCompletedPlanTaskOutcome, missingPlanTaskOutcome, usesPlanTaskOutcome } from "./plan-task-outcome.ts";
+import { failureReasonExcerpt, formatFinalTaskReports } from "./task-reports.ts";
 import type { ReactDecisionSummary } from "./types.ts";
 import type {
   FinalizeSuccessInput,
@@ -89,27 +88,29 @@ function withRunState(ctx: ReActLoopContext, result: Omit<ReActReturn, "taskRunS
 /** 最终成功路径：必须通过 canReportSuccess / sealTaskRunSuccess 门禁。 */
 export function finalizeSuccess(ctx: ReActLoopContext, result: FinalizeSuccessInput): ReActReturn {
   const originalAssistant = result.lastAssistant ?? "";
-  if (!result.awaitingUserConfirmation && !result.handoffRequested) {
-    const incomplete = incompletePlan(ctx);
-    if (incomplete) {
-      const lastAssistant = [originalAssistant, incomplete.reason].filter(Boolean).join("\n\n");
-      const last = ctx.history[ctx.history.length - 1];
-      if (last?.role === "assistant" && last.content === originalAssistant) last.content = lastAssistant;
-      else ctx.history.push({ role: "assistant", content: lastAssistant });
-      ctx.opts.onEvent?.({ type: "assistant_delta", text: originalAssistant ? `\n\n${incomplete.reason}` : incomplete.reason });
-      return finalizeTerminal(ctx, { ...result, lastAssistant, blocked: true, blockedReason: incomplete.reason }, incomplete.phase);
-    }
+  // 清单存在失败/未执行任务：只追加非错误的警告汇总，不再 blocked/failed 中断收尾。
+  const warning = planWarningSummary(ctx);
+  if (warning) {
+    const lastAssistant = [originalAssistant, warning].filter(Boolean).join("\n\n");
+    const last = ctx.history[ctx.history.length - 1];
+    if (last?.role === "assistant" && last.content === originalAssistant) last.content = lastAssistant;
+    else ctx.history.push({ role: "assistant", content: lastAssistant });
+    ctx.opts.onEvent?.({ type: "assistant_delta", text: originalAssistant ? `\n\n${warning}` : warning });
+    result = { ...result, lastAssistant };
   }
   const finalized = finalizeTaskSuccess({
     taskRunState: ctx.taskRunState,
     result,
     requiresVerification: ctx.hadFileModifyingTools || ctx.autoFixState.hasUnresolvedErrors,
+    // 本轮确有写入落盘：验证/测试未通过只作为警告，不判失败。
+    hasDiskChanges: (ctx.toolCtx?.touchedPaths?.length ?? 0) > 0,
   });
   ctx.taskRunState = finalized.taskRunState;
   if (ctx.taskRunState) emitTaskRunState(ctx);
   const out = finalized.result;
-  // 门禁失败：短提示只进 LLM 正文（history + 流式 delta），不发 warning 顶部条。
-  if (out.successRejected && out.lastAssistant && out.lastAssistant !== originalAssistant) {
+  // 门禁提示（拒绝或「已落盘但验证未通过」的警告）只进 LLM 正文
+  // （history + 流式 delta），不发 warning 顶部条。
+  if (out.lastAssistant && out.lastAssistant !== originalAssistant) {
     const last = ctx.history[ctx.history.length - 1];
     if (last?.role === "assistant") {
       last.content = out.lastAssistant;
@@ -150,45 +151,44 @@ export function finalizeTerminal(
     return withRunState(ctx, result);
 }
 
-/** 协议缺失不是代码失败，保留 in_progress 与磁盘上的恢复指针。 */
-export function pauseForMissingPlanOutcome(ctx: ReActLoopContext, content: string, cause?: string): ReActReturn {
-  const reason = [missingPlanTaskOutcome(ctx.currentTask!.id), cause].filter(Boolean).join(" ");
-  const reports = formatFinalTaskReports(ctx.taskReports);
-  const suffix = [reports, reason].filter(Boolean).join("\n\n");
-  const lastAssistant = [content.trim(), suffix].filter(Boolean).join("\n\n");
-  const last = ctx.history.at(-1);
-  if (last?.role === "assistant" && last.content === content) last.content = lastAssistant;
-  else ctx.history.push({ role: "assistant", content: lastAssistant });
-  ctx.opts.onEvent?.({ type: "assistant_delta", text: content.trim() ? `\n\n${suffix}` : suffix });
-  return finalizeTerminal(ctx, { lastAssistant, aborted: false, blocked: true, blockedReason: reason, correctionCount: ctx.correctionCount }, "blocked");
-}
-
-function incompletePlan(ctx: ReActLoopContext): { reason: string; phase: "failed" | "blocked" } | undefined {
-  if (!ctx.taskDriven || !ctx.opts.activePlan || ctx.opts.singleSpecTask || allPlanTasksCompleted(ctx.tasks)) return undefined;
+/**
+ * 清单存在失败或未执行任务时的非错误警告汇总（仅进正文，不置 blocked/failed）。
+ * 失败任务已放行后继并继续执行，这里只如实汇报进度与失败明细。
+ */
+export function planWarningSummary(ctx: ReActLoopContext): string | undefined {
+  if (!ctx.taskDriven || ctx.opts.singleSpecTask) return undefined;
+  // 已落盘但验证未通过的任务记为 completed，仍需在此提示待修复。
+  const pendingFix = ctx.taskReports.filter((report) => report.verificationWarning);
+  if (allPlanTasksCompleted(ctx.tasks) && pendingFix.length === 0) return undefined;
   const { done, total } = taskProgress(ctx.tasks);
-  const succeeded = new Set(ctx.tasks.filter((task) => task.status === "completed" || task.status === "skipped").map((task) => task.id));
-  const failed = ctx.tasks.filter((task) => task.status === "failed").map((task) => task.id);
-  const remaining = ctx.tasks.filter((task) => !succeeded.has(task.id) && task.status !== "failed");
-  const unmet = remaining.flatMap(({ id, dependsOn }) => {
-    const deps = dependsOn.filter((dep) => !succeeded.has(dep));
-    return deps.length ? [`${id} ← ${deps.join("、")}`] : [];
-  });
-  const reason = [
-    `计划未完成（${done}/${total}）`,
-    failed.length ? `失败步骤：${failed.join("、")}` : "",
-    remaining.length ? `剩余步骤：${remaining.map((task) => task.id).join("、")}` : "",
-    unmet.length ? `未满足的依赖：${unmet.join("；")}` : "",
+  const failedTasks = ctx.tasks.filter((task) => task.status === "failed");
+  // 失败任务附简短原因（报告首个失败片段），避免汇总只报 id 无从排查。
+  const failed = failedTasks
+    .filter((task) => task.failureKind !== "verification")
+    .map((task) => {
+      const excerpt = task.result?.trim() ? failureReasonExcerpt(task.result) : "";
+      return excerpt ? `${task.id}（${excerpt}）` : task.id;
+    });
+  const verificationFailed = failedTasks.filter((task) => task.failureKind === "verification").map((task) => task.id);
+  const remaining = ctx.tasks.filter((task) => task.status !== "completed" && task.status !== "skipped" && task.status !== "failed");
+  const fixIds = [...new Set(pendingFix.map((report) => report.taskId))];
+  const headline = failed.length || verificationFailed.length || remaining.length
+    ? `⚠️ 任务清单执行完毕（完成 ${done}/${total}），存在失败或未执行项，明细如下：`
+    : `⚠️ 任务清单执行完毕（完成 ${done}/${total}），改动已落盘但验证未通过，需修复：`;
+  return [
+    headline,
+    failed.length ? `失败（已继续执行后继）：${failed.join("、")}` : "",
+    verificationFailed.length ? `验证未通过（已放行后继）：${verificationFailed.join("、")}` : "",
+    fixIds.length ? `已落盘待修复（不判失败）：${fixIds.join("、")}` : "",
+    remaining.length ? `未执行：${remaining.map((task) => task.id).join("、")}` : "",
   ].filter(Boolean).join("；");
-  return { reason, phase: failed.length ? "failed" : "blocked" };
 }
 
-/** 没有下一项可以执行时，只有清单全部完成才允许成功收尾。 */
+/** 没有下一项可以执行时收尾：失败/未执行项以警告汇总进正文，不再作为错误中断。 */
 export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActReturn> {
   await persistTaskUpdate(ctx, null);
   const { done, total } = taskProgress(ctx.tasks);
-  const progress = usesPlanTaskOutcome(ctx.opts) && done === total && total > 0
-    ? `计划任务进度：${done}/${total}${ctx.tasks.some((task) => task.status === "skipped") ? "（含历史跳过项）" : ""}。` : "";
-  const finalReport = [progress, formatFinalTaskReports(ctx.taskReports)].filter(Boolean).join("\n\n");
+  const finalReport = formatFinalTaskReports(ctx.taskReports);
   if (finalReport.trim()) {
     ctx.history.push({ role: "assistant", content: finalReport });
     ctx.opts.onEvent?.({ type: "assistant_delta", text: finalReport });
@@ -204,24 +204,5 @@ export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActRe
     correctionCount: ctx.correctionCount,
     documentWorkflow: ctx.documentWorkflowUpdate,
   };
-  if (usesPlanTaskOutcome(ctx.opts) && allPlanTasksCompleted(ctx.tasks)) {
-    const missing = ctx.tasks.filter((task) => !hasCompletedPlanTaskOutcome(task));
-    const unknown = ctx.tasks.filter((task) => task.planChangedPaths === undefined);
-    const reason = missing.length
-      ? `计划未归档：旧快照缺少可核对的结构化成功结果（${missing.map((task) => task.id).join("、")}）。请核对既有成果后修订剩余验收计划；系统未重跑已完成任务。`
-      : unknown.length
-        ? `计划未归档：旧快照缺少后验路径记录（${unknown.map((task) => task.id).join("、")}），无法视为无改动。请核对既有成果后修订验收计划。`
-        : undefined;
-    if (reason) {
-      const lastAssistant = [finalReport, reason].filter(Boolean).join("\n\n");
-      const last = ctx.history.at(-1);
-      if (last?.role === "assistant" && finalReport) last.content = lastAssistant;
-      else ctx.history.push({ role: "assistant", content: lastAssistant });
-      ctx.opts.onEvent?.({ type: "assistant_delta", text: finalReport ? `\n\n${reason}` : reason });
-      return finalizeTerminal(ctx, { ...result, lastAssistant, blocked: true, blockedReason: reason }, "blocked");
-    }
-    // 清单完成不是计划完成：把全局成功门禁留在后验阶段之后。
-    return withRunState(ctx, result);
-  }
   return finalizeSuccess(ctx, result);
 }

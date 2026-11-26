@@ -44,27 +44,16 @@ async function run(content: string, signal?: AbortSignal) {
 describe("任务分解失败事件", () => {
   beforeEach(() => vi.resetAllMocks());
 
-  it("跨文件架构方案在不编辑代码时仍允许 Planner，普通讨论与小改不触发", async () => {
+  it("分解调用不再提供 Planner 工具或计划审批文案", async () => {
     await run(JSON.stringify({ intent: "提供架构方案", tasks: [{ id: "t1", executionGuidance: "产出方案" }] }));
     const messages = vi.mocked(chatCompletionStream).mock.calls[0][1];
     const instructions = String(messages[0]?.content);
-    expect(instructions).toContain("even if the current turn delivers only a design, proposal, or execution plan and does not edit code");
-    expect(instructions).toContain("complex, high-impact change: a core change spanning multiple modules or files, an architectural adjustment, a complex migration");
-    expect(instructions).toContain("must be weighed and separately approved by the user before implementation");
-    expect(instructions).toContain("Pure questions, status inquiries, and confirmations");
-    expect(instructions).toContain("ordinary conceptual discussion or explanation, a small single-file change");
-    expect(instructions).toContain("ordinary script or migration-file writing, creating a new database table or table-creation script");
-    expect(instructions).toContain("already clear edit site that needs no separate approval");
-    expect(instructions).toContain("submit_plan tool with the full non-empty proposal text");
-    expect(instructions).toContain("no fixed format, required section list, step field template, or task breakdown");
-    expect(instructions).not.toContain("numbered 步骤");
-    expect(instructions).not.toContain("风险与不确定性");
-    expect(instructions).not.toContain("验证方式");
-    expect(instructions).toContain("never start editing before approval");
-    expect(vi.mocked(chatCompletionStream).mock.calls[0][2]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: "dispatch_agent" }) })]));
+    expect(instructions).not.toContain("submit_plan");
+    expect(instructions).not.toContain("never start editing before approval");
+    expect(vi.mocked(chatCompletionStream).mock.calls[0][2]?.tools).toBeUndefined();
   });
 
-  it("uses the current Spec review guidance without offering Planner", async () => {
+  it("uses the current Spec review guidance without offering extra tools", async () => {
     vi.mocked(chatCompletionStream).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({ intent: "设计 spec 流程改造", tasks: [{ id: "t1", executionGuidance: "给出设计方案" }] }) } }] } as never);
     const { ctx } = context();
     ctx.opts.mode = "spec";

@@ -15,7 +15,6 @@
  */
 import { writeEventLog } from "@owncoder/llm";
 import { defaultReactSteps, type ReactStepConfig } from "@owncoder/settings";
-import { isAbsolute, relative, resolve } from "node:path";
 
 import {
   createLoopState,
@@ -52,19 +51,16 @@ import {
   exitNoPendingTasks,
   finalizeSuccess,
   finalizeTerminal,
-  pauseForMissingPlanOutcome,
   persistTaskUpdate,
   recordDecision,
   syncLoopTask,
 } from "./react-finalize.ts";
 import { callModelForIteration } from "./react-llm-call.ts";
 import { handleTerminationCheck } from "./react-termination-check.ts";
-import { advanceTask, handleTextResponse } from "./react-text-branch.ts";
-import { checkPlanTaskOutcome, PLAN_TASK_OUTCOME_TOOL, usesPlanTaskOutcome } from "./plan-task-outcome.ts";
+import { handleTextResponse } from "./react-text-branch.ts";
 import { executeIterationTools, recordSkippedCall } from "./react-tool-exec.ts";
-import { forcedFinalReport, forcedFinalReportWithStatus, PLANNER_FORCED_REPORT_INSTRUCTION, PLANNER_BUDGET_DEGRADED_MARKER } from "./react-forced-report.ts";
+import { forcedFinalReport, forcedFinalReportWithStatus } from "./react-forced-report.ts";
 import { appendGeneratedFileLinks, formatGeneratedFileLinks } from "./generated-files.ts";
-import { buildUpstreamRelay } from "./upstream-relay.ts";
 
 // ── ReAct Loop (Enhanced Tool-Calling Stage) ───────────────
 
@@ -84,7 +80,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   void _mpf;
   void _mrr;
 
-  const planTaskProtocol = usesPlanTaskOutcome(opts);
   const scopedTask = opts.singleSpecTask ? selectedSpecTask(opts) : undefined;
   if (opts.singleSpecTask && !scopedTask) {
     return {
@@ -138,10 +133,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       ? { ...restored, maxRepairAttempts: autoFixMaxAttempts }
       : createTaskRunState(opts.sessionId, autoFixMaxAttempts);
   }
-  if (planTaskProtocol && taskRunState) {
-    // 会话级验证可能来自上次后验失败；它不是当前步骤或本次重验的证据。
-    taskRunState = { ...taskRunState, repairAttempts: 0, verification: createTaskRunState(opts.sessionId).verification };
-  }
   const autoFixState = createAutoFixState();
   /** 是否在本轮执行过会触发验证的文件改动（用于成功门禁）。 */
   const hadFileModifyingTools = false;
@@ -150,7 +141,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
 
   // ── Task-driven state (需要在 termination config 之前) ──
   const taskDriven = (opts.mode === "agent" || opts.mode === "spec") && Array.isArray(opts.activeTasks) && opts.activeTasks.length > 0;
-  const tasks: TaskItem[] = taskDriven ? opts.activeTasks!.map((task) => planTaskProtocol ? structuredClone(task) : { ...task }) : [];
+  const tasks: TaskItem[] = taskDriven ? opts.activeTasks!.map((task) => ({ ...task })) : [];
   /** Stable messages prefix at loop entry (system/context/decompose/user). */
   const messagePrefixLen = messages.length;
   const turnInformationTask: TaskItem | null = !taskDriven ? (transientInformationTask ?? null) : null;
@@ -200,16 +191,13 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     taskRunState,
     autoFixState,
     hadFileModifyingTools,
+    taskTouchedBaseline: toolCtx.touchedPaths?.length ?? 0,
     autoFixFailureSummary,
     thinking: args.thinking,
     tasks,
     currentTask: null,
     messagePrefixLen,
-    taskReports: planTaskProtocol ? tasks.flatMap((task) => {
-      const { status, result } = task;
-      return (status === "completed" || status === "failed") && result?.trim()
-        ? [{ taskId: task.id, executionGuidance: task.executionGuidance, status, report: result }] : [];
-    }) : [],
+    taskReports: [],
     upstreamRelays: new Map(),
     terminationConfig,
     loopState,
@@ -238,8 +226,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     // 去用别的手段达成同一个已被拦下的目标。
     handoffRequested: false,
     handoffReport: "",
-    // 子代理调用 submit_plan / submit_report 后置值：交付物已提交，本轮以
-    // 提交文本收尾（Planner 计划 / Explore 报告共用同一结构性收口机制）。
+    // 子代理调用 submit_report 后置值：交付物已提交，本轮以提交文本收尾。
     submittedToolName: null,
     submittedText: "",
   };
@@ -247,7 +234,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
 
   applyRunEvent(ctx, { type: "phase_changed", taskId: opts.sessionId, phase: "executing" });
 
-  // ── Hard step-driver state (approved plan tasks in agent mode) ──
+  // ── Hard step-driver state (structured task list in agent mode) ──
   // taskDriven, tasks 已在上面定义
   if (ctx.taskDriven) {
     const selected = ctx.tasks.find((task) => task.id === opts.currentTaskId);
@@ -257,14 +244,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         ? selected
         : selectNextPendingTask(selected ? [selected, ...ctx.tasks.filter((task) => task !== selected)] : ctx.tasks);
     if (ctx.currentTask) {
-      // 只有尚未执行的任务才可以初始化为空；旧的执行中快照不证明此前未改动。
-      if (planTaskProtocol && ctx.currentTask.status === "pending") ctx.currentTask.planChangedPaths ??= [];
       ctx.currentTask.status = "in_progress";
       await persistTaskUpdate(ctx, ctx.currentTask.id);
-      if (planTaskProtocol && ctx.currentTask.dependsOn.length > 0) {
-        const relay = await buildUpstreamRelay(ctx, ctx.currentTask);
-        if (relay) ctx.upstreamRelays.set(ctx.currentTask.id, relay);
-      }
     }
   }
 
@@ -276,8 +257,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // 这里不覆盖）：直接改共享的 ctx.tasks——applyTaskListOps 原地修改保持数组
   // 引用，text-branch 的任务推进与 react-llm-call 每轮重注入的
   // formatCurrentTaskContext 看到的都是同一份；持久化走既有 persistTaskUpdate
-  // 通路（activePlan 写回 .active meta + task_update 事件下发 UI）。
-  if (ctx.taskDriven && !opts.singleSpecTask && !planTaskProtocol && !ctx.opts.updateTasks) {
+  // 通路（task_update 事件下发 UI，Spec 任务另写回 .active meta）。
+  if (ctx.taskDriven && !opts.singleSpecTask && !ctx.opts.updateTasks) {
     ctx.toolCtx.updateTasks = async (ops) => {
       const applied = applyTaskListOps(ctx.tasks, ops);
       if (!applied.ok) return applied;
@@ -316,10 +297,10 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     }
 
     // Update working memory with current plan step
-    if (ctx.currentStep) {
+    if (ctx.currentStep && ctx.memory.working.taskPlan) {
       ctx.currentStep.status = "in_progress";
-      ctx.memory.working.activePlan!.currentStep = ctx.plan!.steps.indexOf(ctx.currentStep);
-      ctx.memory.working.activePlan!.progress = `Executing step: ${ctx.currentStep.description}`;
+      ctx.memory.working.taskPlan.currentStep = ctx.plan!.steps.indexOf(ctx.currentStep);
+      ctx.memory.working.taskPlan.progress = `Executing step: ${ctx.currentStep.description}`;
     }
 
     // Earlier history is compacted before this loop into a separate LLM-generated
@@ -368,12 +349,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     // Collect calls whose name, even after normalization, does not match any
     // known tool — surface them as a synthetic tool-result error so the model
     // learns the correct name instead of repeating the mistake.
-    const nativeOutcome = planTaskProtocol ? choice.tool_calls?.find((call) => call.function.name === PLAN_TASK_OUTCOME_TOOL) : undefined;
-    const malformedOutcomeBatch = !!nativeOutcome && (finishReason === "length" || choice.tool_calls?.length !== 1 || normalized.length !== 1);
-    const unknownCalls = malformedOutcomeBatch ? [] : normalized.filter((c) => !known.has(c.name));
-    const calls = normalized.filter((c) => !malformedOutcomeBatch && known.has(c.name)
-      && (c.name !== "submit_plan" || finishReason !== "length")
-      && (c.name !== PLAN_TASK_OUTCOME_TOOL || nativeOutcome?.id === c.id)
+    const unknownCalls = normalized.filter((c) => !known.has(c.name));
+    const calls = normalized.filter((c) => known.has(c.name)
       && (!opts.singleSpecTask || (
       !SPEC_TASK_WORKFLOW_TOOLS.has(c.name) &&
       // A prose example of a terminal call is not a task outcome.
@@ -431,52 +408,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
     }
     const touchedBefore = toolCtx.touchedPaths?.length ?? 0;
-    const planChanges = new Set<string>();
-    const current = ctx.currentTask;
-    let planPathsUpdated = false;
-    if (planTaskProtocol && current) {
-      ctx.toolCtx = { ...toolCtx, onFileChange: (operation, path, fingerprint) => {
-        const rel = relative(toolCtx.workspaceRoot, resolve(toolCtx.workspaceRoot, path)).replaceAll("\\", "/");
-        if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return;
-        const key = (p: string) => process.platform === "win32" ? p.toLowerCase() : p;
-        const samePath = (p: string) => key(p) === key(rel);
-        ctx.planTaskCommandExits?.clear();
-        if (ctx.taskRunState) {
-          ctx.taskRunState = { ...ctx.taskRunState, verification: createTaskRunState(opts.sessionId).verification };
-        }
-        if (operation === "write") {
-          if (![...planChanges].some(samePath)) planChanges.add(rel);
-          if (current.planChangedPaths && !current.planChangedPaths.some(samePath)) {
-            current.planChangedPaths.push(rel);
-            if (fingerprint !== undefined) current.planChangeBaselines = { ...current.planChangeBaselines, [rel]: fingerprint };
-            planPathsUpdated = true;
-          }
-        } else {
-          // checkpoint 撤销不一定回到计划基线：只删除已确认完全恢复的路径。
-          const recorded = current.planChangedPaths?.find(samePath);
-          const baselines = current.planChangeBaselines;
-          if (recorded !== undefined && fingerprint !== undefined && baselines
-            && Object.hasOwn(baselines, recorded) && baselines[recorded] === fingerprint) {
-            current.planChangedPaths = current.planChangedPaths!.filter((path) => !samePath(path));
-            delete baselines[recorded];
-            planPathsUpdated = true;
-          }
-          // 其他任务的交付结果已提交，仍需在后验中核对，不随当前任务的撤销移除。
-          for (const path of planChanges) if (samePath(path)) planChanges.delete(path);
-          if (current.planChangedPaths?.some(samePath)) planChanges.add(rel);
-          ctx.autoFixState = createAutoFixState();
-          ctx.autoFixFailureSummary = null;
-          if (ctx.taskRunState) ctx.taskRunState = { ...ctx.taskRunState, phase: "executing", repairAttempts: 0 };
-        }
-      } };
-    }
-    let toolOutcome: Awaited<ReturnType<typeof executeIterationTools>>;
-    try {
-      toolOutcome = await executeIterationTools(ctx, i, calls, content, finishReason, responseUsage);
-    } finally {
-      ctx.toolCtx = toolCtx;
-      if (current && planPathsUpdated) await persistTaskUpdate(ctx, current.id);
-    }
+    const toolOutcome = await executeIterationTools(ctx, i, calls, content, finishReason, responseUsage);
     const touchedThisIteration = toolCtx.touchedPaths?.slice(touchedBefore) ?? [];
     if (toolSignal?.aborted) {
       writeEventLog({
@@ -524,9 +456,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       }, "blocked");
     }
 
-    // ── 结构性收口：submit_plan / submit_report 已调用，本轮以提交的交付物成功收尾 ──
-    // 子代理（Planner 计划 / Explore 报告）的机械出口：模型不再需要"自发输出
-    // 纯文本"才算完成，交付文本从工具参数直达终态，绕开弱模型永不收敛的失败模式。
+    // ── 结构性收口：submit_report 已调用，本轮以提交的交付物成功收尾 ──
+    // Explore 子代理的机械出口：模型不再需要"自发输出纯文本"才算完成，
+    // 交付文本从工具参数直达终态，绕开弱模型永不收敛的失败模式。
     if (ctx.submittedToolName) {
       // 剩余调用不再执行：按原顺序补记占位 tool result，保持协议与 history 确定性。
       let ti = nextTi;
@@ -585,9 +517,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       for (let ti = nextTi; ti < calls.length; ti++) recordSkippedCall(ctx, calls[ti]!, openaiCalls[ti]!.id);
     }
     // ── Auto-Fix Verification: auto type-check after file modifications ──
-    const dirtyFiles = planTaskProtocol ? [...planChanges]
-      : opts.singleSpecTask ? [...new Set(touchedThisIteration)] : getDirtyFiles(calls);
-    if (!planTaskProtocol && dirtyFiles.length > 0) ctx.hadFileModifyingTools = true;
+    const dirtyFiles = opts.singleSpecTask ? [...new Set(touchedThisIteration)] : getDirtyFiles(calls);
+    if (dirtyFiles.length > 0) ctx.hadFileModifyingTools = true;
     if (opts.singleSpecTask && ctx.taskRunState && dirtyFiles.length > 0) {
       // A check from before the latest edit cannot authorize completion.
       ctx.taskRunState = {
@@ -595,17 +526,13 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         verification: createTaskRunState(opts.sessionId).verification,
       };
     }
-    // 续跑不复用上回合的验收证据；有历史写入而未获本轮自动检查时重新验证。
-    const verificationFiles = planTaskProtocol && (dirtyFiles.length > 0
-      || (ctx.planTaskOutcome?.status === "completed" && !ctx.taskRunState?.verification.checks.length))
-      ? ctx.currentTask?.planChangedPaths ?? dirtyFiles : dirtyFiles;
-    if (autoFixEnabled && verificationFiles.length > 0 && opts.mode !== "spec" && opts.enableAutoFix !== false
+    if (autoFixEnabled && dirtyFiles.length > 0 && opts.mode !== "spec" && opts.enableAutoFix !== false
       && (!opts.singleSpecTask || (ctx.specTaskReport?.status !== "failed" && opts.enableVerification !== false))) {
       const changes = toolCtx.projectInformationChanges;
       const verifiedCommands: Promise<void>[] = [];
       const fixResult = await autoFixAfterTools(
         toolCtx.workspaceRoot,
-        verificationFiles,
+        dirtyFiles,
         ctx.autoFixState,
         {
           maxAttempts: autoFixMaxAttempts,
@@ -675,22 +602,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         : response;
     }
 
-    if (ctx.planTaskOutcome && ctx.currentTask) {
-      if (toolSignal?.aborted) {
-        return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
-      }
-      const hasEdits = !!ctx.currentTask.planChangedPaths?.length;
-      const automatic = hasEdits ? ctx.taskRunState?.verification : undefined;
-      const automaticError = ctx.autoFixState.hasUnresolvedErrors && !automatic?.checks.length
-        ? ctx.autoFixState.lastErrors || "验证引擎未返回证据" : undefined;
-      const checked = checkPlanTaskOutcome(ctx.planTaskOutcome, ctx.currentTask, ctx.planTaskCommandExits,
-        automatic, hasEdits, automaticError);
-      if (checked.verification) applyRunEvent(ctx, { type: "verification_completed", taskId: opts.sessionId, result: checked.verification });
-      const advanced = await advanceTask(ctx, checked.outcome);
-      if (advanced.kind === "return") return advanced.result;
-      continue;
-    }
-
     logReasoningStep(ctx.reasoningTrace, {
       type: "action",
       content: `Executed ${calls.length} tool calls: ${calls.map((c: typeof calls[0]) => c.name).join(", ")}`,
@@ -712,37 +623,24 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   if ((opts.signal ?? toolCtx.signal)?.aborted) {
     return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
   }
-  const isPlannerLoop = opts.plannerLoop === true;
   const isExploreLoop = opts.exploreLoop === true;
   opts.onEvent?.({
     type: "warning",
-    message: isPlannerLoop
-      ? `Planner 调研预算已耗尽（${maxIter} 次迭代），将基于已收集的证据强制生成计划。`
-      : isExploreLoop
-        ? `Explore 调研预算已耗尽（${maxIter} 次迭代），将基于已收集的证据强制生成报告。`
-        : `已达到最大迭代限制（${maxIter} 次），任务可能尚未完成。可在流水线设置中调高"Max model/tool iterations"后重试。`,
+    message: isExploreLoop
+      ? `Explore 调研预算已耗尽（${maxIter} 次迭代），将基于已收集的证据强制生成报告。`
+      : `已达到最大迭代限制（${maxIter} 次），任务可能尚未完成。可在流水线设置中调高"Max model/tool iterations"后重试。`,
   });
 
   const blockedReason = `已达到最大迭代限制（${maxIter} 次）`;
-  if (ctx.currentTask && planTaskProtocol) return pauseForMissingPlanOutcome(ctx, ctx.lastAssistant, blockedReason);
   // 没有任何结论文本时，先做一次无工具的强制总结，保证父智能体拿到
   // 已收集到的发现，而不是空占位语。未启用（主循环）时沿用历史摘要兜底。
   let finalText: string;
-  let reportRecovered = false;
-  if ((isPlannerLoop || isExploreLoop) && opts.forcedFinalReportOnLimit) {
-    // 子代理调研循环：过渡性文本（"现在读取X…"）不算报告，一律按报告契约
-    // 强制收口（Planner 自由格式方案 / Explore Searched-Findings-Gaps），保证
-    // 打满上限时交付的是真报告而不是一句过渡文本。
-    // Planner 拿到新的非空报告即可降级收口；调用失败后的历史文本不算新报告。
-    // Explore 维持 blocked，让父级看到 partial 标注（发现可能不完整是事实）。
-    const forced = await forcedFinalReportWithStatus(
-      ctx,
-      blockedReason,
-      isPlannerLoop ? PLANNER_FORCED_REPORT_INSTRUCTION : undefined,
-    );
+  if (isExploreLoop && opts.forcedFinalReportOnLimit) {
+    // Explore 子代理调研循环：过渡性文本（"现在读取X…"）不算报告，一律按
+    // Searched-Findings-Gaps 报告契约强制收口，维持 blocked，让父级看到
+    // partial 标注（发现可能不完整是事实）。
+    const forced = await forcedFinalReportWithStatus(ctx, blockedReason);
     finalText = forced.text;
-    reportRecovered = isPlannerLoop && forced.fromModel && forced.text.trim().length > 0;
-    if (reportRecovered) finalText = `${finalText}\n\n${PLANNER_BUDGET_DEGRADED_MARKER}`;
   } else if (opts.forcedFinalReportOnLimit && !ctx.lastAssistant.trim()) {
     finalText = await forcedFinalReport(ctx, blockedReason);
   } else {
@@ -755,18 +653,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   if ((opts.signal ?? toolCtx.signal)?.aborted) {
     return finalizeTerminal(ctx, { lastAssistant: finalText, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
   }
-  if (reportRecovered) {
-    if (finalText.trim()) {
-      ctx.history.push({ role: "assistant", content: finalText });
-      opts.onEvent?.({ type: "assistant_delta", text: finalText });
-    }
-    return finalizeSuccess(ctx, {
-      lastAssistant: finalText,
-      aborted: false,
-      correctionCount: ctx.correctionCount,
-    });
-  }
-
   // 达迭代上限不是成功：标记 blocked，避免绕过成功门禁。
   return finalizeTerminal(ctx, {
     lastAssistant: finalText,

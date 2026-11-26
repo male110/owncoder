@@ -33,7 +33,7 @@ function makeContext(mode: "spec" | "agent", history: ChatTurn[]): SchedulerCont
   } as unknown as SchedulerContext;
 }
 
-describe("plan 模式历史对话传递", () => {
+describe("历史对话传递与任务分解流水线", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });

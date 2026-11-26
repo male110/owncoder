@@ -1,6 +1,5 @@
 import { promises as fs } from "node:fs";
 import { dirname } from "node:path";
-import { isPlanPath } from "../../plans.ts";
 import { snapshotFileBeforeWrite } from "../checkpoint.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
 import { assertPlanMutationAllowed, fail } from "./shared.ts";
@@ -137,7 +136,6 @@ export async function toolWrite(
   ctx.readSet.add(rel);
   if (!external) {
     ctx.touchedPaths?.push(rel);
-    if (isPlanPath(rel)) ctx.lastPlanPath = rel;
     ctx.index.invalidate(rel);
     void ctx.index.ragUpdate?.(ctx.workspaceRoot, [], [rel], []);
   }

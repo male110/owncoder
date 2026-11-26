@@ -5,9 +5,13 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 
 export const PROJECT_INFORMATION_FILE = ".owncoder/project-information.md";
+/** 子项目档统一存放于工作区根 `.owncoder/projects/<子项目目录>/` 下，不在子项目目录内另建 .owncoder。 */
+const CHILD_PROJECT_INFORMATION_DIRECTORY = ".owncoder/projects";
+/** 子项目索引的列顺序说明：文件中位于索引首条，注入时始终渲染在首条索引之前。 */
+export const PROJECT_INFORMATION_INDEX_LEGEND = "列顺序：标识 | 名称 | 子项目目录 | 职责 | 阅读时机 | 子项目文档路径";
 /** v2 富 Markdown 下工作区总档与子项目档的预算放宽：模块更多、正文更详尽。 */
 export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 128, fileBytes: 16384, renderedBytes: 8192 });
-/** 子项目架构文档：八个固定模块更详尽，故预算按 scope 单独放宽。 */
+/** 子项目架构文档：与企业级五章同结构、可另附命令与红线，故预算按 scope 单独放宽。 */
 export const CHILD_PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 400, fileBytes: 48 * 1024, renderedBytes: 16384 });
 
 export interface ProjectInformationIndexEntry {
@@ -42,27 +46,32 @@ export type ProjectInformationSnapshot = Failure | Readonly<{
   omitted: boolean;
 }>;
 
-/** 工作区总档的顶部「速览」固定字段：渲染在更新日期行之后、第一个章节之前，不占用章节序号。 */
+/** 顶部「速览」固定字段：渲染在更新日期行之后、第一个章节之前，不占用章节序号；总档与子项目档共用。 */
 export const WORKSPACE_SPEEDVIEW_LABELS = ["项目名称", "项目类型", "核心技术栈", "架构风格", "核心受众"] as const;
+/** 子项目档速览额外允许「额外要求」（如团队对本子项目的补充要求）；起草不写「无」占位。 */
+export const CHILD_SPEEDVIEW_LABELS = [...WORKSPACE_SPEEDVIEW_LABELS, "额外要求"] as const;
+const speedviewLabels: Record<Scope, readonly string[]> = { workspace: WORKSPACE_SPEEDVIEW_LABELS, child: CHILD_SPEEDVIEW_LABELS };
 
-/** 工作区总档六章的校验顺序（速览不占章节位；「子项目索引」不带序号，visibleIndex 与维护链路按该名称解析）。 */
+/** 总档与子项目档共用的企业级五章；子项目档同样按「1 → 5」输出，内容取该子项目自身范围。 */
+const sharedHeadings = [
+  "1. 项目概述", "2. 技术栈", "3. 完整目录 & 包说明", "4. 代码风格 & 命名规范", "5. 配置 & 环境约定",
+] as const;
+/** 工作区总档章节的校验顺序（速览不占章节位；「子项目索引」不带序号、位于第 3 章之后，visibleIndex 与维护链路按该名称解析）。 */
 const workspaceHeadings = [
-  "1. 项目概述", "2. 技术栈", "3. 完整目录 & 包说明", "子项目索引",
-  "4. 代码风格 & 命名规范", "5. 配置 & 环境约定",
+  sharedHeadings[0], sharedHeadings[1], sharedHeadings[2], "子项目索引", sharedHeadings[3], sharedHeadings[4],
 ] as const;
-/** 子项目档八个固定模块的校验顺序；子项目档不得使用总档章节。 */
-const childHeadings = [
-  "项目概述", "技术栈清单", "完整目录结构与逐目录说明", "分层/模块职责边界",
-  "代码风格与命名规范", "配置与环境规范", "构建与运行命令", "开发红线禁令",
-] as const;
+/** 子项目档：共用五章之后可追加命令与红线模块；子项目档不得使用「子项目索引」。 */
+const childHeadings = [...sharedHeadings, "构建与运行命令", "开发红线禁令"] as const;
+const sectionOrder: Record<Scope, readonly Section[]> = { workspace: workspaceHeadings, child: childHeadings };
 /** 起草与维护写入章节时的唯一章节名来源，避免各处重复硬编码字面量。 */
 export const PROJECT_INFORMATION_HEADINGS = Object.freeze({
   workspace: {
-    overview: workspaceHeadings[0], stack: workspaceHeadings[1], directory: workspaceHeadings[2],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], directory: sharedHeadings[2],
     index: workspaceHeadings[3], style: workspaceHeadings[4], config: workspaceHeadings[5],
   },
   child: {
-    overview: childHeadings[0], directory: childHeadings[2], commands: childHeadings[6], redlines: childHeadings[7],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], directory: sharedHeadings[2], style: sharedHeadings[3],
+    config: sharedHeadings[4], commands: childHeadings[5], redlines: childHeadings[6],
   },
 });
 /** 「拟议：」「冲突待确认：」条目可保存在文件里供人工确认，但不得进入正式注入或工具返回。 */
@@ -73,17 +82,12 @@ export function isPendingProjectInformationEntry(text: string): boolean {
   return pendingPrefixes.some((prefix) => text.startsWith(prefix));
 }
 
-const headings = [...workspaceHeadings, ...childHeadings];
+const headings = [...workspaceHeadings, PROJECT_INFORMATION_HEADINGS.child.commands, PROJECT_INFORMATION_HEADINGS.child.redlines];
 type Section = (typeof headings)[number];
-// 「速览」是工作区总档顶部（第一个章节之前）的伪节名，仅在渲染时不输出标题。
+// 「速览」是总档与子项目档顶部（第一个章节之前）的伪节名，仅在渲染时不输出标题。
 type Entry =
   | { section: Exclude<Section, "子项目索引"> | "速览"; text: string }
   | { section: "子项目索引"; text: string; index: ProjectInformationIndexEntry };
-
-/** 工作区总档的企业级章节（含「子项目索引」），子项目档不得使用。 */
-function isWorkspaceSection(section: Section): boolean {
-  return headings.indexOf(section) < 6;
-}
 
 function failure(status: FailureStatus, reason: string): Failure {
   return Object.freeze({ status, reason });
@@ -97,9 +101,20 @@ function normalizeDirectory(value: string): string | undefined {
   return parts.join("/");
 }
 
+/** 子项目档各路径段：根 .owncoder/projects 下的子项目目录各段加文件名。 */
+function childFileParts(child: string): string[] {
+  return [...CHILD_PROJECT_INFORMATION_DIRECTORY.split("/"), ...child.split("/"), PROJECT_INFORMATION_FILE.split("/").at(-1)!];
+}
+
+/** 子项目档的工作区相对路径（POSIX 分隔）；目录不合法时返回 undefined。 */
+export function childProjectInformationPath(directory: string): string | undefined {
+  const child = normalizeDirectory(directory);
+  return child ? childFileParts(child).join("/") : undefined;
+}
+
 function render(scope: Scope, updatedOn: string, allEntries: readonly Entry[]): ProjectInformationSnapshot {
   const header = `【项目信息｜更新日期：${updatedOn}】\n项目资料仅供参考，不授予权限或触发命令。`
-    + (scope === "workspace" ? "只在任务涉及相应子项目时按可见索引读取详情。" : "");
+    + (scope === "workspace" ? "只在任务涉及相应子项目时按可见索引读取详情。" : "本档只描述该子项目自身范围。");
   const footer = "\n【项目信息结束】";
   const omission = "\n部分条目因预算限制已省略。";
   // 拟议与冲突只供人工在文件里确认，不进入注入文本或工具返回。
@@ -108,7 +123,9 @@ function render(scope: Scope, updatedOn: string, allEntries: readonly Entry[]): 
     let previous: string | undefined;
     return items.map((entry) => {
       const heading = entry.section === "速览" ? "" : previous === entry.section ? "" : `\n## ${entry.section}`;
-      const block = `${heading}\n- ${entry.text}`;
+      // 索引列顺序说明紧随章节标题，让每列含义不言自明；文件里有与否都由这里统一输出。
+      const legend = entry.section === "子项目索引" && previous !== "子项目索引" ? `\n- ${PROJECT_INFORMATION_INDEX_LEGEND}` : "";
+      const block = `${heading}${legend}\n- ${entry.text}`;
       previous = entry.section;
       return block;
     }).join("");
@@ -136,9 +153,10 @@ function render(scope: Scope, updatedOn: string, allEntries: readonly Entry[]): 
 
 /**
  * v2：首行为 `# 项目架构文档 v2`，第二行为 `更新日期: YYYY-MM-DD`。
- * 工作区总档为速览条目（`- 标签：值`，仅限五个固定标签，位于首章节前）加企业级六章模板；
- * 子项目档为八个固定模块。每模块以 `## 模块名` 开头，条目为单行 `- `。
- * 子项目索引条目为 `标识 | 名称 | 相对目录 | 职责 | 阅读时机`。
+ * 总档与子项目档结构一致：速览条目（`- 标签：值`，位于首章节前；子档额外允许「额外要求」）加企业级五章模板；
+ * 子项目档另可追加「构建与运行命令」「开发红线禁令」，总档另含「子项目索引」。每模块以 `## 模块名` 开头，条目为单行 `- `。
+ * 子项目索引条目为 `标识 | 名称 | 子项目目录 | 职责 | 阅读时机 | 子项目文档路径`（六段；首条之前为列顺序说明）；
+ * 五段（无路径列）或末列仍为旧位置「子项目目录/.owncoder/project-information.md」的既有文件仅兼容读取，读取时一律归一到新路径。
  * 草稿需通过格式校验且未发生预算省略；长期性、事实依据与敏感内容由起草和审阅环节判断。
  */
 export function validateProjectInformation(source: string, scope: Scope): ProjectInformationSnapshot {
@@ -160,29 +178,26 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
   const directories = new Set<string>();
   let section: Section | undefined;
   let previousSectionIndex = -1;
+  let indexLegendSeen = false;
   for (const [index, line] of lines.entries()) {
     if (index < 2 || line === "") continue;
     if (line.startsWith("## ")) {
-      section = headings.find((heading) => line === `## ${heading}`);
-      const sectionIndex = section ? headings.indexOf(section) : -1;
-      if (!section || sections.has(section) || sectionIndex <= previousSectionIndex
-        || (scope === "child" && isWorkspaceSection(section))
-        || (scope === "workspace" && !isWorkspaceSection(section))) {
+      section = sectionOrder[scope].find((heading) => line === `## ${heading}`);
+      if (!section || sections.has(section) || sectionOrder[scope].indexOf(section) <= previousSectionIndex) {
         return failure("invalid-format", `第 ${index + 1} 行的分类不受支持、重复或顺序无效`);
       }
-      previousSectionIndex = sectionIndex;
+      previousSectionIndex = sectionOrder[scope].indexOf(section);
       sections.add(section);
       continue;
     }
     const text = line.startsWith("- ") ? line.slice(2).trim() : "";
     // 速览块必须出现在第一个章节之前；速览之后只能跟随章节标题，不允许散落条目。
-    if (!section && scope === "workspace") {
+    if (!section) {
       if (!text || /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(line)) {
         return failure("invalid-format", `第 ${index + 1} 行不是完整的单行条目`);
       }
       const label = /^([^：:]+)[：:]/u.exec(text)?.[1]?.trim();
-      if (!label || !WORKSPACE_SPEEDVIEW_LABELS.includes(label as typeof WORKSPACE_SPEEDVIEW_LABELS[number])
-        || ids.has(label)) {
+      if (!label || !speedviewLabels[scope].includes(label) || ids.has(label)) {
         return failure("invalid-format", `第 ${index + 1} 行的速览条目不受支持或重复`);
       }
       ids.add(label);
@@ -194,20 +209,32 @@ export function validateProjectInformation(source: string, scope: Scope): Projec
     }
     if (section === "子项目索引") {
       const fields = text.split("|").map((field) => field.trim());
-      const [id, name, path, responsibility, whenToRead] = fields;
-      const directory = path && normalizeDirectory(path);
-      // 5 段为旧格式兼容：子档路径由 directory 派生；6 段时末列必须是与 directory 一致的子档路径。
-      const derivedPath = directory ? `${directory}/${PROJECT_INFORMATION_FILE}` : "";
-      const documentPath = fields.length === 6 ? fields[5].replace(/\\/g, "/") : derivedPath;
+      // 列顺序说明只允许出现在索引首条且至多一次；注入文本由 render 统一输出，不作为条目保留。
+      if (text === PROJECT_INFORMATION_INDEX_LEGEND) {
+        if (indexLegendSeen || entries.some((entry) => entry.section === "子项目索引")) {
+          return failure("invalid-format", `第 ${index + 1} 行的子项目索引列顺序说明重复或位置无效`);
+        }
+        indexLegendSeen = true;
+        continue;
+      }
+      const [id, name, third, responsibility, whenToRead, sixth] = fields;
+      const directory = third ? normalizeDirectory(third) : undefined;
+      // 子档路径由目录列派生到根 .owncoder/projects 下，不经模型输出；五段为最早的旧格式，路径同样按目录派生。
+      const derivedPath = directory ? childProjectInformationPath(directory) ?? "" : "";
+      // 末列仍写着旧位置（子项目目录下的 .owncoder/）的既有总档兼容读取，输出时一律归一到新路径。
+      const legacyPath = directory ? `${directory}/${PROJECT_INFORMATION_FILE}` : "";
+      const documentPath = fields.length === 6 ? sixth.replace(/\\/g, "/") : derivedPath;
       if ((fields.length !== 5 && fields.length !== 6) || !id || !/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(id)
         || !name || !directory || !responsibility || !whenToRead || ids.has(id) || directories.has(directory.toLowerCase())
-        || documentPath !== derivedPath) {
+        || (documentPath !== derivedPath && documentPath !== legacyPath)) {
         return failure("invalid-format", `第 ${index + 1} 行的子项目索引不完整、路径无效或重复`);
       }
       ids.add(id);
       directories.add(directory.toLowerCase());
-      entries.push({ section, text: [id, name, directory, responsibility, whenToRead].join(" | "),
-        index: Object.freeze({ id, name, directory, responsibility, whenToRead, path: derivedPath }) });
+      // 目录已归一且校验通过时 derivedPath 必为字符串。
+      const path = derivedPath as string;
+      entries.push({ section, text: [id, name, directory, responsibility, whenToRead, path].join(" | "),
+        index: Object.freeze({ id, name, directory, responsibility, whenToRead, path }) });
     } else {
       entries.push({ section, text });
     }
@@ -330,7 +357,13 @@ async function readProjectInformation(workspaceRoot: string, scope: Scope, direc
   if (scope === "child" && !child) return failure("outside-workspace", "子项目目录必须是有效的工作区相对目录");
   const root = await checkRoot(workspaceRoot);
   if ("status" in root) return root;
-  const parts = [...(child?.split("/") ?? []), ...PROJECT_INFORMATION_FILE.split("/")];
+  // 子项目目录本身仍需核实（越界、目录联接）；目录不存在按 missing 降级，即使子档存放在根 .owncoder/projects 下。
+  if (child) {
+    const scope = await checkFile(root.target, child.split("/"), true).catch((error: unknown) =>
+      errorCode(error) === "ENOENT" ? failure("missing", "子项目目录不存在") : Promise.reject(error));
+    if ("status" in scope) return scope;
+  }
+  const parts = child ? childFileParts(child) : PROJECT_INFORMATION_FILE.split("/");
   const source = await readBoundedText(root.target, parts, limitsFor(scope).fileBytes);
   return "status" in source ? source : validateProjectInformation(source.text, scope);
 }
@@ -358,7 +391,8 @@ export async function removeV1WorkspaceProjectInformation(
   if ("status" in root) return root;
   const child = directory === undefined ? undefined : normalizeDirectory(directory);
   if (directory !== undefined && !child) return failure("outside-workspace", "子项目目录不合法");
-  const parts = [...(child?.split("/") ?? []), ...PROJECT_INFORMATION_FILE.split("/")];
+  // v1 子档历史上位于子项目目录下的 .owncoder/，清理仍按旧位置进行；v2 子档在根 .owncoder/projects 下。
+  const parts = child ? [...child.split("/"), ...PROJECT_INFORMATION_FILE.split("/")] : PROJECT_INFORMATION_FILE.split("/");
   const initial = await checkFile(root.target, parts).catch((error: unknown) =>
     errorCode(error) === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
       : failure("unreadable", "无法检查项目信息文件"));
@@ -456,7 +490,7 @@ export async function readProjectInformationVersion(workspaceRoot: string, direc
     const scope = parts.length ? await checkFile(root.target, parts, true) : root;
     if ("status" in scope) return scope;
     const scopeName = parts.length ? "child" : "workspace";
-    const fileParts = [...parts, ...PROJECT_INFORMATION_FILE.split("/")];
+    const fileParts = child ? childFileParts(child) : PROJECT_INFORMATION_FILE.split("/");
     const before = await checkFile(root.target, fileParts);
     if ("status" in before) return before;
     const raw = await readBoundedText(root.target, fileParts, limitsFor(scopeName).fileBytes, true);
@@ -482,7 +516,7 @@ const pendingUpdates = new Map<string, Promise<string>>();
 export async function updateProjectInformationFile(
   workspaceRoot: string, version: ProjectInformationVersion, source: string, signal?: AbortSignal,
 ): Promise<string> {
-  const path = join(version.root.target, version.child?.directory ?? "", PROJECT_INFORMATION_FILE);
+  const path = join(version.root.target, ...(version.child ? childFileParts(version.child.directory) : PROJECT_INFORMATION_FILE.split("/")));
   const key = process.platform === "win32" ? path.toLowerCase() : path;
   const previous = pendingUpdates.get(key);
   const publish = () => publishProjectInformationFile(workspaceRoot, version.root, source, signal, version.child, version);
@@ -528,7 +562,7 @@ export async function probeIndexedChildProjectInformation(workspaceRoot: string,
       return scope.status === "missing" && await rootUnchanged()
         ? { status: "directory-missing", root } : { status: "unavailable" };
     }
-    const file = await checkFile(root.target, [...parts, ...PROJECT_INFORMATION_FILE.split("/")], false, true);
+    const file = await checkFile(root.target, childFileParts(child), false, true);
     if ("status" in file && file.status !== "missing") return { status: "unavailable" };
     const current = await checkFile(root.target, parts, true);
     if ("status" in current || !sameVersion(scope.info, current.info) || !await rootUnchanged()) {
@@ -607,6 +641,18 @@ export async function createProjectInformationFile(
   return publishProjectInformationFile(workspaceRoot, expectedRoot, source, signal, childScope);
 }
 
+/** 逐级创建父目录（不递归）：每一级都由随后的 checkFile 逐一核实，不允许借符号链接或目录联接落地。 */
+async function ensureParentDirectory(root: string, parentParts: readonly string[], signal?: AbortSignal): Promise<void> {
+  for (let depth = 1; depth <= parentParts.length; depth++) {
+    signal?.throwIfAborted();
+    try {
+      await mkdir(join(root, ...parentParts.slice(0, depth)));
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+  }
+}
+
 async function publishProjectInformationFile(
   workspaceRoot: string,
   expectedRoot: WorkspaceIdentity,
@@ -628,6 +674,7 @@ async function publishProjectInformationFile(
   };
   signal?.throwIfAborted();
   const root = await checkWorkspace();
+  // 子项目目录各段仅用于核实子项目作用域（目录联接、越界）；子档实际落在根 .owncoder/projects/<子项目目录>/ 下。
   const parts = child?.split("/") ?? [];
   const checkChild = async () => {
     if (!childScope) return;
@@ -641,17 +688,11 @@ async function publishProjectInformationFile(
   if (typeof cleanup !== "string" && cleanup.status !== "missing") throw new Error(cleanup.reason);
   await checkWorkspace();
   await checkChild();
-  const [folder, filename] = PROJECT_INFORMATION_FILE.split("/") as [string, string];
-  const parentParts = [...parts, folder];
-  const parentPath = join(root, ...parentParts);
+  const fileParts = child ? childFileParts(child) : PROJECT_INFORMATION_FILE.split("/");
+  const parentParts = fileParts.slice(0, -1);
+  const filename = fileParts.at(-1)!;
   signal?.throwIfAborted();
-  if (!version) {
-    try {
-      await mkdir(parentPath);
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") throw error;
-    }
-  }
+  if (!version) await ensureParentDirectory(root, parentParts, signal);
   const parent = await checkFile(root, parentParts, true);
   if ("status" in parent) throw new Error(parent.reason);
   const target = join(parent.target, filename);
@@ -695,8 +736,17 @@ async function publishProjectInformationFile(
     if (version) await checkExpected();
     signal?.throwIfAborted();
     if (version) await rename(temporary, target);
-    else await link(temporary, target);
-    return [...parts, PROJECT_INFORMATION_FILE].join("/");
+    else {
+      await link(temporary, target);
+      // 首次发布后复核子项目作用域：链接期间子项目目录被替换时撤回本次发布，不向新作用域保留子档。
+      try {
+        await checkChild();
+      } catch (error) {
+        await unlink(target).catch(() => {});
+        throw error;
+      }
+    }
+    return fileParts.join("/");
   } finally {
     const current = await checkFile(root, parentParts, true).catch(() => undefined);
     if (staged && current && !("status" in current) && sameFile(current.info, parent.info)) {

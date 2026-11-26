@@ -79,7 +79,7 @@ export function registerChatHandlers(ctx: IpcContext): void {
         true,
         taskRef,
       );
-      console.log(ts(`ok historyLen=${result.history.length} planPath=${result.lastPlanPath ?? "null"}`));
+      console.log(ts(`ok historyLen=${result.history.length}`));
       console.log(ts(`DETAILED history:`) + ' ' + result.history.map((h, i) => `[${i}] ${h.role}: ${h.content.substring(0, 50)}...`).join(' | '));
       const state = session.getState(sid);
       return {
@@ -87,7 +87,6 @@ export function registerChatHandlers(ctx: IpcContext): void {
         assistantText: result.assistantText,
         ...(taskRef ? { taskOutcome: result.specTaskOutcome } : {}),
         history: result.history,
-        lastPlanPath: result.lastPlanPath,
         lastCheckpointId: state.lastCheckpointId,
         // Use the explicit sid, not state.activeSessionId — the workspace may
         // have switched during sendMessage, making activeSessionId point to a
@@ -129,7 +128,6 @@ export function registerChatHandlers(ctx: IpcContext): void {
         ok: true as const,
         assistantText: result.assistantText,
         history: result.history,
-        lastPlanPath: result.lastPlanPath,
         lastCheckpointId: state.lastCheckpointId,
         sessionId: sid ?? null,
         sessionTitle: state.sessionTitle,

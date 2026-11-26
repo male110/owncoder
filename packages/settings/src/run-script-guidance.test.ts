@@ -7,21 +7,21 @@ import { BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT, BUILTIN_TASK_DECOMPOSE_PROMPT } fro
 // 或编排多次工具调用；嵌套 tools.call 额外消耗嵌套调用预算。此处锁住该规则存在且不再回潮。
 describe("Agent evidence-first discipline", () => {
   it("uses short deterministic rules instead of exploration prose", () => {
-    expect(BUILTIN_AGENT_PROMPT).toContain("## Minimal reading discipline");
+    expect(BUILTIN_AGENT_PROMPT).toContain("## Minimal Reading Discipline");
     expect(BUILTIN_AGENT_PROMPT).toMatch(/Act first/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/end the exploration/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/Reuse what is already in context/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/analyze from it instead of re-reading/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/Tool responses confirm edits/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/do not re-read the file to verify your own change/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/follow the current codebase's existing code style/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/conclude exploration/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Reuse existing context/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Analyze based on it instead of re-reading/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Treat tool responses as confirmation of edits/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/you do not need to read the file again to verify your change/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/follow the existing style, idioms and conventions of the current codebase/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/single responsibility/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/Prefer reusing existing code or mature third-party solutions/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/unless the user explicitly asks/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/reuse only when the existing code's logic and semantics genuinely fit/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/Never contort the implementation to force reuse/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/unless explicitly requested by the user/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/reuse only when the existing logic and semantics genuinely fit/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Do not contort the implementation to force reuse/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/concise, clear comments/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/Map types, document what the keys and values each represent/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/For Map types, document what keys and values each represent/i);
     // 精简后不得回潮成冗长的探索散文
     expect(BUILTIN_AGENT_PROMPT).not.toMatch(/at most ~3 exploratory tool calls/i);
     expect(BUILTIN_AGENT_PROMPT).not.toContain("## Evidence-first execution discipline");
@@ -35,19 +35,20 @@ describe("Agent evidence-first discipline", () => {
     expect(BUILTIN_AGENT_PROMPT).toMatch(/dispatch_agent/);
     // 单一交付的调研/审查只发一个综合 Explore 简报，不得为并行而拆分。
     expect(BUILTIN_AGENT_PROMPT).toMatch(/One assignment, one dispatch/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/never a split of one assignment just to parallelize/);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/read_file` is only for paths already established/);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/Explore reports are evidence/i);
-    // 报告即证据：按引用区间（offset/limit）读取并动手，不整文件重读。
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/read the cited range \(offset\/limit\), not the whole file/);
-    // 顺序依赖的后续派发：先前 Explore 报告的锚点蒸馏进新简报（标记为背景、
-    // 禁止重定位）；不逐字转发报告，也不走 relevantHistory 参数。
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/fold that report's confirmed paths, symbols, and conclusions into the new brief/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/forward distilled anchors — never the report verbatim/);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/never via the relevantHistory parameter/);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/do not split a single assignment merely for parallel execution/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/must be submitted as a self-contained brief via `dispatch_agent`/);
+    // 报告即证据：Explore 报告确认的路径/符号/行号足以直接动手，不重读、不二次派发复核。
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Explore reports serve as authoritative evidence/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/sufficient to proceed; there is no need to re-read files/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Do not dispatch a second Explore to verify facts already established/i);
+    // 顺序依赖的后续派发：先前 Explore 报告的锚点蒸馏进新简报作为背景上下文；
+    // 只传浓缩要点，不逐字转发报告，也不走 relevantHistory 参数。
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/distill the confirmed paths, symbols and conclusions from that report into background context/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Pass only condensed takeaways; do not paste the full report verbatim/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/do not place it in the relevantHistory parameter/i);
     // 续接优先：报告尾注里的 agent id 用于 continueAgentId 续接，保留完整上下文。
     expect(BUILTIN_AGENT_PROMPT).toMatch(/continueAgentId/);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/dispatch again with that id as `continueAgentId`/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Dispatch again with that ID as `continueAgentId`/i);
     // 内联搜索教学不得回潮（read_outline/grep/glob 直调规则已被删除）
     expect(BUILTIN_AGENT_PROMPT).not.toMatch(/read_outline/i);
     expect(BUILTIN_AGENT_PROMPT).not.toContain("Call a single `grep`, `glob`, or `read_file` directly as a top-level tool call");
@@ -58,11 +59,14 @@ for (const [mode, prompt] of [["agent", BUILTIN_AGENT_PROMPT], ["spec", BUILTIN_
   describe(`${mode} run_script guidance`, () => {
     it("carries the promoted tool-selection rule", () => {
       if (mode === "spec") {
-        // spec 模式保留内联搜索：直调规则只锁 spec 侧。
+        // spec 模式保留内联搜索：直调规则与嵌套预算说明只锁 spec 侧。
         expect(prompt).toContain("Call a single `grep`, `glob`, or `read_file` directly as a top-level tool call");
+        expect(prompt).toMatch(/Use `run_script` when JavaScript will materially filter, aggregate, parse, or cross-match/);
+        expect(prompt).toMatch(/consumes a nested-call budget/);
+      } else {
+        // agent 侧无内联搜索：run_script 用于过滤/聚合/解析/交叉核对与编排多次调用。
+        expect(prompt).toMatch(/Use `run_script` when JavaScript is needed to filter, aggregate, parse, cross-check tool results/);
       }
-      expect(prompt).toMatch(/Use `run_script` when JavaScript will materially filter, aggregate, parse, or cross-match/);
-      expect(prompt).toMatch(/consumes a nested-call budget/);
       expect(prompt).not.toContain("Investigation Routing");
       expect(prompt).not.toContain("Investigation Strategy");
       expect(prompt).not.toContain("RUN_SCRIPT_EXAMPLES");
@@ -71,29 +75,31 @@ for (const [mode, prompt] of [["agent", BUILTIN_AGENT_PROMPT], ["spec", BUILTIN_
 }
 
 describe("spec-mode design research", () => {
-  it("uses read-only evidence without a Planner approval", () => {
+  it("uses read-only evidence and never mentions Planner", () => {
     expect(BUILTIN_SPEC_PROMPT).toContain("read-only tools or Explore");
     expect(BUILTIN_SPEC_PROMPT).toContain("crosses modules or workflow boundaries");
-    expect(BUILTIN_SPEC_PROMPT).toContain("do not dispatch Planner or require a separate plan approval in Spec mode");
     expect(BUILTIN_SPEC_PROMPT).toContain("source code never modified");
+    // Planner 派发/计划审批文案已删除，不得回潮。
+    expect(BUILTIN_SPEC_PROMPT).not.toMatch(/planner/i);
   });
 });
 
-describe("task-decompose Planner classification", () => {
-  it("routes complex changes to Planner together with the relevant history", () => {
-    // 精简后的分解提示词只保留 Planner 入口：复杂变更先出计划，并传递相关历史；
-    // 旧版 deliverable/Planner 分类长段已被有意精简。
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("invoke the plan-generating subagent (Planner)");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("pass the relevant history to it");
+describe("task-decompose has no Planner dispatch", () => {
+  it("keeps the task JSON contract without any Planner wording", () => {
+    // Planner 入口/分类/few-shot 派发示例已整体删除；分解提示词只输出任务 JSON。
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).not.toMatch(/planner/i);
+    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).not.toMatch(/planner/i);
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("# Output requirements");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain('"tasks"');
   });
 });
 
 describe("dedicated spec task decomposition", () => {
   it("uses the Agent JSON fields but prohibits code implementation", () => {
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("# Output requirements");
-    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain('\"relevantHistory\"');
+    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain('"relevantHistory"');
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("never create implementation tasks that edit source code");
-    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("Planner and code-change rules apply only to Agent mode");
+    expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("The shared prompt's code-change rules apply only to Agent mode");
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("Base the design on the saved requirements and the task list on the saved design");
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("then pause for review");
     expect(BUILTIN_SPEC_TASK_DECOMPOSE_PROMPT).toContain("全部执行");
@@ -108,42 +114,39 @@ describe("task-decompose run_script guidance", () => {
 
   it("keeps code exploration guidance tool-agnostic and free of shell commands", () => {
     // 旧的命令式探索教学（rg --files、先在仓库根目录…）已删；执行指引只保留
-    // 行动原则（read one, change one），不再绑定具体命令。
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("read one, change one");
+    // 行动原则（读一个改一个），不再绑定具体命令。
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("read one file and modify it right away");
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).not.toContain("rg --files");
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).not.toContain("先在仓库根目录");
   });
 });
 
 describe("task-decompose executionGuidance brief", () => {
-  it("requires a well-scoped brief ordered as deliverable, anchors, scope, how, report", () => {
-    // Codex 式 well-scoped delegation：executor 的范围完全来自 brief，
-    // 所以 brief 必须按固定顺序写全五个部分。
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Deliverable: one sentence naming the concrete outcome");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Anchors: every confirmed anchor you hold for this task");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Scope: name the files or modules this task owns");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("How: the approach, the order to proceed in");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Report: the final report must cite");
+  it("guides a weaker executor with known files and methods", () => {
+    // executionGuidance 是弱模型执行者的操作简报：尽量带上已知文件/方法，尽早动手。
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("instructions telling the LLM how to complete this task");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("as much known information as possible, such as known files and methods");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/smaller, less capable model/);
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/start work as early as possible/);
   });
 
-  it("forbids invented anchors and keeps the executor off out-of-scope files", () => {
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Never invent a path or symbol to look detailed");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("out of bounds: search hits there are noise to skip");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Two tasks must never own the same files");
+  it("keeps tasks inside the intent and forbids invented files", () => {
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("every task must serve that intent, and anything outside the intent must not become a task");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Do not invent files or symbols that do not appear in context");
   });
 
   it("does not re-explore anchors already established in the brief or history", () => {
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Do not re-explore established evidence");
     // relevantHistory 侧的配合：转发给子代理的已确认锚点标记为背景、禁止重定位。
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("explicitly marked as task-decomposition background rather than current instructions");
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("tell the subagent not to re-read or relocate already confirmed anchors");
   });
 
   it("keeps task splitting deliverable-oriented", () => {
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("never return an empty `tasks` array");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("do not treat the steps of completing a task as separate tasks");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Do not split the internal steps of completing one task into separate tasks");
   });
 
   it("still shows a confirmed-anchor task example", () => {
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Confirmed anchors, written into the task so the executor starts at the site");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Confirmed anchors: packages/core/src/harness/loop/react-forced-report.ts");
   });
 });

@@ -10,14 +10,8 @@ import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep } from "../agent-reasoning.ts";
 import { checkTermination } from "./termination.ts";
 import { getGlobalMetricsCollector } from "./termination-metrics.ts";
-import { finalizeSuccess, finalizeTerminal, pauseForMissingPlanOutcome } from "./react-finalize.ts";
-import { usesPlanTaskOutcome } from "./plan-task-outcome.ts";
-import {
-  forcedFinalReport,
-  forcedFinalReportWithStatus,
-  PLANNER_BUDGET_DEGRADED_MARKER,
-  PLANNER_FORCED_REPORT_INSTRUCTION,
-} from "./react-forced-report.ts";
+import { finalizeSuccess, finalizeTerminal } from "./react-finalize.ts";
+import { forcedFinalReport, forcedFinalReportWithStatus } from "./react-forced-report.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
 import { SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
 
@@ -33,8 +27,7 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
     typeof terminationResult.metadata === "object" &&
     terminationResult.metadata.normalCompletion === true;
   const interrupted = ctx.opts.signal?.aborted || ctx.toolCtx.signal?.aborted;
-  const awaitingPlanOutcome = !!ctx.currentTask && usesPlanTaskOutcome(ctx.opts);
-  const aborted = !!interrupted || (!awaitingPlanOutcome && Boolean(terminationResult.aborted) && !normalConverged);
+  const aborted = !!interrupted || (Boolean(terminationResult.aborted) && !normalConverged);
 
   writeEventLog({
     category: "react_loop",
@@ -92,23 +85,12 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
 
   // 硬限制（迭代/工具调用/成本上限）且无任何文本：做一次无工具强制总结，
   // 保证父智能体拿到已收集的发现。中止（aborted）路径不强行总结。
-  // 子代理调研循环（Planner/Explore）：过渡性文本不算报告，一律按报告契约
-  // 强制收口。Planner 且模型真的产出计划（fromModel）时以成功降级收尾——
-  // partial 前缀会让父级整轮作废；Explore 维持 blocked → partial 标注
-  // （发现可能不完整是事实），但交付的已是强制总结的真发现。
-  let reportRecovered = false;
-  const isPlannerLoop = ctx.opts.plannerLoop === true;
-  const isExploreLoop = ctx.opts.exploreLoop === true;
+  // Explore 子代理调研循环：过渡性文本不算报告，一律按报告契约强制收口，
+  // 维持 blocked → partial 标注（发现可能不完整是事实）。
   if (!interrupted && ctx.opts.forcedFinalReportOnLimit && terminationResult.limitReached) {
-    if (isPlannerLoop || isExploreLoop) {
-      const forced = await forcedFinalReportWithStatus(
-        ctx,
-        terminationResult.reason,
-        isPlannerLoop ? PLANNER_FORCED_REPORT_INSTRUCTION : undefined,
-      );
+    if (ctx.opts.exploreLoop === true) {
+      const forced = await forcedFinalReportWithStatus(ctx, terminationResult.reason);
       finalResponse = forced.text;
-      reportRecovered =
-        isPlannerLoop && forced.fromModel && forced.text.trim().length > 0;
     } else if (!finalResponse.trim()) {
       finalResponse = await forcedFinalReport(ctx, terminationResult.reason);
     }
@@ -131,7 +113,7 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
 
   // 工具轮次不把模型文本推进 history。终止时若末条还不是这份报告，补写一次。
   // 相似输出终止时末条通常已是上一份近重复报告，不要再叠第二条。
-  if (!reportRecovered && finalResponse.trim()) {
+  if (finalResponse.trim()) {
     const lastHist = ctx.history[ctx.history.length - 1];
     const lastIsSameReport =
       lastHist?.role === "assistant" && lastHist.content === finalResponse;
@@ -151,30 +133,6 @@ export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): 
       correctionCount: ctx.correctionCount,
       documentWorkflow: ctx.documentWorkflowUpdate,
     }, "interrupted");
-  }
-
-  // Planner 打满硬上限但强制收口产出了计划：成功降级（计划带声明的未知点），
-  // 不再标记 blocked。Explore 不走此分支——partial 标注保持诚实。
-  if (awaitingPlanOutcome) {
-    return pauseForMissingPlanOutcome(ctx, finalResponse, terminationResult.reason);
-  }
-
-  if (reportRecovered) {
-    finalResponse = `${finalResponse}\n\n${PLANNER_BUDGET_DEGRADED_MARKER}`;
-    if (finalResponse.trim()) {
-      const lastHist = ctx.history[ctx.history.length - 1];
-      const lastIsSameReport =
-        lastHist?.role === "assistant" && lastHist.content === finalResponse;
-      if (!lastIsSameReport) {
-        ctx.history.push({ role: "assistant", content: finalResponse });
-      }
-    }
-    return finalizeSuccess(ctx, {
-      lastAssistant: finalResponse,
-      aborted,
-      correctionCount: ctx.correctionCount,
-      documentWorkflow: ctx.documentWorkflowUpdate,
-    });
   }
 
   // 硬限制（迭代/工具调用/成本上限）不是成功：标记 blocked 并带上原因，

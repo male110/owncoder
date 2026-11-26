@@ -1,7 +1,7 @@
 /**
  * useChatActions
  *
- * Owns the send / regenerate / slash-command / plan-approve / changes /
+ * Owns the send / regenerate / slash-command / spec-task / changes /
  * rollback logic that previously lived inline in App.tsx.
  * Reads from stores; dispatches IPC calls; writes back to stores.
  */
@@ -17,6 +17,7 @@ import { isDefaultSessionTitle } from "../utils/sessionTitle";
 import {
   dequeueMessage,
   enqueueMessage,
+  enqueueMessageFront,
   isQueueRunning,
   markQueueRunning,
   setQueueRunner,
@@ -29,7 +30,6 @@ import {
 } from "./queue-controller";
 import type { ChatTurnDto, SpecTaskDocumentDto, SpecTaskRefDto, TaskStatusDto } from "../../../preload/index";
 import { t } from "../../../shared/i18n/core";
-import { extractPlanPath } from "../components/chat-log/plan-marker";
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -153,7 +153,6 @@ export function useChatActions(deps: {
   refreshChanges: (sessionId?: string) => Promise<void>;
   refreshGit: () => Promise<void>;
   refreshSessions: () => Promise<void>;
-  refreshPlans: (sessionId?: string) => Promise<void>;
   refreshSpecs: (sessionId?: string) => Promise<void>;
   refreshActivePlan: (sessionId?: string) => Promise<import("../../../preload/index").ActivePlanMetaDto | null>;
   // 方案B: deferred session creation
@@ -371,23 +370,6 @@ export function useChatActions(deps: {
     // }
   }, [showError]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const injectPlanNotification = useCallback(async (planPath: string, sid: string) => {
-    try {
-      const content = await window.owncoder.readPlan(planPath, sid);
-      const plan = (await window.owncoder.listPlans(sid)).find((item) => item.path === planPath);
-      const fileName = plan?.title && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:\.md)?$/i.test(plan.title)
-        ? plan.title : t("已生成计划");
-      const preview = content.slice(0, 300).trim();
-      const summary = preview.length < content.length ? `${preview}…` : preview;
-      chat.setHistory((h) => [
-        ...h,
-        { role: "assistant", content: `📋 **${t("计划已生成：{{name}}", { name: fileName })}**\n\n${summary}\n\n<!--plan_saved:${planPath}-->` },
-      ], sid);
-    } catch {
-      // 无法确认归属的文件不能生成计划卡片。
-    }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
   // ── Slash commands ────────────────────────────────────────────────────────
 
   const runSlash = useCallback(async (text: string, sid: string): Promise<boolean> => {
@@ -452,7 +434,8 @@ export function useChatActions(deps: {
     else chat.setSending(true, sid);
     try {
       chat.resetTurnState(sid);
-      chat.setLiveStatus(t("正在分解任务…"), sid);
+      // 发送时尚不知道会进入哪个阶段（可能先生成项目信息）：用中性文案，真实阶段由 stage_start 事件覆盖。
+      chat.setLiveStatus(t("正在思考…"), sid);
       chat.setHistory((h) => [...h, optimisticUser], sid);
       applyProvisionalTitleIfNeeded(sid, next.text);
       const res = taskRef
@@ -465,16 +448,6 @@ export function useChatActions(deps: {
       if (getFocusSessionId() === sid) {
         void depsRef.current.refreshGit().catch(() => {});
       }
-      // Skip the frontend notification when the backend already saved the card.
-      if (
-        res.ok && res.lastPlanPath &&
-        !res.history.some((turn) => turn.role === "assistant" && extractPlanPath(turn.content) === res.lastPlanPath)
-      ) void injectPlanNotification(res.lastPlanPath, sid);
-      // 新计划落盘后必须刷新 plansBySession：PlanCard 的批准按钮依赖计划元数据匹配，
-      // 不刷新时 plan 查不到，批准入口不会渲染（inject 分支与后端卡片分支都覆盖）。
-      if (res.ok && res.lastPlanPath) {
-        void depsRef.current.refreshPlans(sid).catch(() => {});
-      }
       return res;
     } catch (e) {
       if (!taskRef || !isStopRequested(sid)) showError(e, sid);
@@ -483,7 +456,7 @@ export function useChatActions(deps: {
     } finally {
       if (!taskRef) finishChatRun(sid);
     }
-  }, [applyChatResult, finishChatRun, injectPlanNotification, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyChatResult, finishChatRun, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runQueue = useCallback(async (sid: string, oneOnly = false) => {
     if (isQueueRunning(sid) || isStopRequested(sid)) return;
@@ -661,33 +634,33 @@ export function useChatActions(deps: {
       console.log("[onSend] past all checks, clearing draft...");
       // 立即清空输入框并丢掉持久化草稿，避免关闭重开后把已发送内容恢复回来。
       ui.clearSentDrafts(sid);
-      console.log("[onSend] draft cleared, checking plan...");
-
-      // 计划已全部完成时，用户新发对话视为开启新任务，先清除原活动计划再发送，
-      // 避免后续 applySessionState 从后端重新加载已完成的计划。
-      const store = useSessionStore.getState();
-      const meta = store.getActivePlanMetaForSession(sid);
-      console.log("[onSend] meta=", meta ? `${meta.tasks.length} tasks` : "null");
-      if (
-        !specActionsRunning.has(sid) &&
-        meta && !meta.path.startsWith(".owncoder/specs/") &&
-        meta.tasks.length > 0 &&
-        meta.tasks.every((t) => t.status === "completed" || t.status === "skipped")
-      ) {
-        try {
-          const res = await window.owncoder.clearActivePlan(sid);
-          store.setActivePlanPath(res.activePlanPath, sid);
-          store.setActivePlanMetaBySession(sid, null);
-        } catch {
-          // 清除失败不阻塞发送
-        }
-      }
-
       console.log("[onSend] enqueueing message, sid=", sid);
-      enqueueMessage(sid, text, attachments);
-      // 消息实际入队后才更新排序时间。
-      useSessionStore.getState().touchSessionUpdatedAt(sid);
-      startQueue(sid);
+      // busy 与 sendQueuedMessage 同口径：spec 批次 / regenerate 等没经过
+      // runQueue 的发送同样持有后端「当前会话正在执行」锁。
+      const busy = isQueueRunning(sid) || chat.isSessionSending(sid)
+        || specActionsRunning.has(sid) || activeChatRuns.get(sid)?.kind === "regenerate";
+      if (busy && isStopRequested(sid)) {
+        // 异常收口中（已请求停止但轮次尚未落盘）：当前输入插队首，走
+        // sendQueuedMessage 的抢占语义——等在飞轮次收口、清除 stop 标记后
+        // 只发这一条；残留旧队列保持暂停，不被自动 flush。
+        enqueueMessageFront(sid, text, attachments);
+        useSessionStore.getState().touchSessionUpdatedAt(sid);
+        void sendQueuedMessage(sid, 0);
+      } else if (busy) {
+        // 正常运行中：保持既有 FIFO 排队语义，任务正常结束后按序自动发送。
+        enqueueMessage(sid, text, attachments);
+        // 消息实际入队后才更新排序时间。
+        useSessionStore.getState().touchSessionUpdatedAt(sid);
+        startQueue(sid);
+      } else {
+        // 空闲 / 异常结束（abort、报错、中断）后残留队列：手动回车必须立即
+        // 发送当前输入，而不是让 runQueue 从队头把旧消息先发、当前输入滞留
+        // 队尾。插到队首后经 startQueue 清除残留 stop 标记并从队头发送；
+        // 本轮正常结束后其余排队消息仍按既有行为自动续发。
+        enqueueMessageFront(sid, text, attachments);
+        useSessionStore.getState().touchSessionUpdatedAt(sid);
+        startQueue(sid);
+      }
     } catch (err) {
       console.error("[onSend] INNER ERROR:", err);
     }
@@ -712,7 +685,7 @@ export function useChatActions(deps: {
     startChatRun(sid, "regenerate");
     try {
       chat.resetTurnState(sid);
-      chat.setLiveStatus(t("正在分解任务…"), sid);
+      chat.setLiveStatus(t("正在思考…"), sid);
       chat.setHistory((h) => {
         const user = lastUserTurn(h);
         return user ? h.slice(0, h.lastIndexOf(user) + 1) : h;
@@ -722,15 +695,6 @@ export function useChatActions(deps: {
       depsRef.current.refreshChanges(sid).catch(() => {});
       await applyChatResult(res, sid);
       depsRef.current.refreshGit().catch(() => {});
-      // 同 runQueue：后端已有同路径计划标记时不再注入前端通知，避免双卡片。
-      if (
-        res.ok && res.lastPlanPath &&
-        !res.history.some((turn) => turn.role === "assistant" && extractPlanPath(turn.content) === res.lastPlanPath)
-      ) void injectPlanNotification(res.lastPlanPath, sid);
-      // 同 runQueue：刷新 plansBySession 以恢复 PlanCard 的批准按钮。
-      if (res.ok && res.lastPlanPath) {
-        void depsRef.current.refreshPlans(sid).catch(() => {});
-      }
     } catch (e) {
       showError(e, sid);
     } finally {
@@ -738,100 +702,9 @@ export function useChatActions(deps: {
       markQueueRunning(sid, false);
       if (deferredQueueStarts.delete(sid) && !isStopRequested(sid)) void runQueue(sid);
     }
-  }, [applyChatResult, finishChatRun, injectPlanNotification, runQueue, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyChatResult, finishChatRun, runQueue, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Plan actions ──────────────────────────────────────────────────────────
-
-  const onApprovePlan = useCallback(async (path?: string) => {
-    const sid = getFocusSessionId();
-    if (!sid || specActionsRunning.has(sid)) return;
-    ui.setBusy(true);
-    try {
-      // 批准前先 keepAll：将 Plan 模式生成的文档文件（PRD/TDD 等）标记为已保留，
-      // 清除 checkpoint 引用，防止后续回滚时因 existed=false 而删除这些文件。
-      await window.owncoder.keepAllChanges(sid).catch(() => undefined);
-
-      const res = await window.owncoder.approvePlan(path ? { path } : undefined, sid);
-      session.setMode(res.mode);
-      session.setActivePlanPath(res.activePlanPath, sid);
-
-      // 追加而非替换：用后端最新历史合并，保留 injectPlanNotification 注入的前端专属消息。
-      // 策略：取后端历史，但保留前端中含 <!--plan_saved:--> 标记的通知消息（仅存在于前端）。
-      // 去重用 extractPlanPath 精确匹配计划路径，避免 content.includes 的脆弱性
-      // （如正文偶然包含标记字符串、或不同计划共享相同文本前缀）。
-      const backendHistory = await window.owncoder.getChatHistory(sid);
-      const backendPlanPaths = new Set<string>();
-      for (const turn of backendHistory) {
-        if (turn.role === "assistant") {
-          const p = extractPlanPath(turn.content);
-          if (p) backendPlanPaths.add(p);
-        }
-      }
-      chat.setHistory((frontHistory) => {
-        const planNotices = frontHistory.filter(
-          (turn) => turn.role === "assistant" && extractPlanPath(turn.content) !== null,
-        );
-        const merged = [...backendHistory];
-        for (const notice of planNotices) {
-          const noticePlanPath = extractPlanPath(notice.content);
-          // 后端历史中已包含相同计划路径的通知则跳过，避免重复
-          if (noticePlanPath && backendPlanPaths.has(noticePlanPath)) continue;
-          if (!merged.some((turn) => turn.content === notice.content)) {
-            merged.push(notice);
-          }
-        }
-        return merged;
-      }, sid);
-
-      await depsRef.current.refreshPlans(sid);
-      const meta = await depsRef.current.refreshActivePlan(sid);
-      if (!meta || meta.tasks.length === 0) {
-        chat.setLiveStatus(t("计划已批准，但没有可执行任务；请修订计划并补充具体实施步骤与验证要求。"), sid);
-      } else {
-        // 批准即执行：自动发送一条消息触发 Agent 的任务 step-driver，
-        // loop 会在同一轮内顺序执行完全部任务（无需用户再手动发消息）。
-        const currentSession = useSessionStore.getState();
-        if (!currentSession.workspace || !currentSession.llmConfigured) {
-          chat.setLiveStatus(t("计划已批准。请先配置 LLM，再发送消息开始执行。"), sid);
-        } else {
-          enqueueMessage(sid, t("开始执行"));
-          chat.setLiveStatus(t("计划已批准，自动开始执行 {{count}} 个任务…", { count: meta.tasks.length }), sid);
-          startQueue(sid);
-        }
-      }
-    } catch (e) {
-      showError(e, sid);
-      throw e;
-    } finally {
-      ui.setBusy(false);
-    }
-  }, [showError, startQueue]); // eslint-disable-line react-hooks/exhaustive-deps
-
-
-
-  const onExecutePlan = useCallback((sidOverride?: string) => {
-    const sid = sidOverride ?? getFocusSessionId();
-    if (!sid) return;
-    const currentSession = useSessionStore.getState();
-    const meta = currentSession.getActivePlanMetaForSession(sid);
-    if (!meta || meta.path.startsWith(".owncoder/specs/")) return;
-    if (meta.tasks.length === 0) {
-      chat.setLiveStatus(t("计划没有可执行任务；请修订计划并补充具体实施步骤与验证要求。"), sid);
-      return;
-    }
-    if (useChatStore.getState().isSessionSending(sid) || isQueueRunning(sid)) return;
-    if (!currentSession.workspace) {
-      chat.setLiveStatus(t("工作区尚未就绪，请稍候…"), sid);
-      return;
-    }
-    if (!currentSession.llmConfigured) {
-      chat.setLiveStatus(t("任务已准备好。请先配置 LLM，再发送消息开始执行。"), sid);
-      return;
-    }
-    enqueueMessage(sid, t("开始执行"));
-    chat.setLiveStatus(t("开始执行 {{count}} 个任务…", { count: meta.tasks.length }), sid);
-    startQueue(sid);
-  }, [startQueue]); // eslint-disable-line react-hooks/exhaustive-deps
+  // ── Spec task execution ───────────────────────────────────────────────────
 
   const onExecuteSpecTasks = useCallback(async (sid: string, document: SpecTaskDocumentDto, taskId?: string) => {
     const { workspace, llmConfigured } = useSessionStore.getState();
@@ -861,9 +734,8 @@ export function useChatActions(deps: {
       if (!selectSpecTask(initial, retryable, attempted, taskId)) return;
 
       const state = await window.owncoder.prepareSpecTaskExecution(path, version, sid);
-      if (state.mode !== "agent" || state.activePlanPath !== path) return;
+      if (state.mode !== "agent") return;
       if (getFocusSessionId() === sid) session.setMode(state.mode);
-      session.setActivePlanPath(state.activePlanPath, sid);
       session.setCurrentFeature(state.currentFeature, sid);
       let [latest] = await Promise.all([
         window.owncoder.getSpecTaskDocument(path, sid),
@@ -1038,8 +910,6 @@ export function useChatActions(deps: {
     onSend,
     onRegenerate,
     onCancel,
-    onApprovePlan,
-    onExecutePlan,
     onExecuteSpecTasks,
     onUpdateTask,
     onRollback,

@@ -44,8 +44,6 @@ export {
   pushCurrentUserMessageOnce,
 } from "./history.ts";
 
-export { runAgentPlanner } from "./planner.ts";
-
 export {
   parseDecomposeAnswer,
   runTaskDecompose,
@@ -261,14 +259,13 @@ export async function doPlainCompletion(ctx: SchedulerContext): Promise<string> 
 /** 收集回合快照中的项目信息，以及记忆、技术栈、项目规模和定位线索。 */
 const contextGatherHandler: StageHandler = {
   async run(ctx) {
-    const { opts, memory, budgets, messages, state, node, anchorsNode } = ctx;
+    const { opts, memory, budgets, messages, state, node } = ctx;
     const result = await buildInitialContext({
       opts,
       memory,
       budgets,
       systemPrompt: messages[0]?.content ?? "",
       contextNode: node,
-      anchorsNode,
       messages,
     });
     state.budgetUsed = result.budgetUsed;

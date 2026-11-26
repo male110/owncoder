@@ -20,14 +20,14 @@ export const SPEC_TASK_OUTCOME_TOOL_DEF: ToolDef = {
 };
 
 export const SPEC_TASK_WORKFLOW_TOOLS = new Set([
-  "add_tasks", "save_plan",
+  "add_tasks",
 ]);
 
 export const SPEC_TASK_REPORT_REQUIRED = "The selected Spec task ended without a structured outcome. No completion was recorded.";
 
 export function selectedSpecTask(opts: AgentLoopOpts) {
   const task = opts.activeTasks?.length === 1 ? opts.activeTasks[0] : undefined;
-  return opts.mode === "agent" && !opts.readOnly && !opts.plannerLoop && !opts.exploreLoop
+  return opts.mode === "agent" && !opts.readOnly && !opts.exploreLoop
     && task && opts.currentTaskId && task.id === opts.currentTaskId
     && (task.status === "pending" || task.status === "in_progress" || task.status === "partial")
     ? task : undefined;

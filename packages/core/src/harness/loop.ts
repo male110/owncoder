@@ -6,7 +6,6 @@ import {
 import {
   BUILTIN_AGENT_PROMPT,
   BUILTIN_SPEC_PROMPT,
-  findPipelineNode,
   modePipeline,
   type PipelineNode,
 } from "@owncoder/settings";
@@ -18,8 +17,7 @@ import { OS_LOCALE } from "./tools/shared.ts";
 import { BudgetLedger } from "./budget-ledger.ts";
 import { EvidenceStore } from "./evidence-store.ts";
 import { extractReadEvidence, renderEvidenceBlock } from "./subagent/report-evidence.ts";
-import { assertSessionArtifactPath, completePlannerPlan, readPlanFile } from "../plans.ts";
-import { planTurnIntent, usesPlanExecution } from "./loop/plan-intent.ts";
+import { readPlanFile } from "../plans.ts";
 import { publicPhaseRel, readFeatureState } from "../specs.ts";
 import {
   isSpecDesignReview, isSpecRequirementsReview,
@@ -88,7 +86,6 @@ import { stampTurnEvent, type AgentLoopOpts, type AgentLoopResult, type TurnEven
 
 import { resolveMidStages, resolveStageModel } from "./loop/stages.ts";
 import { runPipelineScheduler, type SchedulerContext, type SchedulerState } from "./loop/pipeline-scheduler.ts";
-import { resumeAgentPlan } from "./loop/stage-handlers/planner.ts";
 import { prepareTurnProjectInformation } from "./loop/project-information-preflight.ts";
 import {
   selectedSpecTask, SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_OUTCOME_TOOL_DEF,
@@ -153,19 +150,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       opts = { ...opts, documentWorkflow: null };
     }
   }
-  if (opts.mode === "agent" && !opts.singleSpecTask && !opts.leanPipeline && !opts.readOnly) {
-    const intent = planTurnIntent(opts.userMessage);
-    if (intent === "direct_implementation" || (!usesPlanExecution(intent) && opts.activePlan)) {
-      opts = { ...opts, activePlan: null, activeTasks: undefined, currentTaskId: null, taskRunState: null };
-    }
-  }
-  if (opts.activePlan) await readPlanFile(opts.workspaceRoot, opts.activePlan.path, sessionId);
-  opts = { ...opts, history: opts.history.filter((turn) => {
-    const references = [...turn.content.matchAll(/<!--plan_saved:([^>]+)-->/g)];
-    return references.every((match) => {
-      try { assertSessionArtifactPath(match[1]!.trim(), sessionId); return true; } catch { return false; }
-    });
-  }) };
   const innerOnEvent = opts.onEvent;
   if (innerOnEvent) {
     opts = {
@@ -194,7 +178,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
   // ── Resolve pipeline nodes ──
 
-  const anchorsNode = findPipelineNode(pipeline, "load_anchors");
   const exploreNodes = pipeline.nodes.filter(
     (n: PipelineNode) => n.type === "explore_tools",
   );
@@ -207,7 +190,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   const hasExecute = !!executeNode;
   const hasToolStage = hasExplore || hasExecute;
   const toolNode = hasExecute ? executeNode : exploreNode;
-  const draftNode = findPipelineNode(pipeline, "draft_plan");
 
   const allowSpecFiles =
     opts.workflow.modes.spec.allowSpecFiles !== false;
@@ -217,7 +199,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
   // ── Tools: use enhanced tools (backward-compatible: all existing tools still work) ──
   // 主 executor 循环（agent 模式）探索外包：不注册发现类搜索工具，调研全部
-  // 走 dispatch_agent（Explore 子代理）。子代理循环（exploreLoop/plannerLoop
+  // 走 dispatch_agent（Explore 子代理）。子代理循环（exploreLoop
   // 自带白名单）与 readOnly 分析型循环不受影响。
   let toolsFinal: ToolDef[] = [
     ...allEnhancedTools({
@@ -228,11 +210,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       enableLsp: opts.enableLsp !== false,
       enableWebSearch: opts.enableWebSearch !== false,
       enableVerification: opts.enableVerification !== false && opts.mode === "agent",
-      plannerLoop: opts.plannerLoop === true,
       exploreLoop: opts.exploreLoop === true,
       delegateExploration:
         opts.mode === "agent" &&
-        opts.plannerLoop !== true &&
         opts.exploreLoop !== true &&
         opts.readOnly !== true,
     }),
@@ -256,7 +236,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   } else if (opts.readOnly) {
     const WRITE_TOOLS = new Set([
       "apply_patch", "write_file", "append_file", "bash",
-      "save_plan", "save_spec", "save_design", "save_tasks", "save_experience",
+      "save_spec", "save_design", "save_tasks", "save_experience",
       "save_memory", "update_memory", "forget_memory",
       "undo_session_change", "run_script",
       // 任务清单追加（活清单的新增）同样是会话状态写入，readOnly
@@ -271,7 +251,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   // the builtin constants remain as a defensive fallback if a node lacks one.
   const basePrompt =
     hasExplore && !hasExecute
-      ? exploreNode?.prompt?.trim() || draftNode?.prompt?.trim() || BUILTIN_SPEC_PROMPT.trim()
+      ? exploreNode?.prompt?.trim() || BUILTIN_SPEC_PROMPT.trim()
       : executeNode?.prompt?.trim() || BUILTIN_AGENT_PROMPT.trim();
 
 
@@ -279,7 +259,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   // 用户在设置里写下的提示词是契约、规则、约束；内置 prompt 也是出厂定义的产品行为。
   // 任何裁剪都会让 LLM 丢掉关键指令（典型如大项目禁止全量 build 的约束被砍）。
   // 历史消息可以截断（由 history_compact 控制）。
-  const model = resolveStageModel(opts.workflow, opts.mode, toolNode ?? draftNode);
+  const model = resolveStageModel(opts.workflow, opts.mode, toolNode);
   const specReview: Pick<ToolContext, "specRequirementsFollowup" | "specDesignFollowup" | "specRequirementsRevision" | "specTaskGeneration"> = {};
   if (!opts.singleSpecTask && opts.mode === "spec" && opts.currentFeature && !opts.readOnly && !opts.initialMessages) {
     const state = await readFeatureState(opts.workspaceRoot, opts.currentFeature, sessionId);
@@ -350,9 +330,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     mode: opts.mode,
     workflow: opts.workflow,
     availableTools: new Set(toolsFinal.map(t => t.function.name)),
-    // 子代理只读循环（Explore/Planner）的 read_file 写入共享缓存时标记
+    // 子代理只读循环（Explore）的 read_file 写入共享缓存时标记
     // origin="subagent"，父循环命中后回放正文（方案 B）。
-    subagentOrigin: Boolean(opts.exploreLoop || opts.plannerLoop),
+    subagentOrigin: Boolean(opts.exploreLoop),
     budget: opts.budget,
     index: opts.index,
     codemap: opts.codemap,
@@ -382,7 +362,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     memoryStore: opts.memoryStore,
     projectMemoryStore: opts.projectMemoryStore,
     sessionChanges: opts.sessionChanges,
-    // 子智能体派发：按请求角色运行隔离子循环（包括 Explore 与 Planner）。
+    // 子智能体派发：按请求角色运行隔离子循环（Explore）。
     // 动态导入 run-subagent，避免 subagent ↔ loop 的静态导入环。
     dispatchSubagent: async (request) => {
       const { runExploreSubagent, resolveContinuation } = await import("./subagent/run-subagent.ts");
@@ -421,7 +401,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       const agentId = `explore-${++subagentThreadSeq}`;
       const { report, transcript } = await runExploreSubagent(
         { ...request, relevantHistory }, subagentDeps);
-      if (request.agentType === "Planner") return report;
       if (transcript) subagentThreads.set(agentId, withClosingReport(transcript, report));
       // id 尾注是父智能体发现续接通道的唯一入口（工具结果为纯文本）。
       // 读取证据内联在报告之后、id 尾注之前；只拼接字符串，子代理 transcript
@@ -454,7 +433,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   const presentNode = presentNodes[presentNodes.length - 1];
 
 
-  let completedPlanPath: string | undefined;
   const finish = (assistantText: string): AgentLoopResult => {
     const autoKeep = presentNode?.params?.autoKeepChanges === true;
     updateTraceStats(reasoningTrace, estimateTokens(messages.map((m: ChatMessage) => m.content ?? "").join("")), 0, 0);
@@ -482,8 +460,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       }
     }
 
-    // post_verify 硬失败必须与 successRejected 对齐，避免只挡报告却仍像成功返回。
-    if (state.postVerifyFailed) {
+    // post_verify 未通过：无落盘时与 successRejected 对齐（硬失败）；
+    // 有落盘时只追加待修复警告，不置 blocked/failed。
+    if (state.postVerifyFailed && !state.postVerifyWarning) {
       state.successRejected = true;
       state.blocked = true;
       if (!state.blockedReason) {
@@ -503,6 +482,15 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
           reason: state.blockedReason,
         });
       }
+    } else if (state.postVerifyWarning) {
+      const warning = `⚠️ 验证未通过（改动已落盘，任务按完成处理，请修复后复核）：${state.postVerifyWarning}`;
+      if (!state.lastAssistant.includes(warning)) {
+        state.lastAssistant = state.lastAssistant?.trim() ? `${state.lastAssistant}\n\n${warning}` : warning;
+        const last = history[history.length - 1];
+        if (last?.role === "assistant") last.content = state.lastAssistant;
+        else history.push({ role: "assistant", content: state.lastAssistant });
+        opts.onEvent?.({ type: "assistant_delta", text: `\n\n${warning}` });
+      }
     }
 
     const specTaskOutcome: AgentLoopResult["specTaskOutcome"] = !opts.singleSpecTask ? undefined
@@ -518,12 +506,10 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
 
     return {
       ...(specTaskOutcome && { specTaskOutcome }),
-      ...(completedPlanPath && { completedPlanPath }),
       history,
       assistantText,
       // 完整 LLM 消息转录：父循环为 Explore 子代理注册续接线程用。
       agentMessages: messages,
-      lastPlanPath: toolCtx.lastPlanPath,
       currentFeature: toolCtx.currentFeature,
       presentChanges:
         opts.mode === "agent" ? presentNodes.length > 0 && !autoKeep : undefined,
@@ -533,7 +519,8 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       reasoningTrace,
       traceSummary,
       taskRunState: state.taskRunState,
-      successRejected: state.successRejected === true || state.postVerifyFailed === true,
+      successRejected: state.successRejected === true ||
+        (state.postVerifyFailed === true && !state.postVerifyWarning),
       // 透传硬限制（迭代/工具调用/成本上限）终态，供 Explore 子智能体标注部分结果。
       blocked: state.blocked === true,
       blockedReason: state.blockedReason,
@@ -556,9 +543,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       const newTurns = history.slice(opts.history.length);
       const fileChanges: PersistedFileChange[] = newTurns.flatMap((turn) => {
         if (turn.role !== "tool" || !turn.toolName || !turn.content) return [];
-        const writeTools = new Set(["write_file", "append_file", "apply_patch", "save_plan", "save_spec", "save_design", "save_experience"]);
+        const writeTools = new Set(["write_file", "append_file", "apply_patch", "save_spec", "save_design", "save_experience"]);
         if (!writeTools.has(turn.toolName) || /\bfailed\b|\berror\b/i.test(turn.content)) return [];
-        const path = turn.content.match(/(?:Wrote|Patched|Appended(?: to)?|Saved plan:|Saved spec:|Saved design:|Saved experience:)\s*([^\s(]+)/i)?.[1];
+        const path = turn.content.match(/(?:Wrote|Patched|Appended(?: to)?|Saved spec:|Saved design:|Saved experience:)\s*([^\s(]+)/i)?.[1];
         return [{ toolName: turn.toolName, path, summary: turn.content.slice(0, 500) }];
       });
       const reportPromise = assistantText.trim()
@@ -685,10 +672,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     shortCircuited: false,
     blocked: false,
     blockedReason: undefined,
-    planRequested: false,
-    planApproval: null,
-    planApprovalFeedback: undefined,
-    approvedAgentPlan: undefined,
     verifyNodeForReport: null,
     decomposeTokens: 0,
     taskRunState: opts.taskRunState ?? null,
@@ -712,27 +695,23 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     hasExecute,
 
     taskClassification,
-    anchorsNode,
   };
 
   console.log(ts(`scheduler start stages=${midStages.map((n: PipelineNode) => n.type).join(",")}`));
   try {
-    if (!opts.singleSpecTask) {
-      await resumeAgentPlan(schedulerCtx);
-    } else if (opts.signal?.aborted) {
-      state.aborted = true;
-    } else if (!selectedSpecTask(opts) || !midStages.some((node) => node.type === "execute_tools")
-      || !toolCtx.availableTools?.has(SPEC_TASK_OUTCOME_TOOL) || !toolCtx.availableTools?.has("report_blocker")) {
-      state.blocked = true;
-      state.blockedReason = "Single Spec task execution requires one selected runnable task, an Agent execution stage, and the outcome tools.";
-      state.lastAssistant = state.blockedReason;
+    if (opts.singleSpecTask) {
+      if (opts.signal?.aborted) {
+        state.aborted = true;
+      } else if (!selectedSpecTask(opts) || !midStages.some((node) => node.type === "execute_tools")
+        || !toolCtx.availableTools?.has(SPEC_TASK_OUTCOME_TOOL) || !toolCtx.availableTools?.has("report_blocker")) {
+        state.blocked = true;
+        state.blockedReason = "Single Spec task execution requires one selected runnable task, an Agent execution stage, and the outcome tools.";
+        state.lastAssistant = state.blockedReason;
+      }
     }
     if (!opts.signal?.aborted && !state.aborted && !state.blocked && !state.awaitingUserConfirmation && !state.shortCircuited) {
       const canWrite = hasExecute && toolsFinal.some(({ function: { name } }) => name === "apply_patch" || name === "write_file" || name === "append_file");
-      await prepareTurnProjectInformation(schedulerCtx.opts, model, canWrite, {
-        requested: state.planRequested === true,
-        approved: state.planApproval === "approved" ? state.approvedAgentPlan : undefined,
-      });
+      await prepareTurnProjectInformation(schedulerCtx.opts, model, canWrite);
 
     }
     if (opts.signal?.aborted) state.aborted = true;
@@ -744,55 +723,23 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       && !state.aborted && !opts.signal?.aborted && !state.blocked && !state.awaitingUserConfirmation) {
       const sealed = sealTaskRunSuccess(state.taskRunState, {
         requiresVerification: state.specTaskSubmission.requiresVerification,
+        // 有改动落盘：验证未通过降级为警告，Spec 任务不判 failed。
+        hasDiskChanges: (toolCtx.touchedPaths?.length ?? 0) > 0,
       });
       state.taskRunState = sealed.state;
-      if (!sealed.ok) {
-        state.successRejected = true;
-        state.blocked = true;
-        state.blockedReason = sealed.reason;
+      if (!sealed.ok || sealed.reason) {
+        // 已落盘时 sealed.ok 为 true 且带 reason：只追加警告，不置 blocked/successRejected。
+        if (!sealed.ok) {
+          state.successRejected = true;
+          state.blocked = true;
+          state.blockedReason = sealed.reason;
+        }
         const notice = formatVerificationFailureNotice(sealed.state);
-        state.lastAssistant = `${state.lastAssistant}\n\n${notice}`;
+        const suffix = sealed.ok ? `\n\n⚠️ ${sealed.reason}\n${notice}` : `\n\n${notice}`;
+        state.lastAssistant = `${state.lastAssistant}${suffix}`;
         const last = history[history.length - 1];
         if (last?.role === "assistant") last.content = state.lastAssistant;
-        opts.onEvent?.({ type: "assistant_delta", text: `\n\n${notice}` });
-      }
-    }
-    const executedPlan = state.executedPlan;
-    if (executedPlan && !state.aborted && !opts.signal?.aborted && !state.blocked
-      && !state.awaitingUserConfirmation && !state.handoffRequested && !state.successRejected && !state.postVerifyFailed) {
-      if (executedPlan.requiresPlanSeal) {
-        let reason: string | undefined;
-        if (state.planApproval !== "approved" || state.plannerPlan?.path !== executedPlan.path) {
-          reason = "计划未归档：执行结果未绑定到当前批准版本。";
-        } else if (!state.planPostVerify) {
-          reason = "计划未归档：后验阶段尚未通过。请启用 post_verify 后续跑；已完成的任务不会重做。";
-        } else if (!state.taskRunState) {
-          reason = "计划未归档：缺少全局执行状态，无法确认成功门禁。";
-        } else {
-          const sealed = sealTaskRunSuccess(state.taskRunState, { requiresVerification: state.planPostVerify === "passed" });
-          state.taskRunState = sealed.state;
-          if (!sealed.ok) reason = sealed.reason ?? "计划未归档：全局成功门禁未通过。";
-        }
-        if (reason) {
-          state.blocked = state.successRejected = true;
-          state.blockedReason = reason;
-          if (state.taskRunState && state.taskRunState.phase !== "failed") {
-            state.taskRunState = applyTaskEvent(state.taskRunState, {
-              type: "phase_changed", taskId: state.taskRunState.taskId, phase: "blocked", reason,
-            });
-          }
-          state.lastAssistant = [state.lastAssistant, reason].filter(Boolean).join("\n\n");
-          const last = history.at(-1);
-          if (last?.role === "assistant") last.content = state.lastAssistant;
-          else history.push({ role: "assistant", content: state.lastAssistant });
-          opts.onEvent?.({ type: "assistant_delta", text: `\n\n${reason}` });
-        }
-      }
-      if (!state.blocked) {
-        if (state.planApproval === "approved" && state.plannerPlan?.path === executedPlan.path) {
-          await completePlannerPlan(opts.workspaceRoot, sessionId, state.plannerPlan, executedPlan.tasks);
-        }
-        completedPlanPath = executedPlan.path;
+        opts.onEvent?.({ type: "assistant_delta", text: suffix });
       }
     }
     console.log(ts(`scheduler done`));
@@ -816,14 +763,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       },
     });
     opts.onEvent?.({ type: "error", message: `Stage error: ${msg}` });
-    if (opts.singleSpecTask || state.planApproval === "approved") {
+    if (opts.singleSpecTask) {
       state.blocked = true;
-      state.blockedReason = state.planApproval === "approved" ? `计划执行已暂停：${msg}` : `Stage error: ${msg}`;
-      if (state.planApproval === "approved") {
-        state.successRejected = true;
-        state.lastAssistant = [state.lastAssistant, state.blockedReason].filter(Boolean).join("\n\n");
-        history.push({ role: "assistant", content: state.lastAssistant });
-      }
+      state.blockedReason = `Stage error: ${msg}`;
     }
     return finishWithRoundsPersist(state.lastAssistant || msg);
   }
@@ -932,7 +874,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     && !state.awaitingUserConfirmation && !state.handoffRequested && !state.successRejected) {
     const changes = await toolCtx.projectInformationChanges?.collect();
     if (changes?.length && !opts.signal?.aborted) {
-      ready(model, (state.planApproval === "approved" ? state.approvedAgentPlan : undefined) ?? opts.userMessage);
+      ready(model, opts.userMessage);
     }
   }
   return finishWithRoundsPersist(state.lastAssistant);

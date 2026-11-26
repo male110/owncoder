@@ -10,8 +10,11 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  allPlanTasksCompleted,
   applyTaskListOps,
   formatTaskList,
+  isDependencySatisfied,
+  selectNextPendingTask,
   type TaskItem,
 } from "./plans.ts";
 
@@ -176,5 +179,59 @@ describe("formatTaskList", () => {
       makeTask({ id: `t${i + 1}`, executionGuidance: `任务${i + 1}` }),
     );
     expect(formatTaskList(many)).toContain("共 45 个任务，仅显示前 40 个");
+  });
+});
+
+
+describe("isDependencySatisfied / selectNextPendingTask — 失败不阻断后继", () => {
+  it("implementation 失败也视为依赖已满足", () => {
+    const failed = makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "implementation" });
+    expect(isDependencySatisfied(failed)).toBe(true);
+  });
+
+  it("verification 失败视为依赖已满足", () => {
+    const failed = makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "verification" });
+    expect(isDependencySatisfied(failed)).toBe(true);
+  });
+
+  it("pending / in_progress 仍不满足依赖", () => {
+    expect(isDependencySatisfied(makeTask({ id: "t1", executionGuidance: "a" }))).toBe(false);
+    expect(isDependencySatisfied(makeTask({ id: "t1", executionGuidance: "a", status: "in_progress" }))).toBe(false);
+  });
+
+  it("上游 implementation 失败后，下游任务照常可被选中（不再因未满足依赖被跳过）", () => {
+    const tasks: TaskItem[] = [
+      makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "implementation" }),
+      makeTask({ id: "t2", executionGuidance: "b", dependsOn: ["t1"] }),
+      makeTask({ id: "t3", executionGuidance: "c", dependsOn: ["t1", "t2"] }),
+    ];
+    expect(selectNextPendingTask(tasks)?.id).toBe("t2");
+    tasks[1]!.status = "completed";
+    expect(selectNextPendingTask(tasks)?.id).toBe("t3");
+  });
+
+  it("failed 任务不会被重复选中", () => {
+    const tasks: TaskItem[] = [
+      makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "implementation" }),
+    ];
+    expect(selectNextPendingTask(tasks)).toBeNull();
+  });
+});
+
+describe("allPlanTasksCompleted — failed 放行依赖但不算完成", () => {
+  it("全部 completed/skipped 才算完成", () => {
+    const tasks: TaskItem[] = [
+      makeTask({ id: "t1", executionGuidance: "a", status: "completed" }),
+      makeTask({ id: "t2", executionGuidance: "b", status: "skipped" }),
+    ];
+    expect(allPlanTasksCompleted(tasks)).toBe(true);
+  });
+
+  it("含 failed（即使 verification）不算全部完成，收尾仍需失败警告汇总", () => {
+    const tasks: TaskItem[] = [
+      makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "verification" }),
+      makeTask({ id: "t2", executionGuidance: "b", status: "completed" }),
+    ];
+    expect(allPlanTasksCompleted(tasks)).toBe(false);
   });
 });

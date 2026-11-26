@@ -108,6 +108,15 @@ export function enqueueMessage(sid: string, text: string, attachments?: QueuedMe
   persist(sid);
 }
 
+/** 把消息插到队首（手动发送优先于残留队列），并立即持久化。 */
+export function enqueueMessageFront(sid: string, text: string, attachments?: QueuedMessage["attachments"]): void {
+  const q = queues.get(sid) ?? [];
+  q.unshift(createQueuedMessage(attachments?.length ? { text, attachments } : { text }));
+  queues.set(sid, q);
+  syncStore(sid);
+  persist(sid);
+}
+
 /** Pop the next message and persist immediately so a restart never re-runs it. */
 export function dequeueMessage(sid: string): QueueEntry | undefined {
   const q = queues.get(sid);

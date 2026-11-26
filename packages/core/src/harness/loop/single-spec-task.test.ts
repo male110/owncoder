@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chatCompletionStream, type ToolCall } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
-import { approvePlannerPlan, readPlannerPlan, savePlannerPlan } from "../../plans.ts";
 import type { VerificationResult } from "../../task-run.ts";
 import { runAgentLoop } from "../loop.ts";
 import { SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
@@ -113,10 +112,12 @@ describe("single Spec task execution", () => {
     } satisfies VerificationResult);
     const result = await runAgentLoop(options());
     expect(verify).toHaveBeenCalledExactlyOnceWith(["src/a.ts"]);
-    expect(result.specTaskOutcome?.status).toBe(passed ? "completed" : "failed");
-    expect(result.successRejected).toBe(!passed);
+    // 改动已落盘：验证未通过也只记警告，Spec 任务不判 failed。
+    expect(result.specTaskOutcome?.status).toBe("completed");
+    expect(result.successRejected).toBe(false);
+    if (!passed) expect(result.assistantText).toMatch(/改动已落盘/);
   });
-  it("cannot complete a changed task without a verification result", async () => {
+  it("completes a changed task with a warning when verification never ran", async () => {
     model.mockResolvedValueOnce(respond("", [tool("write_file", { path: "src/a.ts" }), submission()]));
     dispatch.mockImplementationOnce(async (ctx: { touchedPaths?: string[] }) => {
       ctx.touchedPaths?.push("src/a.ts");
@@ -124,31 +125,20 @@ describe("single Spec task execution", () => {
     });
     const result = await runAgentLoop(options({ enableVerification: false }));
     expect(verify).not.toHaveBeenCalled();
-    expect(result.specTaskOutcome?.status).toBe("failed");
-    expect(result.successRejected).toBe(true);
+    expect(result.specTaskOutcome?.status).toBe("completed");
+    expect(result.successRejected).toBe(false);
+    expect(result.assistantText).toMatch(/改动已落盘/);
   });
 
 
-  it("只执行选中的 Spec 任务，不受另一份 Agent 计划待批状态影响", async () => {
+  it("只执行选中的 Spec 任务：任务 ID 不匹配时直接失败", async () => {
     const invalid = options({ currentTaskId: "different" });
     expect((await runAgentLoop(invalid)).specTaskOutcome?.status).toBe("failed");
     expect(invalid.onTaskUpdate).not.toHaveBeenCalled();
     expect(model).not.toHaveBeenCalled();
     const opts = options();
-    await savePlannerPlan(root, opts.sessionId, "agent", "# 另一份 Agent 计划\n\n实施不同的任务。");
     model.mockResolvedValueOnce(respond("", [submission()]));
     expect((await runAgentLoop(opts)).specTaskOutcome?.status).toBe("completed");
-    expect((await readPlannerPlan(root, opts.sessionId))?.status).toBe("pending_approval");
-    expect(model.mock.calls[0]?.[1].some((message) => message.content?.includes("另一份 Agent 计划"))).toBe(false);
-  });
-
-  it("does not resume or substitute an already approved Agent Planner plan", async () => {
-    const opts = options({ userMessage: "approve" });
-    const plan = await savePlannerPlan(root, opts.sessionId, "agent", "# Unrelated Agent plan\n\nImplement a different task.");
-    await approvePlannerPlan(root, opts.sessionId, plan);
-    model.mockResolvedValueOnce(respond("", [submission()]));
-    expect((await runAgentLoop(opts)).specTaskOutcome?.status).toBe("completed");
-    expect(model.mock.calls[0]?.[1].some((message) => message.content?.includes("Unrelated Agent plan"))).toBe(false);
   });
 
   it("returns cancelled for an aborted run without starting the task", async () => {

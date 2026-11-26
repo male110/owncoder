@@ -1,4 +1,5 @@
 import type { ToolDef } from "@owncoder/llm";
+import { FINAL_REPORT_ORDER_EN } from "../loop/report-contract.ts";
 
 // ── Handoff Tool ──────────────────────────────────────────
 
@@ -70,46 +71,6 @@ export const REPORT_BLOCKER_TOOL_DEF: ToolDef = {
   },
 };
 
-// ── Plan Submission Tool ─────────────────────────────────
-
-/**
- * submit_plan — the Planner subagent's structural terminal action.
- *
- * Without an explicit submission signal a read-only planning loop can only end
- * by the model spontaneously emitting text-only turns, which weak executor
- * models rarely do — the loop then burns its entire budget on tool calls and
- * the parent discards the result as a partial report (the "never converges"
- * failure mode). Calling this tool hands the finished plan to the ReAct loop,
- * which terminates immediately and returns the plan text as the final report.
- *
- * Pure control flow: no side effect. Registered only for planner loops
- * (allEnhancedTools plannerLoop flag), so the main agent never sees it.
- */
-export const SUBMIT_PLAN_TOOL_DEF: ToolDef = {
-  type: "function",
-  readOnly: true,
-  function: {
-    name: "submit_plan",
-    description:
-      "Submit the finished modification plan (a feasible solution proposal) and end the planning loop. This is the ONLY successful way to finish: " +
-      "when your plan is grounded in the evidence already gathered, call this tool with the non-empty plan text as the `plan` parameter. " +
-      "The plan has no fixed format or required sections — present a feasible modification approach in whatever structure best explains the complex change for user approval. " +
-      "State unresolved unknowns explicitly in the plan — do not keep researching to resolve them. " +
-      "After calling this, stop: issue no further tool calls.",
-    parameters: {
-      type: "object",
-      properties: {
-        plan: {
-          type: "string",
-          description:
-            "Non-empty plan text presenting a feasible modification proposal clearly for user approval (no fixed section template or format required).",
-        },
-      },
-      required: ["plan"],
-    },
-  },
-};
-
 // ── Report Submission Tool ───────────────────────────────
 
 /**
@@ -134,6 +95,8 @@ export const SUBMIT_REPORT_TOOL_DEF: ToolDef = {
       "when the research question is established by the evidence already gathered, call this tool with the complete report as the `report` parameter. " +
       "The complete report text: concise summary of findings, each finding cited with workspace-relative file paths and line numbers as `path:Lx-Ly` plus a verbatim excerpt of up to 3 lines per cited range (line-number prefixed; keep all excerpts within roughly 1500 characters), " +
       "distinguish confirmed facts from inference, state explicitly what could not be found, and end with a conclusion the parent can act on immediately. " +
+      FINAL_REPORT_ORDER_EN + " " +
+      "Essentials only — no raw logs or tool-output dumps; label partial results as partial. " +
       "Gaps are stated, not researched further. After calling this, stop: issue no further tool calls.",
     parameters: {
       type: "object",

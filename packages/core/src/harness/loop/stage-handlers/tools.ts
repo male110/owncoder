@@ -11,9 +11,6 @@ import { resolveLoopStrategy } from "../loop-strategy.ts";
 import type { ThinkingEffort } from "@owncoder/llm";
 import type { AgentLoopOpts } from "../types.ts";
 import type { SchedulerState, StageHandler, StageHandlerContext } from "./types.ts";
-import { requireAgentPlanApproval } from "./planner.ts";
-import { allPlanTasksCompleted } from "../../../plans.ts";
-import { hasCompletedPlanTaskOutcome, PLAN_TASK_OUTCOME_TOOL, PLAN_TASK_OUTCOME_TOOL_DEF, usesPlanTaskOutcome } from "../plan-task-outcome.ts";
 import { READ_CHILD_PROJECT_INFORMATION_TOOL, READ_CHILD_PROJECT_INFORMATION_TOOL_DEF } from "../../enhanced-tools/read-tools.ts";
 
 export function resolveReactThinkingEffort(opts: Pick<AgentLoopOpts, "workflow">): ThinkingEffort | undefined {
@@ -54,11 +51,6 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     reasoningTrace, state, node, taskClassification,
   } = ctx;
 
-  if (opts.mode === "agent" && !(opts.leanPipeline && opts.readOnly) && !await requireAgentPlanApproval(ctx)) {
-    if (opts.singleSpecTask) state.lastAssistant = state.blockedReason ?? "Pending Planner approval";
-    return;
-  }
-
   // 使用分阶段模型配置（如果启用）
   const stageModel = resolveStageModel(opts.workflow, opts.mode, node, "react");
   assertLlmAuth(stageModel, opts.llmApiKey);
@@ -73,7 +65,7 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
   });
 
   const loopParams = node.params ?? {};
-  let enrichedOpts = opts.singleSpecTask || opts.activePlan ? opts : withDecomposeHistory(opts, state);
+  let enrichedOpts = opts.singleSpecTask ? opts : withDecomposeHistory(opts, state);
 
   // Task decomposition feeds the normal sequential ReAct task driver.
   if (!opts.singleSpecTask && !enrichedOpts.activeTasks?.length && state.rawDecompose?.tasks?.length) {
@@ -94,48 +86,15 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     };
   }
 
-  const planPath = opts.mode === "agent" && !opts.singleSpecTask && !opts.readOnly && node.type === "execute_tools"
-    ? enrichedOpts.activePlan?.path : undefined;
-  const planOutcomeEnabled = node.type === "execute_tools" && usesPlanTaskOutcome(enrichedOpts);
-  if (planOutcomeEnabled && planPath && state.executedPlan?.path === planPath) {
-    tracer.endSpan(loopSpanId, "ok");
-    emitStage(opts.onEvent, "done", node);
-    return;
-  }
-  let completedTasks: typeof enrichedOpts.activeTasks;
-  if (planPath) {
-    const onTaskUpdate = enrichedOpts.onTaskUpdate;
-    let startedPlanTask = false;
-    enrichedOpts = { ...enrichedOpts, onTaskUpdate: async (tasks, nextId) => {
-      startedPlanTask ||= tasks.some((task) => task.status === "in_progress");
-      const ready = planOutcomeEnabled ? tasks.length > 0 && tasks.every(hasCompletedPlanTaskOutcome)
-        : startedPlanTask && allPlanTasksCompleted(tasks);
-      const snapshot = ready ? structuredClone(tasks) : undefined;
-      await onTaskUpdate?.(tasks, nextId, planPath);
-      completedTasks = snapshot;
-    } };
-  }
-
   const canReadChildInformation = !!toolCtx.visibleProjectInformationIndex?.length
     && (!opts.allowedTools?.length || opts.allowedTools.includes(READ_CHILD_PROJECT_INFORMATION_TOOL));
   const reactThinkingEffort = resolveReactThinkingEffort(opts);
-  if (planOutcomeEnabled && !allPlanTasksCompleted(enrichedOpts.activeTasks ?? [])
-    && opts.allowedTools?.length && !opts.allowedTools.includes(PLAN_TASK_OUTCOME_TOOL)) {
-    state.blocked = true;
-    state.lastAssistant = state.blockedReason = `当前执行配置未允许 ${PLAN_TASK_OUTCOME_TOOL}，无法安全记录计划任务结果。`;
-    tracer.endSpan(loopSpanId, "error");
-    emitStage(opts.onEvent, "done", node);
-    return;
-  }
-  if (planOutcomeEnabled) toolCtx.touchedPaths ??= [];
-  const availableTools = toolCtx.availableTools && (planOutcomeEnabled || canReadChildInformation)
+  const availableTools = toolCtx.availableTools && canReadChildInformation
     ? new Set(toolCtx.availableTools) : undefined;
-  if (planOutcomeEnabled) availableTools?.delete("add_tasks");
   if (canReadChildInformation) availableTools?.add(READ_CHILD_PROJECT_INFORMATION_TOOL);
   const loopTools = [
-    ...(planOutcomeEnabled ? toolsFinal.filter((tool) => tool.function.name !== "add_tasks") : toolsFinal),
+    ...toolsFinal,
     ...(canReadChildInformation ? [READ_CHILD_PROJECT_INFORMATION_TOOL_DEF] : []),
-    ...(planOutcomeEnabled ? [PLAN_TASK_OUTCOME_TOOL_DEF] : []),
   ];
   const reactResult = await resolveLoopStrategy(loopParams.loopStrategy).run({
     opts: enrichedOpts,
@@ -165,11 +124,6 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     thinking: reactThinkingEffort ? { effort: reactThinkingEffort } : undefined,
   });
 
-  if (planPath) {
-    state.executedPlan = completedTasks && (planOutcomeEnabled || reactResult.taskRunState?.phase === "completed")
-      ? { path: planPath, tasks: completedTasks, ...(planOutcomeEnabled ? { requiresPlanSeal: true } : {}) } : undefined;
-    state.planPostVerify = undefined;
-  }
   tracer.endSpan(loopSpanId, reactResult.aborted ? "error" : "ok");
   state.lastAssistant = reactResult.lastAssistant;
   state.correctionCount = reactResult.correctionCount;
@@ -199,6 +153,8 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     state.taskRunState = reactResult.taskRunState;
   }
   if (reactResult.specTaskSubmission) state.specTaskSubmission = reactResult.specTaskSubmission;
+  // successRejected 只在无落盘的真失败时由门禁置位；已落盘的验证未通过走警告，
+  // 结果里不带 successRejected，因此这里不会把它搬成 blocked。
   if (reactResult.successRejected) {
     state.successRejected = true;
     state.blocked = true;

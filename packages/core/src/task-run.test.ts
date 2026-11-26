@@ -110,7 +110,7 @@ describe("task-run success gate", () => {
     expect(canReportSuccess(accepted.state)).toBe(true);
   });
 
-  it("repair 耗尽后 phase=failed，无法报告成功", () => {
+  it("repair 耗尽后停在 repairing；无落盘仍拒绝成功，有落盘则软成功", () => {
     let state = createTaskRunState("t-repair", 2);
     state = applyTaskEvent(state, {
       type: "verification_completed",
@@ -129,11 +129,15 @@ describe("task-run success gate", () => {
       attempt: 2,
       resolved: false,
     });
-    expect(state.phase).toBe("failed");
+    expect(state.phase).toBe("repairing");
     expect(state.repairAttempts).toBe(2);
     const sealed = sealTaskRunSuccess(state);
     expect(sealed.ok).toBe(false);
     expect(sealed.state.phase).toBe("failed");
+    const landed = sealTaskRunSuccess(state, { hasDiskChanges: true });
+    expect(landed.ok).toBe(true);
+    expect(landed.state.phase).toBe("completed");
+    expect(landed.reason).toMatch(/改动已落盘/);
   });
 
   it("恢复旧版缺失 status 的 check 时依据 passed 推导状态", () => {
@@ -286,6 +290,41 @@ describe("task-run success gate", () => {
     expect(out.result.lastAssistant).toMatch(/typecheck 验证失败/);
     expect(out.result.lastAssistant).not.toMatch(/无法报告成功/);
     expect(out.taskRunState?.phase).toBe("failed");
+  });
+
+  it("finalizeTaskSuccess：有改动落盘时验证失败只降级为警告，不判失败", () => {
+    let state = createTaskRunState("t-final-landed");
+    state = applyTaskEvent(state, {
+      type: "verification_completed",
+      taskId: "t-final-landed",
+      result: {
+        status: "failed",
+        passed: false,
+        checks: [failedCheck()],
+        summary: "typecheck failed",
+        suggestions: [],
+      },
+    });
+    const out = finalizeTaskSuccess({
+      taskRunState: state,
+      result: { lastAssistant: "改动已写入", aborted: false, correctionCount: 0 },
+      requiresVerification: true,
+      hasDiskChanges: true,
+    });
+    expect(out.result.successRejected).toBeUndefined();
+    expect(out.result.blocked).toBeUndefined();
+    expect(out.result.blockedReason).toBeUndefined();
+    expect(out.taskRunState?.phase).toBe("completed");
+    expect(out.warning).toMatch(/改动已落盘/);
+    expect(out.result.lastAssistant).toMatch(/改动已写入/);
+    expect(out.result.lastAssistant).toMatch(/typecheck 验证失败/);
+  });
+
+  it("repair_completed 耗尽修复次数不再置 phase=failed", () => {
+    let state = createTaskRunState("t-repair-exhausted", 2);
+    state = applyTaskEvent(state, { type: "repair_completed", taskId: "t-repair-exhausted", attempt: 2, resolved: false });
+    expect(state.phase).toBe("repairing");
+    expect(state.metrics.terminalReason).toMatch(/自动修复耗尽/);
   });
 
   it("formatVerificationFailureNotice：优先文件名，否则用检查名", () => {

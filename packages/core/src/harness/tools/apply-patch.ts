@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import { isPlanPath } from "../../plans.ts";
 import { snapshotFileBeforeWrite } from "../checkpoint.ts";
 import { applyUnifiedDiff } from "./unified-diff.ts";
 import { resolvePatchTarget } from "./patch-target.ts";
@@ -210,7 +209,6 @@ export async function toolPatch(
   if (!external) ctx.projectInformationChanges?.after(rel, editResult.text);
   if (!external) {
     ctx.touchedPaths?.push(rel);
-    if (isPlanPath(rel)) ctx.lastPlanPath = rel;
     ctx.index.invalidate(rel);
     void ctx.index.ragUpdate?.(ctx.workspaceRoot, [], [rel], []);
   }

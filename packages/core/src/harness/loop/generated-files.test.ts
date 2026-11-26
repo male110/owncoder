@@ -21,19 +21,17 @@ describe("collectGeneratedFiles", () => {
     ]);
   });
 
-  it("提取 save_spec / save_design / save_tasks / save_plan / save_experience 的文档路径", () => {
+  it("提取 save_spec / save_design / save_tasks / save_experience 的文档路径", () => {
     const turns = [
       tool("save_spec", "Spec saved to docs/login-requirement.md.\nThis phase now PAUSES for the user's review"),
       tool("save_design", "Design saved to docs/login-design.md."),
       tool("save_tasks", "Tasks saved to .owncoder/specs/sessions/hash/login/tasks.md."),
-      tool("save_plan", "Saved plan: .owncoder/plans/p1.md"),
       tool("save_experience", "Experience saved to .owncoder/experiences/e1.md."),
     ];
     expect(collectGeneratedFiles(turns)).toEqual([
       "docs/login-requirement.md",
       "docs/login-design.md",
       ".owncoder/specs/sessions/hash/login/tasks.md",
-      ".owncoder/plans/p1.md",
       ".owncoder/experiences/e1.md",
     ]);
   });
@@ -74,13 +72,6 @@ describe("appendGeneratedFileLinks", () => {
 
   it("链接块追加在生成结果之后", () => {
     expect(appendGeneratedFileLinks("已完成修改", block)).toBe(`已完成修改\n\n${block}`);
-  });
-
-  it("plan_saved 标记前插入，避免渲染端剥离标记时裁掉链接", () => {
-    const text = "计划已生成\n\n<!--plan_saved:/plans/p1.md-->";
-    const out = appendGeneratedFileLinks(text, block);
-    expect(out.endsWith("<!--plan_saved:/plans/p1.md-->")).toBe(true);
-    expect(out).toBe(`计划已生成\n\n${block}\n\n<!--plan_saved:/plans/p1.md-->`);
   });
 
   it("重复调用不追加重复链接块", () => {

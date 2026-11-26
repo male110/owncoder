@@ -367,8 +367,9 @@ export function applyTaskEvent(state: TaskRunState, event: TaskEvent): TaskRunSt
     }
     case "repair_completed": {
       const attempts = Math.max(state.repairAttempts, event.attempt);
-      const nextPhase: TaskRunPhase =
-        event.resolved ? "executing" : attempts >= state.maxRepairAttempts ? "failed" : "repairing";
+      // 修复耗尽不判失败：改动已落盘，停在 repairing 并把原因记入 metrics，
+      // 由最终门禁以「验证未通过」的警告形态收口（见 sealTaskRunSuccess）。
+      const nextPhase: TaskRunPhase = event.resolved ? "executing" : "repairing";
       let nextMetrics = accumulatePhaseDuration(metrics, state.phase, nowMs);
       const repairCompletedCount = nextMetrics.repairCompletedCount + 1;
       const repairResolvedCount = nextMetrics.repairResolvedCount + (event.resolved ? 1 : 0);
@@ -378,10 +379,10 @@ export function applyTaskEvent(state: TaskRunState, event: TaskEvent): TaskRunSt
         repairResolvedCount,
         repairSuccessRate: repairSuccessRateOf(repairResolvedCount, repairCompletedCount),
       };
-      if (nextPhase === "failed" && !nextMetrics.terminalReason) {
+      if (!event.resolved && attempts >= state.maxRepairAttempts) {
         nextMetrics = {
           ...nextMetrics,
-          terminalReason: `自动修复耗尽（${attempts}/${state.maxRepairAttempts}）`,
+          terminalReason: `自动修复耗尽（${attempts}/${state.maxRepairAttempts}），改动已落盘，验证未通过`,
         };
       }
       return {
@@ -459,11 +460,13 @@ export function canReportSuccess(state: TaskRunState): boolean {
 /**
  * 最终成功门禁：在宣称成功前将 phase 收口为 completed，并在需要验证时强制 canReportSuccess。
  * - 无文件改动且从未跑过验证/修复：允许软成功（phase=completed, verification 仍可为 not_run）
- * - 一旦有验证/修复/文件改动：必须 canReportSuccess，否则 phase=failed 并返回拒绝原因
+ * - 有改动落盘（hasDiskChanges）：验证/测试未通过只降级为警告，phase 仍收口 completed，
+ *   绝不判 failed —— 失败明细经 reason 返回，由调用方写进正文
+ * - 无落盘且验证未通过：phase=failed 并返回拒绝原因
  */
 export function sealTaskRunSuccess(
   state: TaskRunState,
-  opts?: { requiresVerification?: boolean },
+  opts?: { requiresVerification?: boolean; hasDiskChanges?: boolean },
 ): { state: TaskRunState; ok: boolean; reason?: string } {
   const requiresVerification =
     opts?.requiresVerification === true ||
@@ -496,6 +499,20 @@ export function sealTaskRunSuccess(
       reason: "completed",
     });
     if (canReportSuccess(completed)) return { state: completed, ok: true };
+  }
+
+  // 已执行且有改动落盘：测试/验证失败只是警告，任务仍算完成（不置 failed）。
+  if (opts?.hasDiskChanges === true) {
+    const warning =
+      `验证未通过（改动已落盘，任务按完成处理，请修复后再复核）：verification=${state.verification.status}, ` +
+      `checks=${state.verification.checks.length}, repairAttempts=${state.repairAttempts}/${state.maxRepairAttempts}`;
+    const completed = applyTaskEvent(state, {
+      type: "phase_changed",
+      taskId: state.taskId,
+      phase: "completed",
+      reason: warning,
+    });
+    return { state: completed, ok: true, reason: warning };
   }
 
   const reason =
@@ -566,7 +583,8 @@ export function formatVerificationFailureNotice(state: TaskRunState): string {
 /**
  * ReAct 最终成功路径的纯函数门禁（供 runReActLoop.finalizeSuccess 与单测共用）。
  * - 无 taskRunState / 已 aborted / blocked / handoff / 等待确认：原样返回
- * - seal 失败：phase=failed，blocked+successRejected；只把短提示写入 lastAssistant，不发 warning
+ * - 有改动落盘（hasDiskChanges）且验证未通过：不拒绝、不 blocked，只把失败明细作为警告追加正文
+ * - 无落盘且 seal 失败：phase=failed，blocked+successRejected；只把短提示写入 lastAssistant
  * - seal 成功：返回更新后的 taskRunState，不改写业务结果
  */
 export function finalizeTaskSuccess<T extends {
@@ -581,12 +599,14 @@ export function finalizeTaskSuccess<T extends {
   taskRunState: TaskRunState | null;
   result: T;
   requiresVerification?: boolean;
+  /** 本轮确有文件写入落盘：验证失败降级为警告，不判失败。 */
+  hasDiskChanges?: boolean;
 }): {
   taskRunState: TaskRunState | null;
   result: T & { successRejected?: boolean; blocked?: boolean; blockedReason?: string };
   warning?: string;
 } {
-  const { taskRunState, result, requiresVerification } = args;
+  const { taskRunState, result, requiresVerification, hasDiskChanges } = args;
   if (
     !taskRunState ||
     result.aborted ||
@@ -597,7 +617,20 @@ export function finalizeTaskSuccess<T extends {
     return { taskRunState, result };
   }
 
-  const sealed = sealTaskRunSuccess(taskRunState, { requiresVerification });
+  const sealed = sealTaskRunSuccess(taskRunState, { requiresVerification, hasDiskChanges });
+  // 有落盘但验证未通过：seal 返回 ok + reason（警告）。失败明细进正文，不拒绝成功。
+  if (sealed.ok && sealed.reason) {
+    const notice = formatVerificationFailureNotice(sealed.state);
+    const warning = `⚠️ ${sealed.reason}\n${notice}`;
+    const lastAssistant = result.lastAssistant?.trim()
+      ? `${result.lastAssistant}\n\n${warning}`
+      : warning;
+    return {
+      taskRunState: sealed.state,
+      result: { ...result, lastAssistant },
+      warning,
+    };
+  }
   if (!sealed.ok) {
     const reason = sealed.reason ?? "成功门禁未通过";
     const notice = formatVerificationFailureNotice(sealed.state);

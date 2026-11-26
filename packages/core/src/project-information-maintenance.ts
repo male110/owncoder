@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, opendir, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { lstat, mkdir, open, opendir, realpath, rename } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import type { AgentLoopOpts } from "./harness/loop/types.ts";
 import { projectInformationDraftLine as line, scrubProjectInformationDraftInput as scrub } from "./project-information-draft.ts";
-import { PENDING_CONFLICT_PREFIX, PROJECT_INFORMATION_FILE, PROJECT_INFORMATION_HEADINGS as H, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
+import { childProjectInformationPath, PENDING_CONFLICT_PREFIX, PROJECT_INFORMATION_HEADINGS as H, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
 
 const ignored = new Set([".git", ".owncoder", "node_modules", "dist", "coverage"]);
 const maxEvidenceBytes = 512 * 1024;
@@ -208,17 +208,27 @@ export class ProjectInformationChanges {
         .map(([path]) => path.slice(0, -suffix.length))
         .filter((target) => this.key(target) === target && old.every(([path, digest]) => evidence.some((change) =>
           change.path === target + path.slice(directory.length) && change.added && change.after === digest)));
-      if (candidates.length === 1) {
-        const target = candidates[0]!;
-        if (!("status" in await readProjectInformationVersion(this.root, target))) return target;
-        return;
-      }
+        if (candidates.length === 1) {
+          // 子项目档统一存放在根 .owncoder/projects 下，不随目录迁移；目录整体迁移成立即返回目标，子档由维护流程随后迁到新目录。
+          return candidates[0]!;
+        }
       if (!candidates.length) return "";
     }
   }
 }
 
-type Turn = Pick<AgentLoopOpts, "workspaceRoot" | "sessionId" | "turnId" | "signal" | "askUser" | "llmApiKey">;
+/** 索引迁移成立时，子项目档目录随之从旧子项目目录名迁到新目录名（均在根 .owncoder/projects 下），内容不改写；新位置已有子档或旧位置没有子档时不动作。 */
+async function moveChildDocument(workspaceRoot: string, from: string, to: string): Promise<void> {
+  const source = childProjectInformationPath(from);
+  const target = childProjectInformationPath(to);
+  if (!source || !target) return;
+  const exists = async (path: string) => { try { await lstat(join(workspaceRoot, path)); return true; } catch { return false; } };
+  if (await exists(target) || !await exists(source)) return;
+  await mkdir(dirname(join(workspaceRoot, target)), { recursive: true });
+  await rename(join(workspaceRoot, source), join(workspaceRoot, target));
+}
+
+type Turn = Pick<AgentLoopOpts, "workspaceRoot" | "sessionId" | "turnId" | "signal" | "askUser" | "llmApiKey" | "onEvent">;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 function list(value: unknown): string[] {
@@ -232,7 +242,9 @@ function addEntries(source: string[], heading: string, entries: string[]): void 
   if (!additions.length) return;
   const index = source.indexOf(heading);
   if (index < 0) {
-    const order = Object.values(H.workspace).map((name) => `## ${name}`);
+    // 总档与子档共用五章；总档另有「子项目索引」，子档另有命令与红线。按全局章节序排位，对各自身内不存在的章节自然跳过。
+    const order = [H.workspace.overview, H.workspace.stack, H.workspace.directory, H.workspace.index, H.workspace.style,
+      H.workspace.config, H.child.commands, H.child.redlines].map((name) => `## ${name}`);
     const position = source.findIndex((entry) => entry.startsWith("## ") && order.indexOf(entry) > order.indexOf(heading));
     source.splice(position < 0 ? source.length : position, 0, heading, ...additions);
   } else {
@@ -263,7 +275,9 @@ export async function maintainProjectInformation(
       { role: "user", content: JSON.stringify({ effectiveInput, current: scrub(root.source, 4096), verification,
         indexes: indexes.map(({ directory, target }) => ({ directory: scrub(directory, 512), target: scrub(target, 512) })),
         changes: evidence.slice(0, 100).map(({ path, added, after }) => ({ path: scrub(path, 512), added, removed: after === null })) }) }],
-    { signal: turn.signal, apiKey: turn.llmApiKey, purpose: "project_information_maintenance", taskId: turn.sessionId, maxTokens: 2500 });
+    { signal: turn.signal, apiKey: turn.llmApiKey, purpose: "project_information_maintenance", taskId: turn.sessionId, maxTokens: 2500,
+      // 维护草稿的思考过程同样走回合 thinking_delta 通道，不再全程静默。
+      onThinkingDelta: (text) => turn.onEvent?.({ type: "thinking_delta", text }) });
     turn.signal?.throwIfAborted();
     const response = result.choices?.[0]?.message?.content;
     if (!response?.trim()) return;
@@ -271,6 +285,8 @@ export async function maintainProjectInformation(
     const updates = object(JSON.parse(response))?.updates;
     if (!Array.isArray(updates) || updates.length > 20) throw new Error("维护草稿格式不正确");
     const seen = new Set<string>();
+    // 键为已核实的索引迁移对 [旧目录, 新目录]；发布前把对应子项目档目录迁到新目录名。
+    const movedChildren: Array<[string, string]> = [];
     const drafts: { directory: string; version: typeof root; source: string; conflict: boolean; commands: string[] }[] = [];
     for (const raw of updates) {
       const update = object(raw);
@@ -322,15 +338,18 @@ export async function maintainProjectInformation(
         for (const index of indexes) {
           const row = source.indexOf(`- ${index}`);
           const fields = index.split("|").map((field) => field.trim());
+          // 六段为新列序（目录在第三列）；五段旧格式目录也在第三列。
           const oldDirectory = fields[2];
           if (directory || row < 0 || !oldDirectory
             || !root.snapshot.visibleIndex.some((entry) => entry.directory === oldDirectory || entry.path === oldDirectory)) throw new Error("草稿含未知索引");
           const target = await changes.indexChange(oldDirectory, evidence);
           if (kind === "move" && target) {
-            fields[2] = target;
-            // 六段索引末列是子档路径，随目录同步改写；五段旧格式不加列。
-            if (fields.length >= 6) fields[5] = `${target}/${PROJECT_INFORMATION_FILE}`;
+            const moved = childProjectInformationPath(target);
+            if (!moved) throw new Error("草稿含未经核实的索引变更");
+            if (fields.length >= 6) [fields[2], fields[5]] = [target, moved];
+            else fields[2] = target;
             source[row] = `- ${fields.join(" | ")}`;
+            movedChildren.push([oldDirectory, target]);
           } else if (kind === "remove" && target === "") source.splice(row, 1);
           else throw new Error("草稿含未经核实的索引变更");
         }
@@ -365,6 +384,7 @@ export async function maintainProjectInformation(
       }
     }
     for (const { version, source } of drafts) await updateProjectInformationFile(turn.workspaceRoot, version, source, turn.signal);
+    for (const [from, to] of movedChildren) await moveChildDocument(turn.workspaceRoot, from, to);
   } catch (error) {
     // 静默失败：不向用户展示任何提示，只记录到事件日志。
     if (!turn.signal?.aborted) console.error("[project-information] 维护失败", error);

@@ -70,6 +70,6 @@ describe("SessionRunCoordinator lifecycle", () => {
     stop();
     await coordinator.interrupt("s1");
     await expect(first).resolves.toBeUndefined();
-    await expect(queued).rejects.toThrow("interrupted");
+    await expect(queued).rejects.toThrow("用户已中止");
   });
 });

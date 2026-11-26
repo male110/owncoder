@@ -77,18 +77,16 @@ describe("buildChatItems", () => {
     expect(items[0]?.key).toContain("u1");
   });
 
-  it("renders process blocks while omitting raw tools and keeping saved-plan notices and final replies", () => {
+  it("renders process blocks while omitting raw tools and keeping final replies", () => {
     const items = buildChatItems([
       { kind: "user", turn: userTurn("修 bug") },
       { kind: "process", items: [{ id: "t1", role: "tool", content: "ok" }] },
       { kind: "tools", items: [{ id: "t2", role: "tool", content: "ok" }] },
-      { kind: "assistant", turn: { id: "p1", role: "assistant", content: "<!--plan_saved:plan.md-->" } },
       { kind: "assistant", turn: { id: "a1", role: "assistant", content: "已修好" } },
     ]);
-    expect(items.map((it) => it.block.kind)).toEqual(["user", "process", "assistant", "assistant"]);
+    expect(items.map((it) => it.block.kind)).toEqual(["user", "process", "assistant"]);
     expect(items[1]?.block).toMatchObject({ kind: "process", items: [{ id: "t1" }] });
-    expect(items[2]?.block).toMatchObject({ turn: { content: "<!--plan_saved:plan.md-->" } });
-    expect(items[3]?.block).toMatchObject({ turn: { content: "已修好" } });
+    expect(items[2]?.block).toMatchObject({ turn: { content: "已修好" } });
   });
 
   it("does not inject status/current rows into the virtual list", () => {
@@ -169,30 +167,15 @@ describe("buildLogBlocks process panel", () => {
 });
 
 describe("conversation visibility", () => {
-  it("hides in-progress thoughts and tools while sending; completed plan notices stay visible", () => {
+  it("hides in-progress thoughts and tools while sending; the final reply stays visible", () => {
     const turns: ChatTurnDto[] = [
       userTurn("修复问题"),
       { id: "a1", role: "assistant", content: "思考及执行进度" },
-      { id: "p1", role: "assistant", content: "<!--plan_saved:plan.md-->" },
       { id: "t1", role: "tool", content: "工具结果" },
     ];
     expect(buildChatItems(buildLogBlocks(turns, true, 4)).map((item) => item.block.kind)).toEqual(["user"]);
     turns.push({ id: "a2", role: "assistant", content: "最终答复" });
-    expect(buildChatItems(buildLogBlocks(turns, false, 0)).map((item) => item.block.kind)).toEqual(["user", "process", "assistant", "assistant"]);
-  });
-
-  it("renders the plan notice as the round's reply when it is the only assistant turn", () => {
-    // 计划轮：planner deliverPlan 是该轮唯一助手回复，结束后必须可见，
-    // 否则「计划已保存」在会话里什么都不显示（9ddc097 曾把它过滤掉）。
-    const turns: ChatTurnDto[] = [
-      userTurn("帮我规划这个功能"),
-      { id: "t1", role: "tool", toolName: "dispatch_agent", content: "计划报告" },
-      { id: "p1", role: "assistant", content: "计划已保存：uuid，版本 v1\n\n<!--plan_saved:.owncoder/plans/sessions/abc/uuid-v1.md-->" },
-    ];
-    const blocks = buildLogBlocks(turns, false, 0);
-    expect(blocks.map((b) => b.kind)).toEqual(["user", "tools", "assistant"]);
-    expect(blocks[2]).toMatchObject({ kind: "assistant", turn: { content: expect.stringContaining("<!--plan_saved:") } });
-    expect(buildChatItems(blocks).map((item) => item.block.kind)).toEqual(["user", "assistant"]);
+    expect(buildChatItems(buildLogBlocks(turns, false, 0)).map((item) => item.block.kind)).toEqual(["user", "process", "assistant"]);
   });
 
   it("does not replay the previous answer for an empty final reply", () => {

@@ -505,9 +505,6 @@ export function normalizeToolName(name: string): string {
       return "search_symbols";
     case "graph":
       return "graph_search";
-    case "save":
-    case "save_plan":
-      return "save_plan";
     case "shell":
     case "run":
     case "terminal":

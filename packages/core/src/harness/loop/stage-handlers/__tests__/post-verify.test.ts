@@ -20,8 +20,7 @@ vi.mock("../../../verification.ts", () => ({
   },
 }));
 
-import { postVerifyHandler, runPostVerify, sealPostVerifyFailure } from "../verify.ts";
-import type { StageHandlerContext } from "../types.ts";
+import { runPostVerify, sealPostVerifyFailure } from "../verify.ts";
 
 function failedResult(summary = "typecheck failed"): VerificationResult {
   return normalizeVerificationResult({
@@ -114,6 +113,29 @@ describe("sealPostVerifyFailure", () => {
     expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
   });
 
+  it("有改动落盘时只记警告：phase=completed，不 blocked/successRejected", () => {
+    const state = {
+      taskRunState: createTaskRunState("post-verify-landed"),
+      postVerifyFailed: false,
+      postVerifyWarning: undefined as string | undefined,
+      successRejected: false,
+      blocked: false,
+      blockedReason: undefined as string | undefined,
+      lastAssistant: "看起来完成了",
+    };
+
+    sealPostVerifyFailure(state, failedResult("测试未通过"), undefined, true);
+
+    expect(state.postVerifyFailed).toBe(true);
+    expect(state.postVerifyWarning).toMatch(/测试未通过/);
+    expect(state.successRejected).toBe(false);
+    expect(state.blocked).toBe(false);
+    expect(state.blockedReason).toBeUndefined();
+    expect(state.taskRunState?.phase).toBe("completed");
+    expect(state.taskRunState?.verification.passed).toBe(false);
+    expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
+  });
+
   it("无 taskRunState 时仍设置门禁标志，禁止成功路径", () => {
     const state = {
       taskRunState: null,
@@ -138,11 +160,12 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     verifyMock.mockReset();
   });
 
-  it("硬失败时写入 TaskRunState.failed，并设置 successRejected/blocked/postVerifyFailed", async () => {
+  it("验证未通过但改动已落盘：记 postVerifyWarning，phase=completed，不判失败", async () => {
     verifyMock.mockResolvedValue(failedResult("post_verify 未通过"));
     const state = {
       taskRunState: createTaskRunState("post-verify-run"),
       postVerifyFailed: false,
+      postVerifyWarning: undefined as string | undefined,
       successRejected: false,
       blocked: false,
       blockedReason: undefined as string | undefined,
@@ -156,9 +179,10 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     await runPostVerify(opts, makeToolCtx(), messages, memory, tracer, state);
 
     expect(state.postVerifyFailed).toBe(true);
-    expect(state.successRejected).toBe(true);
-    expect(state.blocked).toBe(true);
-    expect(state.taskRunState?.phase).toBe("failed");
+    expect(state.postVerifyWarning).toMatch(/post_verify 未通过/);
+    expect(state.successRejected).toBe(false);
+    expect(state.blocked).toBe(false);
+    expect(state.taskRunState?.phase).toBe("completed");
     expect(state.taskRunState?.verification.status).toBe("failed");
     expect(state.taskRunState?.metrics.terminalReason).toMatch(/post_verify 未通过/);
     expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
@@ -190,11 +214,12 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     expect(state.taskRunState?.verification.status).toBe("passed");
   });
 
-  it("verify 抛错时同样收口为 failed + successRejected", async () => {
+  it("verify 抛错但改动已落盘：同样只记警告，不判失败", async () => {
     verifyMock.mockRejectedValue(new Error("engine boom"));
     const state = {
       taskRunState: createTaskRunState("post-verify-throw"),
       postVerifyFailed: false,
+      postVerifyWarning: undefined as string | undefined,
       successRejected: false,
       blocked: false,
       blockedReason: undefined as string | undefined,
@@ -204,36 +229,12 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     await runPostVerify(makeOpts(), makeToolCtx(), [], makeMemory(), makeTracer(), state);
 
     expect(state.postVerifyFailed).toBe(true);
-    expect(state.successRejected).toBe(true);
-    expect(state.blocked).toBe(true);
-    expect(state.taskRunState?.phase).toBe("failed");
-    expect(state.blockedReason).toMatch(/engine boom/);
+    expect(state.successRejected).toBe(false);
+    expect(state.blocked).toBe(false);
+    expect(state.taskRunState?.phase).toBe("completed");
+    expect(state.postVerifyWarning).toMatch(/engine boom/);
     expect(state.taskRunState?.verification.checks[0]?.source).toBe("post_verify");
     expect(state.taskRunState?.verification.checks[0]?.blocking).toBe(true);
-  });
-});
-
-describe("普通 Planner 后验阶段", () => {
-  it.each([
-    { paths: ["src/plan.ts", "src/plan.ts"], enabled: true, expected: "passed" },
-    { paths: ["src/plan.ts"], enabled: false, expected: undefined },
-    { paths: [], enabled: true, expected: "no_changed_files" },
-    { paths: undefined, enabled: true, expected: undefined },
-  ])("仅以本版本路径确认后验：$expected，启用=$enabled", async ({ paths, enabled, expected }) => {
-    verifyMock.mockReset().mockResolvedValue(passedResult());
-    const toolCtx = makeToolCtx(["src/unrelated.ts"]);
-    const ctx = {
-      opts: makeOpts({ enableVerification: enabled }), toolCtx, messages: [], history: [], memory: makeMemory(), tracer: makeTracer(),
-      node: { id: "postverify", type: "post_verify" }, state: {
-        executedPlan: { path: "plan.md", requiresPlanSeal: true, tasks: [{ planChangedPaths: paths }] },
-        taskRunState: createTaskRunState("planner-post-verify"),
-      },
-    } as unknown as StageHandlerContext;
-    await postVerifyHandler.run(ctx);
-    expect(ctx.state.planPostVerify).toBe(expected);
-    expect(toolCtx.touchedPaths).toEqual(["src/unrelated.ts"]);
-    if (expected === "passed") expect(verifyMock).toHaveBeenCalledExactlyOnceWith(["src/plan.ts"]);
-    else expect(verifyMock).not.toHaveBeenCalled();
   });
 });
 

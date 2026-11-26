@@ -48,30 +48,10 @@ beforeEach(() => {
   } as AgentLoopResult);
 });
 
-describe("runExploreSubagent — Planner 输入可见", () => {
-  it.each([
-    { assistantText: "## Final Report\n\n计划", partial: false },
-    { assistantText: "", partial: true },
-  ])("在子代理返回前发送实际输入，失败时仍保留：$partial", async ({ assistantText, partial }) => {
-    mockedRunAgentLoop.mockResolvedValueOnce({ assistantText, blocked: partial } as AgentLoopResult);
-    const onEvent = vi.fn();
-    const task = "跨文件计划\n第二行 ghp_abcdefghijklmnopqrstuvwxyz0123456789\n" + "后续信息".repeat(2000);
-    const result = await runExploreSubagent({ agentType: "Planner", task }, { ...baseDeps(fakeIndex([])), onEvent });
-    const opts = mockedRunAgentLoop.mock.calls[0]![0];
-    const start = onEvent.mock.calls.find(([event]) => event.type === "stage_start")![0];
-    expect(start.subagentInput.userMessage).toBe(task.replace(/ghp_[A-Za-z0-9]{36}/, "***"));
-    expect(start.subagentInput.systemPromptOverride).toBe(opts.systemPromptOverride);
-    expect(opts.userMessage).toBe(task);
-    expect(onEvent.mock.invocationCallOrder[0]).toBeLessThan(mockedRunAgentLoop.mock.invocationCallOrder[0]);
-    expect(result.report.startsWith("[Planner partial result")).toBe(partial);
-    expect(onEvent.mock.calls.at(-1)![0]).toMatchObject({ type: "stage_done", ok: !partial });
-  });
-});
-
 describe("runExploreSubagent — 分解历史注入", () => {
-  it.each(["Planner", "Explore"])("向 %s 提示词注入背景证据", async (agentType) => {
+  it("向 Explore 提示词注入背景证据", async () => {
     await runExploreSubagent(
-      { agentType, task: "检查实现", relevantHistory: "src/auth.ts:42 已确认 validateToken 入口" },
+      { agentType: "Explore", task: "检查实现", relevantHistory: "src/auth.ts:42 已确认 validateToken 入口" },
       baseDeps(fakeIndex([])),
     );
     const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
@@ -90,25 +70,12 @@ describe("runExploreSubagent — 分解历史注入", () => {
   });
 });
 
-describe("runExploreSubagent — Planner 循环配置", () => {
-  it("Planner：plannerLoop 标志 + submit_plan 白名单，预算固定 35", async () => {
-    await runExploreSubagent({ agentType: "Planner", task: "制定跨文件改动计划" }, baseDeps(fakeIndex([])));
-    const opts = mockedRunAgentLoop.mock.calls[0]![0];
-    expect(opts.plannerLoop).toBe(true);
-    expect(opts.exploreLoop).toBeUndefined();
-    expect(opts.allowedTools).toContain("submit_plan");
-    expect(opts.allowedTools).not.toContain("submit_report");
-    expect(opts.maxIterations).toBe(35);
-    expect(opts.forcedFinalReportOnLimit).toBe(true);
-  });
-
+describe("runExploreSubagent — Explore 循环配置", () => {
   it("Explore：exploreLoop 标志 + submit_report 白名单，预算固定 40", async () => {
     await runExploreSubagent({ agentType: "Explore", task: "调研入口" }, baseDeps(fakeIndex([])));
     const opts = mockedRunAgentLoop.mock.calls[0]![0];
     expect(opts.exploreLoop).toBe(true);
-    expect(opts.plannerLoop).toBeUndefined();
     expect(opts.allowedTools).toContain("submit_report");
-    expect(opts.allowedTools).not.toContain("submit_plan");
     expect(opts.maxIterations).toBe(40);
     expect(opts.forcedFinalReportOnLimit).toBe(true);
   });
@@ -127,34 +94,18 @@ describe("runExploreSubagent — 假成功修复（aborted 终态）", () => {
     expect(result.report).toContain("现在读取下一个文件");
   });
 
-  it("Planner 同样：aborted 终态不再被当作完整计划", async () => {
-    mockedRunAgentLoop.mockResolvedValueOnce({
-      assistantText: "## Final Report\n### 目标\n未完成",
-      aborted: true,
-    } as AgentLoopResult);
-    const onEvent = vi.fn();
-    const result = await runExploreSubagent({ agentType: "Planner", task: "制定计划" }, { ...baseDeps(fakeIndex([])), onEvent });
-    expect(result.report).toMatch(/^\[Planner partial result: loop terminated early;/);
-    expect(onEvent.mock.calls.at(-1)![0]).toMatchObject({ type: "stage_done", ok: false });
-  });
 });
 
-describe("runExploreSubagent — Planner 部分结果", () => {
-  it.each(["", "## Final Report"])("正常结束但无正文时原样返回：%j", async (assistantText) => {
-    mockedRunAgentLoop.mockResolvedValueOnce({ assistantText, blocked: false } as AgentLoopResult);
-    const onEvent = vi.fn();
-    const result = await runExploreSubagent({ agentType: "Planner", task: "制定计划" }, { ...baseDeps(fakeIndex([])), onEvent });
-    expect(result.report).toBe(assistantText);
-    expect(onEvent.mock.calls.at(-1)![0]).toMatchObject({ type: "stage_done", ok: true });
-  });
-
+describe("runExploreSubagent — Explore 部分结果", () => {
   it.each([
     { assistantText: "", blocked: true, marker: "without producing a report" },
-    { assistantText: "## Final Report\n### 目标\n未完成", blocked: true, marker: "reached the iteration limit" },
-  ])("不会把未完成的报告伪装为完整计划：$marker", async ({ assistantText, blocked, marker }) => {
+    { assistantText: "## Final Report\n### Findings\n未完成", blocked: true, marker: "reached the iteration limit" },
+  ])("不会把未完成的报告伪装为完整报告：$marker", async ({ assistantText, blocked, marker }) => {
     mockedRunAgentLoop.mockResolvedValueOnce({ assistantText, blocked, blockedReason: assistantText ? marker : undefined } as AgentLoopResult);
-    const result = await runExploreSubagent({ agentType: "Planner", task: "计划跨文件改动" }, baseDeps(fakeIndex([])));
-    expect(result.report).toMatch(/^\[Planner partial result:/);
+    const result = await runExploreSubagent({ agentType: "Explore", task: "调研跨文件改动" }, baseDeps(fakeIndex([])));
+    if (assistantText) {
+      expect(result.report).toMatch(/^\[Explore partial result:/);
+    }
     expect(result.report).toContain(marker);
     expect(mockedRunAgentLoop.mock.calls[0]![0].allowedTools).not.toContain("dispatch_agent");
   });

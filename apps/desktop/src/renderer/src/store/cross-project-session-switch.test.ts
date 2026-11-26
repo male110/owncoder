@@ -25,10 +25,6 @@ describe("cross-project first session switch history hydrate", () => {
       },
       activePlanMeta: null,
       activePlanMetaBySession: {},
-      activePlanPath: null,
-      activePlanPathBySession: {},
-      plans: [],
-      plansBySession: {},
     });
     useChatStore.setState({
       activeSessionId: "A1",

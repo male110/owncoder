@@ -8,8 +8,15 @@ import path from "node:path";
 import { runLspNpmInstall, resolveLspNodeEntry } from "./lsp-npm.ts";
 
 const args = ["install", "--prefix", "C:\\项目 & tools\\.owncoder\\lsp", "@vue/language-server"];
+// 实现会在所有 npm 调用尾部追加镜像 registry 参数（lsp-npm.ts 的 registryArgs）。
+const registry = "https://registry.npmmirror.com";
+const registryArgs = ["--registry", registry];
 
-beforeEach(() => { vi.resetAllMocks(); vi.stubEnv("OWNCODER_LSP_NPM_CLI", undefined); });
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.stubEnv("OWNCODER_LSP_NPM_CLI", undefined);
+  vi.stubEnv("OWNCODER_NPM_REGISTRY", registry);
+});
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe("LSP npm 安装进程", () => {
@@ -19,7 +26,7 @@ describe("LSP npm 安装进程", () => {
     mocks.exists.mockReturnValue(true);
     await runLspNpmInstall(args, "workspace");
     const cli = path.join(path.dirname("C:\\Program Files\\nodejs\\npm.cmd"), "node_modules", "npm", "bin", "npm-cli.js");
-    expect(mocks.exec).toHaveBeenNthCalledWith(2, process.execPath, [cli, ...args], expect.objectContaining({
+    expect(mocks.exec).toHaveBeenNthCalledWith(2, process.execPath, [cli, ...args, ...registryArgs], expect.objectContaining({
       cwd: "workspace", windowsHide: true, maxBuffer: 2 * 1024 * 1024,
     }));
   });
@@ -28,7 +35,7 @@ describe("LSP npm 安装进程", () => {
     vi.spyOn(process, "platform", "get").mockReturnValue(platform);
     mocks.exec.mockResolvedValue({});
     await runLspNpmInstall(args, "workspace");
-    expect(mocks.exec).toHaveBeenCalledWith("npm", args, expect.objectContaining({ cwd: "workspace" }));
+    expect(mocks.exec).toHaveBeenCalledWith("npm", [...args, ...registryArgs], expect.objectContaining({ cwd: "workspace" }));
   });
 
   it("npm 不在 PATH 中时给出安装和重启提示", async () => {
@@ -61,7 +68,7 @@ describe("LSP npm 安装进程", () => {
     mocks.exec.mockResolvedValue({});
     await runLspNpmInstall(args, "workspace");
     expect(mocks.exec).toHaveBeenCalledExactlyOnceWith(process.execPath,
-      ["resources with spaces/npm/bin/npm-cli.js", ...args], expect.objectContaining({
+      ["resources with spaces/npm/bin/npm-cli.js", ...args, ...registryArgs], expect.objectContaining({
         env: expect.objectContaining({ ELECTRON_RUN_AS_NODE: "1", PATH: "" }),
       }));
   });

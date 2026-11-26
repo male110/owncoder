@@ -101,6 +101,11 @@ export interface ReActLoopContext {
   autoFixState: AutoFixState;
   /** 是否在本轮执行过会触发验证的文件改动（用于成功门禁）。 */
   hadFileModifyingTools: boolean;
+  /**
+   * 当前任务开始时 toolCtx.touchedPaths 的长度快照。touchedPaths 是会话级累计
+   * 且只在写入成功后追加，取差值即「本任务确有改动落盘」，据此拒绝把任务判 failed。
+   */
+  taskTouchedBaseline: number;
   /** 自动修复耗尽后的失败摘要（追加到最终报告，不中断流程）。 */
   autoFixFailureSummary: string | null;
   /** 思考配置：覆盖 workflow.thinking.defaultEffort，优先级更高。 */
@@ -141,16 +146,11 @@ export interface ReActLoopContext {
   handoffRequested: boolean;
   handoffReport: string;
   specTaskReport?: SpecTaskReport;
-  planTaskOutcome?: import("./plan-task-outcome.ts").PlanTaskOutcome;
-  planTaskOutcomeReminded?: boolean;
-  /** 当前任务的验收命令 → 最后一次前台执行的退出码；写入或切换时清空。 */
-  planTaskCommandExits?: Map<string, number>;
   /**
-   * 子代理已通过结构性收口工具提交最终交付物（Planner 的 submit_plan /
-   * Explore 的 submit_report）：成功终态（区别于 handoff），剩余调用不再
-   * 执行，提交文本作为最终报告返回父级。
+   * 子代理已通过结构性收口工具（Explore 的 submit_report）提交最终交付物：
+   * 成功终态（区别于 handoff），剩余调用不再执行，提交文本作为最终报告返回父级。
    */
   submittedToolName: string | null;
-  /** submit_plan / submit_report 提交的完整交付文本。 */
+  /** submit_report 提交的完整交付文本。 */
   submittedText: string;
 }

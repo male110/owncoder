@@ -207,7 +207,7 @@ describe("新会话输入到发送载荷", () => {
     await actions.onMode("spec");
     expect(ipc.setMode).not.toHaveBeenCalled();
 
-    snapshot.resolve({ state: { mode: "agent", queuedMessages: [], activePlanPath: null }, terminal: [] });
+    snapshot.resolve({ state: { mode: "agent", queuedMessages: [] }, terminal: [] });
     await loadingHistory.promise;
     await actions.onMode("spec");
     history.resolve({ turns: [], hasMore: false });
@@ -338,7 +338,6 @@ describe("spec task orchestration", () => {
     refreshChanges: vi.fn(async () => {}),
     refreshGit: vi.fn(async () => {}),
     refreshSessions: vi.fn(async () => {}),
-    refreshPlans: vi.fn(async () => {}),
     refreshSpecs: vi.fn(async () => {}),
     refreshActivePlan: vi.fn(async () => null),
     pendingNewSessionRef: { current: false },
@@ -364,13 +363,12 @@ describe("spec task orchestration", () => {
     latest = doc(task("first"), task("second", "pending", ["first"]));
     ipc = {
       keepAllChanges: vi.fn(async () => {}),
-      approvePlan: vi.fn(async () => ({ mode: "agent", activePlanPath: "plans/empty.md" })),
       getChatHistory: vi.fn(async () => []),
       getSpecTaskDocument: vi.fn(async () => latest),
       getChatHistoryPage: vi.fn(async () => ({ turns: [], hasMore: false })),
       prepareSpecTaskExecution: vi.fn(async () => {
         if (latest && !latest.approvedAt) latest = { ...latest, approvedAt };
-        return { mode: "agent", currentFeature: "login", activePlanPath: path };
+        return { mode: "agent", currentFeature: "login" };
       }),
       updateTask: vi.fn(async () => null),
       sendChat: vi.fn(async () => completed()),
@@ -457,20 +455,6 @@ describe("spec task orchestration", () => {
     expect(ipc.sendChat).toHaveBeenCalledTimes(3);
     expect(ipc.sendChat).toHaveBeenNthCalledWith(2, expect.any(String), sid, undefined, ref("retry"));
     expect(ipc.sendChat).toHaveBeenNthCalledWith(3, expect.any(String), sid, undefined, ref("unrelated"));
-  });
-
-  it("shows a recoverable status when an approved plan has no executable tasks", async () => {
-    deps.refreshActivePlan.mockResolvedValue({ path: "plans/empty.md", tasks: [] } as never);
-    await actions.onApprovePlan();
-    expect(useChatStore.getState().bySession[sid]?.liveStatus).toContain("没有可执行任务");
-    expect(ipc.sendChat).not.toHaveBeenCalled();
-  });
-
-  it("shows a recoverable status when executing an active plan with no tasks", () => {
-    useSessionStore.setState({ activePlanMetaBySession: { [sid]: { path: "plans/empty.md", tasks: [] } } });
-    actions.onExecutePlan(sid);
-    expect(useChatStore.getState().bySession[sid]?.liveStatus).toContain("没有可执行任务");
-    expect(useChatStore.getState().isSessionSending(sid)).toBe(false);
   });
 
   it.each([
@@ -606,13 +590,13 @@ describe("spec task orchestration", () => {
 
   it("preserves the new session's focused mode when focus changes during preparation", async () => {
     const initial = latest!;
-    const preparation = deferred<{ mode: string; currentFeature: string; activePlanPath: string }>();
+    const preparation = deferred<{ mode: string; currentFeature: string }>();
     ipc.prepareSpecTaskExecution!.mockImplementationOnce(() => preparation.promise);
     const run = actions.onExecuteSpecTasks(sid, initial);
     await vi.waitFor(() => expect(ipc.prepareSpecTaskExecution).toHaveBeenCalledOnce());
     syncFocusSession(otherSid);
     useSessionStore.getState().setMode("spec");
-    preparation.resolve({ mode: "agent", currentFeature: "login", activePlanPath: path });
+    preparation.resolve({ mode: "agent", currentFeature: "login" });
     await run;
     expect(useSessionStore.getState().mode).toBe("spec");
     expect(deps.refreshSpecs).toHaveBeenCalledExactlyOnceWith(sid);

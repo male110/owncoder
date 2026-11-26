@@ -58,9 +58,9 @@ function computeDecomposeLimits(budgets: ReturnType<typeof contextBudgets>): {
 export interface BuildDecomposeContextOptions {
   /**
    * 只构建对话历史段（最近轮次 + 滚动摘要），跳过 Mode / 用户偏好 / 项目规则 /
-   * 计划状态 / 文档工作流等静态段。
+   * 任务状态 / 文档工作流等静态段。
    *
-   * plan 模式不经过任务分解节点，无法像 agent 模式那样由分解 LLM 消化历史，
+   * spec 模式不经过任务分解节点，无法像 agent 模式那样由分解 LLM 消化历史，
    * 因此在主 LLM 调用前直接复用同一套历史处理逻辑；静态上下文已由
    * context_gather 阶段注入，这里只取对话历史，避免重复。
    */
@@ -163,9 +163,9 @@ export async function buildDecomposeContext(
 
 
 
-    const planState = agentIntentContext(opts.activePlan, opts.activeTasks, opts.currentTaskId);
-    if (planState) {
-      sections.push(`### Plan state\n${planState}`);
+    const taskState = agentIntentContext(opts.activeTasks, opts.currentTaskId);
+    if (taskState) {
+      sections.push(`### Task state\n${taskState}`);
     }
     if (opts.documentWorkflow) {
       sections.push(`### Document workflow\n${documentIntentContext(opts.documentWorkflow)}`);

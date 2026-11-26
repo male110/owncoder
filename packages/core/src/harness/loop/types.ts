@@ -122,7 +122,7 @@ type TurnEventFields =
       filteringTime: number;
       stagesApplied: string[];
     }
-  | { type: "task_update"; tasks: TaskItem[]; currentTaskId: string | null; planRef?: { path: string; version: string; approvedAt: string } }
+  | { type: "task_update"; tasks: TaskItem[]; currentTaskId: string | null }
   /**
    * Unified task-run snapshot for UI live status.
    * Emitted whenever TaskRunState changes inside the ReAct loop.
@@ -360,7 +360,6 @@ export interface AgentLoopOpts {
     report: TraceReport,
     index?: IndexClient,
   ) => Promise<string[]>;
-  activePlan?: { path: string; content: string } | null;
   /** Spec feature carried into the loop so save_spec/save_design/save_tasks can track it. */
   currentFeature?: string;
   /** Scoped guidance for a classified Spec review follow-up. */
@@ -415,7 +414,7 @@ export interface AgentLoopOpts {
   enableAutoFix?: boolean;
   /** Disable knowledge graph population from the index */
   disableKnowledgeGraph?: boolean;
-  /** Structured task list from the approved plan (agent mode, hard step driver). */
+  /** Structured task list driving sequential execution (agent mode, hard step driver). */
   activeTasks?: TaskItem[];
   /** Shared bounded evidence cache for fresh source reads in this turn. */
   evidenceStore?: import("../evidence-store.ts").EvidenceStore;
@@ -446,13 +445,10 @@ export interface AgentLoopOpts {
   };
   /** Execute only the validated Spec task in Agent mode. Supply exactly one active task and its currentTaskId. */
   singleSpecTask?: boolean;
-  /** 将已校验的 Planner 版本绑定到会话任务快照；未提供时使用本轮的步骤清单。 */
-  bindApprovedPlan?: (plan: import("../../plans.ts").PlannerPlan, content: string, tasks: TaskItem[]) =>
-    Promise<Pick<import("../../plans.ts").ActivePlanMeta, "tasks" | "currentTaskId"> | undefined>;
   /** id of the task the agent must currently execute; null when none active. */
   currentTaskId?: string | null;
-  /** 任务列表是可变全量快照；仅采用计划的执行阶段绑定 planPath。 */
-  onTaskUpdate?: (tasks: TaskItem[], currentTaskId: string | null, planPath?: string) => void | Promise<void>;
+  /** 任务列表是可变全量快照。 */
+  onTaskUpdate?: (tasks: TaskItem[], currentTaskId: string | null) => void | Promise<void>;
   /** 从会话/任务快照恢复的统一运行状态；agent 模式可继续。 */
   taskRunState?: import("../../task-run.ts").TaskRunState | null;
 
@@ -488,14 +484,6 @@ export interface AgentLoopOpts {
   leanPipeline?: boolean;
 
   /**
-   * Planner subagent loop: registers the submit_plan structural terminal
-   * tool, switches the per-iteration budget hint to planner wrap-up pressure,
-   * and makes the limit-exit forced summary follow the plan report contract.
-   * Set by run-subagent for agent_type="Planner" only.
-   */
-  plannerLoop?: boolean;
-
-  /**
    * Explore subagent loop: registers the submit_report structural terminal
    * tool, switches the per-iteration budget hint to exploration wrap-up
    * pressure, and lets the limit-exit forced summary fire on transitional
@@ -523,8 +511,6 @@ export interface SpecTaskOutcome {
 export interface AgentLoopResult {
   /** Final outcome for singleSpecTask turns only. The turn executor owns persistence. */
   specTaskOutcome?: SpecTaskOutcome;
-  /** 本轮执行和验证均已完成的活动计划。 */
-  completedPlanPath?: string;
   history: ChatTurn[];
   assistantText: string;
   /**
@@ -533,7 +519,6 @@ export interface AgentLoopResult {
    * continueAgentId 时以其为 initialMessages，子代理上下文完整保留。
    */
   agentMessages?: ChatMessage[];
-  lastPlanPath?: string;
   /** Spec feature most recently saved this turn (spec workflow tracking). */
   currentFeature?: string;
   /** Undefined = unchanged; null = implementation plan saved and the flow completed. */

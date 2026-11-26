@@ -53,11 +53,9 @@ export function useSessionCrud(
           // Drop the deleted session's runtime from the chat store.
           ctx.chat.dropSession(id);
           dropQueue(id);
-          // 清除该会话的变更列表和计划元数据，防止内存无限增长
+          // 清除该会话的变更列表和任务元数据，防止内存无限增长
           session.setChanges(id, []);
           session.setActivePlanMetaBySession(id, null);
-          session.setActivePlanPath(null, id);
-          session.setPlans([], id);
           // 清除该会话的草稿（含 localStorage）
           useUiStore.getState().clearDraft(id);
 
@@ -86,9 +84,7 @@ export function useSessionCrud(
             session.setSessionTitle(null);
             // 清空变更列表中被删除会话的数据
             session.setChanges(id, []);
-            session.setActivePlanPath(null, id);
             session.setActivePlanMeta(null);
-            session.setPlans([], id);
           }
 
           // 本地从当前 store 数组里去掉该项；不要用 hook 闭包里的 session.sessions（会过期）
@@ -153,8 +149,6 @@ export function useSessionCrud(
         dropQueue(droppedId);
         useSessionStore.getState().setChanges(droppedId, []);
         useSessionStore.getState().setActivePlanMetaBySession(droppedId, null);
-        useSessionStore.getState().setActivePlanPath(null, droppedId);
-        useSessionStore.getState().setPlans([], droppedId);
       }
     }, INTERVAL_MS);
     return () => clearInterval(timer);

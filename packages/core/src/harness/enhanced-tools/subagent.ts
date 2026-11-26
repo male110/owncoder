@@ -21,6 +21,7 @@ export const DISPATCH_AGENT_TOOL_DEF: ToolDef = {
     description:
       "Dispatch a read-only research task to a subagent that runs in an isolated context. " +
       "The subagent runs in an isolated context: its search hits and full-file reads stay there, and only its final report returns to this context. " +
+      "The subagent's report is not shown to the user — relay the essentials in your own final report (conclusion; findings with evidence; verified vs judged; not covered), never paste it wholesale. " +
       "This is your only exploration path: you have no search tools of your own (no grep/glob/symbol search, no web search). " +
       "Dispatch \"Explore\" whenever a fact you need is not already established in context — locating files, finding symbols, tracing call chains, or looking up external errors/docs. " +
       "It reads excerpts rather than whole files, so it locates code and evidence; it does not review or audit code. " +
@@ -39,7 +40,7 @@ export const DISPATCH_AGENT_TOOL_DEF: ToolDef = {
         agent_type: {
           type: "string",
           enum: ["Explore"],
-          description: 'Subagent type. "Explore" (read-only codebase research). Default "Explore". "Planner" is unavailable here — it is only invoked by the task-decompose stage.',
+          description: 'Subagent type. "Explore" (read-only codebase research). Default "Explore".',
         },
         task: {
           type: "string",

@@ -46,7 +46,6 @@ export interface PersistedSession {
   mode: AgentMode;
   history: ChatTurn[];
   terminalLog: TerminalEntry[];
-  lastPlanPath: string | null;
   /** Spec feature this session is working on (spec → design → tasks chain). */
   currentFeature?: string | null;
   todoAnchor: string | null;
@@ -289,7 +288,6 @@ async function createSessionFileLocked(
     mode: opts?.mode ?? "agent",
     history: [],
     terminalLog: [],
-    lastPlanPath: null,
     currentFeature: null,
     todoAnchor: null,
     lastCheckpointId: null,
@@ -347,7 +345,6 @@ async function saveSessionByIdLocked(
     mode: snap.mode,
     history: sanitizeHistory(snap.history),
     terminalLog: (snap.terminalLog ?? []).slice(-MAX_TERMINAL),
-    lastPlanPath: snap.lastPlanPath,
     currentFeature: snap.currentFeature ?? null,
     todoAnchor: snap.todoAnchor,
     lastCheckpointId: snap.lastCheckpointId,
@@ -432,7 +429,6 @@ export async function clearPersistedSession(workspaceRoot: string): Promise<void
       mode: "spec",
       history: [],
       terminalLog: [],
-      lastPlanPath: null,
       currentFeature: null,
       todoAnchor: null,
       lastCheckpointId: null,
@@ -460,7 +456,6 @@ function sanitizeSession(data: PersistedSession): PersistedSession {
     mode: data.mode === "agent" ? "agent" : "spec",
     history: sanitizeHistory(data.history),
     terminalLog: Array.isArray(data.terminalLog) ? data.terminalLog.slice(-MAX_TERMINAL) : [],
-    lastPlanPath: data.lastPlanPath ?? null,
     currentFeature: data.currentFeature ?? null,
     todoAnchor: data.todoAnchor ?? null,
     lastCheckpointId: data.lastCheckpointId ?? null,

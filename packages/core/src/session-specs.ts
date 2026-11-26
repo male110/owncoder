@@ -58,7 +58,7 @@ export async function getSpecStatus(
 
 export async function getSpecTaskDocument(host: SpecsHost, path: string, sessionId: string): Promise<SpecTaskDocument | null> {
   const r = host.rt(sessionId);
-  return readSpecTaskDocument(host.sessionWorkspaceRoot(r.id), path, r.id, r.activePlanPath);
+  return readSpecTaskDocument(host.sessionWorkspaceRoot(r.id), path, r.id, r.activeTaskPath);
 }
 
 export async function prepareSpecTaskExecution(host: SpecsHost, path: string, expectedVersion: string, sessionId: string): Promise<SessionState> {
@@ -96,8 +96,7 @@ export async function prepareSpecTaskExecution(host: SpecsHost, path: string, ex
   }
 
   r.currentFeature = feature;
-  r.activePlanPath = path;
-  r.lastPlanPath = path;
+  r.activeTaskPath = path;
   r.mode = "agent";
   r.todoAnchor = null;
   if (r.id === host.focusSessionId()) host.setFocusMode("agent");

@@ -72,15 +72,13 @@ test("Explore exposes run_script in both modes without granting shell or writes"
 test("Explore 结构性收口：白名单含 submit_report，且仅 exploreLoop 门控下注册", () => {
   // 白名单含 submit_report（提交即结束循环的只读控制流工具）。
   assert.ok(EXPLORE_SUBAGENT_ALLOWED_TOOLS.includes("submit_report"));
-  // 工具清单门控：exploreLoop 注册 submit_report；默认（主循环）与
-  // plannerLoop（Planner 循环）都不注册它——机制层防误用。
+  // 工具清单门控：exploreLoop 注册 submit_report；默认（主循环）
+  // 不注册它——机制层防误用。
   const exploreNames = allEnhancedTools({ mode: "agent", exploreLoop: true }).map(t => t.function.name);
   assert.ok(exploreNames.includes("submit_report"));
-  assert.ok(!exploreNames.includes("submit_plan"));
   for (const mode of ["agent", "spec"] as const) {
     assert.ok(!allEnhancedTools({ mode }).map(t => t.function.name).includes("submit_report"));
   }
-  assert.ok(!allEnhancedTools({ mode: "agent", plannerLoop: true }).map(t => t.function.name).includes("submit_report"));
 });
 
 test("Explore prompt 不再要求 Final Report 标题（runner 统一包装）", () => {

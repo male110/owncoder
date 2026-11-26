@@ -7,6 +7,8 @@
  * 最终结论；node:vm 本身不提供恶意代码的安全隔离。
  */
 
+import { FINAL_REPORT_CONTRACT_EN } from "../loop/report-contract.ts";
+
 export const EXPLORE_SUBAGENT_TYPE = "Explore" as const;
 
 export interface ExplorePromptEnv {
@@ -115,6 +117,10 @@ export function buildExploreSubagentPrompt(
     "- If something could not be found, say so explicitly in the report instead of guessing — then submit anyway rather than searching further.",
     "- Write the report in the same language as the task description; keep it concise and structured.",
     "- End with a clear conclusion that the parent LLM can act on immediately.",
+    // 统一最终报告约束：报告不直接展示给用户，父代理按四段转述，
+    // 子代理侧只需简明要点 + 固定顺序 + 诚实标注（摘录契约在上文保留）。
+    "- Your report is not shown to the user directly — the parent relays the essentials, so keep only what the parent needs.",
+    `- ${FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " ")}`,
   ].join("\n");
 }
 

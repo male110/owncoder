@@ -162,7 +162,7 @@ type ChatEventFields =
       totalLines?: number;
       affectedPaths?: number;
     }
-  | { type: "task_update"; tasks: TaskItemDto[]; currentTaskId: string | null; planRef?: Omit<SpecTaskRefDto, "taskId"> }
+  | { type: "task_update"; tasks: TaskItemDto[]; currentTaskId: string | null }
   | {
       type: "task_run_state";
       phase:
@@ -206,16 +206,6 @@ export type ChatEventInputDto = ChatEventFields & { sessionId?: string };
 
 /** Every chat event carries the owning session id after the IPC stamp. */
 export type ChatEventDto = ChatEventFields & { sessionId: string };
-
-export interface PlanInfoDto {
-  path: string;
-  title: string;
-  mtimeMs: number;
-  size: number;
-  kind: "plan" | "document";
-  /** Owning chat session id; null when unknown. */
-  sessionId?: string | null;
-}
 
 export type TaskStatusDto = "pending" | "in_progress" | "partial" | "completed" | "failed" | "skipped";
 
@@ -344,8 +334,6 @@ export interface SessionStateDto {
   index: IndexStatus;
   workflowFingerprint: string;
   matchesBuiltin: boolean;
-  activePlanPath: string | null;
-  lastPlanPath: string | null;
   /** Spec feature this session is working on (spec → design → tasks chain). */
   currentFeature: string | null;
   todoAnchor: string | null;
@@ -523,18 +511,6 @@ export interface DesktopApi {
   setMode: (mode: AgentMode, sessionId?: string) => Promise<AgentMode>;
   /** Persist queued (not yet executed) messages for a session so they survive restarts. */
   setQueuedMessages: (messages: Array<{ text: string; attachments?: ChatAttachmentDto[] }>, sessionId?: string) => Promise<Array<{ text: string; attachments?: ChatAttachmentDto[] }>>;
-  approvePlan: (opts?: {
-    path?: string;
-    content?: string;
-    title?: string;
-    tasks?: TaskItemDto[];
-  }, sessionId?: string) => Promise<{
-    mode: AgentMode;
-    activePlanPath: string | null;
-    lastPlanPath: string | null;
-  }>;
-  clearActivePlan: (sessionId?: string) => Promise<{ activePlanPath: string | null }>;
-  getActivePlan: (sessionId?: string) => Promise<ActivePlanMetaDto | null>;
   updateTask: (taskId: string, status: TaskStatusDto, result?: string, sessionId?: string, taskRef?: SpecTaskRefDto) => Promise<ActivePlanMetaDto | null>;
   getSpecTaskDocument: (path: string, sessionId: string) => Promise<SpecTaskDocumentDto | null>;
   prepareSpecTaskExecution: (path: string, version: string, sessionId: string) => Promise<SessionStateDto>;
@@ -562,8 +538,6 @@ export interface DesktopApi {
   }>;
   getGitStatus: (workspaceRoot?: string) => Promise<GitStatusDto>;
   listMcpTools: () => Promise<McpToolDto[]>;
-  listPlans: (sessionId?: string) => Promise<PlanInfoDto[]>;
-  readPlan: (path: string, sessionId?: string) => Promise<string>;
   listRules: () => Promise<RuleFileDto[]>;
   readRule: (name: string) => Promise<string>;
   writeRule: (name: string, content: string) => Promise<RuleFileDto>;
@@ -630,7 +604,6 @@ export interface DesktopApi {
         assistantText: string;
         taskOutcome?: { status: "completed" | "failed" | "blocked" | "cancelled"; result?: string };
         history: ChatTurnDto[];
-        lastPlanPath?: string;
         lastCheckpointId?: string | null;
         sessionId: string | null;
         sessionTitle: string | null;
@@ -650,7 +623,6 @@ export interface DesktopApi {
         ok: true;
         assistantText: string;
         history: ChatTurnDto[];
-        lastPlanPath?: string;
         lastCheckpointId?: string | null;
         sessionId: string | null;
         sessionTitle: string | null;
@@ -736,9 +708,6 @@ const api: DesktopApi = {
   pinChatSession: (id, projectRoot) => ipcRenderer.invoke("sessions:pin", id, projectRoot),
   setMode: (mode, sessionId) => ipcRenderer.invoke("session:setMode", mode, sessionId),
   setQueuedMessages: (messages, sessionId) => ipcRenderer.invoke("session:setQueuedMessages", messages, sessionId),
-  approvePlan: (opts, sessionId) => ipcRenderer.invoke("session:approvePlan", opts, sessionId),
-  clearActivePlan: (sessionId) => ipcRenderer.invoke("session:clearActivePlan", sessionId),
-  getActivePlan: (sessionId?: string) => ipcRenderer.invoke("session:getActivePlan", sessionId),
   updateTask: (taskId, status, result, sessionId, taskRef) => ipcRenderer.invoke("session:updateTask", taskId, status, result, sessionId, taskRef),
   getSpecTaskDocument: (path, sessionId) => ipcRenderer.invoke("specs:taskDocument", path, sessionId),
   prepareSpecTaskExecution: (path, version, sessionId) => ipcRenderer.invoke("specs:prepareTaskExecution", path, version, sessionId),
@@ -754,8 +723,6 @@ const api: DesktopApi = {
   undoAllChanges: (sessionId) => ipcRenderer.invoke("changes:undoAll", sessionId),
   getGitStatus: (workspaceRoot?: string) => ipcRenderer.invoke("git:status", workspaceRoot),
   listMcpTools: () => ipcRenderer.invoke("mcp:listTools"),
-  listPlans: (sessionId?: string) => ipcRenderer.invoke("plans:list", sessionId),
-  readPlan: (path, sessionId) => ipcRenderer.invoke("plans:read", path, sessionId),
   listSpecs: (sessionId?: string) => ipcRenderer.invoke("specs:list", sessionId),
   getSpecStatus: (feature, sessionId) => ipcRenderer.invoke("specs:status", feature, sessionId),
   listRules: () => ipcRenderer.invoke("rules:list"),

@@ -8,29 +8,24 @@
  */
 import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep, selectNextStep } from "../agent-reasoning.ts";
-import { createAutoFixState } from "../auto-fix.ts";
-import { selectNextPendingTask } from "../../plans.ts";
-import { createTaskRunState } from "../../task-run.ts";
+import { selectNextPendingTask, type TaskFailureKind } from "../../plans.ts";
 import { resetOutputTrackingForNewTask, updateStateAfterResponse } from "./termination.ts";
 import { shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
 import { isExplorationComplete } from "./react-steps.ts";
-import { isolateMessagesForNextTask, isFailureReport } from "./task-reports.ts";
+import { classifyFailureReport, isolateMessagesForNextTask } from "./task-reports.ts";
 import { buildUpstreamRelay } from "./upstream-relay.ts";
 import { lastAssistantSummaryFromHistory } from "./react-prompt.ts";
 import {
   activeInformationTask,
-  applyRunEvent,
   exitNoPendingTasks,
   finalizeSuccess,
   finalizeTerminal,
-  pauseForMissingPlanOutcome,
   persistTaskUpdate,
   syncLoopTask,
 } from "./react-finalize.ts";
 import type { NormalizedUsage } from "../observability.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
 import { SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
-import { missingPlanTaskOutcome, usesPlanTaskOutcome, type PlanTaskOutcome } from "./plan-task-outcome.ts";
 
 /** 工具执行后纯文本 nudge 的最大注入次数（一旦消耗不回退）。 */
 const maxPostToolTextNudges = 2;
@@ -151,18 +146,7 @@ export async function handleTextResponse(
     return { kind: "continue" };
   }
 
-  if (ctx.currentTask && usesPlanTaskOutcome(ctx.opts)) {
-    const reason = missingPlanTaskOutcome(ctx.currentTask.id);
-    if (!ctx.planTaskOutcomeReminded && ctx.loopState.iteration + 1 < ctx.terminationConfig.maxIterations) {
-      ctx.planTaskOutcomeReminded = true;
-      ctx.messages.push({ role: "assistant", content });
-      ctx.messages.push({ role: "system", content: `${reason} 请补交当前任务的结构化结果，不要重做已验证工作。` });
-      return { kind: "continue" };
-    }
-    return { kind: "return", result: pauseForMissingPlanOutcome(ctx, content) };
-  }
-
-  // 未使用结构化结果协议的旧执行路径保留原来的文本判定。
+  // 任务驱动路径：纯文本报告即当前任务的终态判定。
   if (ctx.taskDriven && ctx.currentTask && content.trim()) {
     updateStateAfterResponse(ctx.loopState, {
       content,
@@ -172,7 +156,8 @@ export async function handleTextResponse(
       cost: (responseUsage.promptTokens / 1000) * 0.002 + (responseUsage.completionTokens / 1000) * 0.01,
     });
     ctx.history.push({ role: "assistant", content });
-    return advanceTask(ctx, { status: isFailureReport(content) ? "failed" : "completed", report: content });
+    const failureKind = classifyFailureReport(content);
+    return advanceTask(ctx, { status: failureKind ? "failed" : "completed", report: content, failureKind });
   }
 
   if (content.trim()) {
@@ -239,18 +224,40 @@ export async function handleTextResponse(
 }
 
 
+/**
+ * 本任务执行期间是否确有改动落盘：touchedPaths 只在写入成功后追加，
+ * 与任务开始时的长度快照取差值即本任务的落盘量（会话级累计需按任务切分）。
+ */
+export function taskHasDiskChanges(ctx: ReActLoopContext): boolean {
+  return (ctx.toolCtx?.touchedPaths?.length ?? 0) > ctx.taskTouchedBaseline;
+}
+
 /** 仅消费明确的终态；落盘后才选择并开始下一项。 */
-export async function advanceTask(ctx: ReActLoopContext, outcome: PlanTaskOutcome): Promise<TextBranchOutcome> {
+export async function advanceTask(
+  ctx: ReActLoopContext,
+  outcome: { status: "completed" | "failed"; report: string; failureKind?: TaskFailureKind },
+): Promise<TextBranchOutcome> {
   const task = ctx.currentTask!;
-  task.status = outcome.status;
-  task.result = outcome.report;
-  if (outcome.submission) task.planTaskOutcome = outcome.submission;
-  ctx.taskReports.push({ taskId: task.id, executionGuidance: task.executionGuidance, status: outcome.status, report: outcome.report });
+  // 已执行且有改动落盘：测试/验证失败不判 failed，降级为完成 + 警告明细。
+  const landed = outcome.status === "failed" && taskHasDiskChanges(ctx);
+  const status = landed ? "completed" : outcome.status;
+  const report = landed
+    ? `${outcome.report}\n\n⚠️ 本任务改动已落盘，但验证/测试未通过：不标记为失败，请按上述明细修复后复核。`
+    : outcome.report;
+  task.status = status;
+  task.result = report;
+  const failureKind = status === "failed" ? outcome.failureKind ?? "implementation" : undefined;
+  task.failureKind = failureKind;
+  ctx.taskReports.push({
+    taskId: task.id, executionGuidance: task.executionGuidance, status, failureKind, report,
+    ...(landed && { verificationWarning: outcome.failureKind ?? "verification" }),
+  });
   logReasoningStep(ctx.reasoningTrace, {
     type: "observation", content: `任务 ${task.id} → ${task.status}: ${task.result}`, timestamp: Date.now(),
   });
-  const stopLegacyPlan = outcome.status === "failed" && ctx.opts.activePlan && !usesPlanTaskOutcome(ctx.opts);
-  const next = stopLegacyPlan ? null : selectNextPendingTask(ctx.tasks);
+  // 任务失败（含实现失败与验证失败）不中断清单：记录失败后继续推进，
+  // 失败明细经 buildUpstreamRelay 带给下游任务。
+  const next = selectNextPendingTask(ctx.tasks);
   ctx.currentTask = next;
   syncLoopTask(ctx);
   if (!next) return { kind: "return", result: await exitNoPendingTasks(ctx) };
@@ -261,19 +268,8 @@ export async function advanceTask(ctx: ReActLoopContext, outcome: PlanTaskOutcom
   ctx.consecutiveReadonlyIters = 0;
   ctx.sameFileReads.clear();
   ctx.prevIterHadToolCalls = false;
-  ctx.planTaskOutcome = undefined;
-  ctx.planTaskOutcomeReminded = false;
-  ctx.planTaskCommandExits?.clear();
-  if (usesPlanTaskOutcome(ctx.opts)) {
-    if (next.status === "pending") next.planChangedPaths ??= [];
-    ctx.autoFixState = createAutoFixState();
-    ctx.autoFixFailureSummary = null;
-    if (ctx.taskRunState) {
-      const state = ctx.taskRunState;
-      ctx.taskRunState = { ...state, repairAttempts: 0, verification: createTaskRunState(state.taskId).verification };
-      applyRunEvent(ctx, { type: "phase_changed", taskId: state.taskId, phase: "executing" });
-    }
-  }
+  // 下一任务的落盘基线：从此刻起新增的 touchedPaths 才算它的产出。
+  ctx.taskTouchedBaseline = ctx.toolCtx?.touchedPaths?.length ?? 0;
   next.status = "in_progress";
   await persistTaskUpdate(ctx, next.id);
   if (next.dependsOn.length > 0) {

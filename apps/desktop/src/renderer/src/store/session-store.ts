@@ -1,5 +1,5 @@
 /**
- * Session store — workspace, sessions, mode, plan, tasks, git.
+ * Session store — workspace, sessions, mode, tasks, git.
  * This is the "server state" mirror: data that lives in the main process
  * and is fetched/synced to the renderer.
  */
@@ -11,7 +11,6 @@ import type {
   ChangeFileDto,
   ChatSessionMetaDto,
   GitStatusDto,
-  PlanInfoDto,
   ProjectDto,
   SpecFeatureDto,
   TaskStatusDto,
@@ -50,23 +49,14 @@ export interface SessionState {
   reactProviderId: string | null;
   reactThinkingEffort: ThinkingEffort;
 
-  // Plan & tasks
-  /** Focused-session mirror of the approved plan path. */
-  activePlanPath: string | null;
-  /** Per-session approved plan path. Prevents A's approval from hiding B's plan card. */
-  activePlanPathBySession: Record<string, string | null>;
+  // Tasks
   activePlanMeta: ActivePlanMetaDto | null;
-  /** Per-session active plan meta cache. Keys are sessionId; values may be
-   * partial (only tasks/currentTaskId) until a full plan payload arrives. */
+  /** Per-session active task-list meta cache. Keys are sessionId; values may be
+   * partial (only tasks/currentTaskId) until a full payload arrives. */
   activePlanMetaBySession: Record<string, Partial<ActivePlanMetaDto> & { tasks: ActivePlanMetaDto["tasks"]; currentTaskId: string | null }>;
 
   // Changes (per-session isolation)
   changesBySession: Record<string, ChangeFileDto[]>;
-
-  // Plans list (sidebar) — focused-session mirror
-  plans: PlanInfoDto[];
-  /** Per-session pending-plan list backing the plan cards. */
-  plansBySession: Record<string, PlanInfoDto[]>;
 
   // Spec workflow (Kiro 风格 spec → design → tasks)
   /** Focused-session mirror of the spec feature under discussion. */
@@ -103,8 +93,6 @@ export interface SessionActions {
   setReactModelId: (id: string | null) => void;
   setReactProviderId: (id: string | null) => void;
   setReactThinkingEffort: (effort: ThinkingEffort) => void;
-  setActivePlanPath: (path: string | null, sessionId?: string | null) => void;
-  getActivePlanPathForSession: (sessionId?: string | null) => string | null;
   setActivePlanMeta: (meta: ActivePlanMetaDto | null) => void;
   patchActivePlanMeta: (tasks: ActivePlanMetaDto["tasks"], currentTaskId: string | null) => void;
   setActivePlanMetaBySession: (sessionId: string, meta: ActivePlanMetaDto | null) => void;
@@ -112,8 +100,6 @@ export interface SessionActions {
   getActivePlanMetaForSession: (sessionId?: string | null) => ActivePlanMetaDto | null;
   setChanges: (sessionId: string, changes: ChangeFileDto[]) => void;
   getChangesForSession: (sessionId?: string | null) => ChangeFileDto[];
-  setPlans: (plans: PlanInfoDto[], sessionId?: string | null) => void;
-  getPlansForSession: (sessionId?: string | null) => PlanInfoDto[];
   // Spec workflow
   setCurrentFeature: (feature: string | null, sessionId?: string | null) => void;
   getCurrentFeatureForSession: (sessionId?: string | null) => string | null;
@@ -150,13 +136,9 @@ const initialState: SessionState = {
   reactModelId: null,
   reactProviderId: null,
   reactThinkingEffort: "medium",
-  activePlanPath: null,
-  activePlanPathBySession: {},
   activePlanMeta: null,
   activePlanMetaBySession: {},
   changesBySession: {},
-  plans: [],
-  plansBySession: {},
   currentFeature: null,
   currentFeatureBySession: {},
   specs: [],
@@ -215,17 +197,13 @@ export const useSessionStore = create<SessionState & SessionActions>()((set, get
         activeSessionIdByProject: s.workspace?.root
           ? { ...s.activeSessionIdByProject, [s.workspace.root]: activeSessionId }
           : s.activeSessionIdByProject,
-        // 切换会话时只恢复该会话自己的计划路径/列表/元数据，避免 A 的已批准计划盖住 B。
+        // 切换会话时只恢复该会话自己的任务元数据，避免 A 的任务清单盖住 B。
         activePlanMeta: activeSessionId
           ? (() => {
               const cached = s.activePlanMetaBySession[activeSessionId];
               return cached?.path ? (cached as ActivePlanMetaDto) : null;
             })()
           : null,
-        activePlanPath: activeSessionId
-          ? (s.activePlanPathBySession[activeSessionId] ?? null)
-          : null,
-        plans: activeSessionId ? (s.plansBySession[activeSessionId] ?? []) : [],
       };
     }),
   setSessionTitle: (sessionTitle) => set({ sessionTitle }),
@@ -240,30 +218,6 @@ export const useSessionStore = create<SessionState & SessionActions>()((set, get
   setReactModelId: (reactModelId) => set({ reactModelId }),
   setReactProviderId: (reactProviderId) => set({ reactProviderId }),
   setReactThinkingEffort: (reactThinkingEffort) => set({ reactThinkingEffort }),
-  setActivePlanPath: (path, sessionId) => {
-    const sid = sessionId ?? get().activeSessionId;
-    set((s) => {
-      const activePlanPathBySession = sid
-        ? { ...s.activePlanPathBySession, [sid]: path }
-        : s.activePlanPathBySession;
-      return {
-        activePlanPathBySession,
-        // 非焦点写入只更新该会话缓存，不覆盖当前会话的卡片。
-        activePlanPath: !sid || sid === s.activeSessionId ? path : s.activePlanPath,
-      };
-    });
-  },
-  getActivePlanPathForSession: (sessionId) => {
-    const s = get();
-    if (sessionId) {
-      if (Object.prototype.hasOwnProperty.call(s.activePlanPathBySession, sessionId)) {
-        return s.activePlanPathBySession[sessionId] ?? null;
-      }
-      if (sessionId === s.activeSessionId) return s.activePlanPath;
-      return null;
-    }
-    return s.activePlanPath;
-  },
   setActivePlanMeta: (activePlanMeta) => {
     const activeSessionId = get().activeSessionId;
     set((s) => {
@@ -356,29 +310,6 @@ export const useSessionStore = create<SessionState & SessionActions>()((set, get
     const s = get();
     if (!sessionId) return [];
     return s.changesBySession[sessionId] ?? [];
-  },
-  setPlans: (plans, sessionId) => {
-    const sid = sessionId ?? get().activeSessionId;
-    set((s) => {
-      const plansBySession = sid
-        ? { ...s.plansBySession, [sid]: plans }
-        : s.plansBySession;
-      return {
-        plansBySession,
-        plans: !sid || sid === s.activeSessionId ? plans : s.plans,
-      };
-    });
-  },
-  getPlansForSession: (sessionId) => {
-    const s = get();
-    if (sessionId) {
-      if (Object.prototype.hasOwnProperty.call(s.plansBySession, sessionId)) {
-        return s.plansBySession[sessionId] ?? [];
-      }
-      if (sessionId === s.activeSessionId) return s.plans;
-      return [];
-    }
-    return s.plans;
   },
   setCurrentFeature: (feature, sessionId) => {
     const sid = sessionId ?? get().activeSessionId;

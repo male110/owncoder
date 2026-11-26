@@ -43,9 +43,16 @@ function ruleBasedRelay(reports: readonly TaskReport[]): string {
   return reports
     .map(
       (report) =>
-        `### Upstream task ${report.taskId} (${report.status})\n${report.report.slice(0, RAW_RELAY_PER_TASK)}`,
+        `### Upstream task ${report.taskId} (${report.status})\n${failureCaution(report)}${report.report.slice(0, RAW_RELAY_PER_TASK)}`,
     )
     .join("\n\n");
+}
+
+/** 上游失败已放行：提醒下游执行者知情，不要盲信上游产出。 */
+function failureCaution(report: TaskReport): string {
+  return report.status === "failed"
+    ? "注意：该上游任务失败但已放行，其产出可能不完整或有误，请核实后再依赖。\n"
+    : "";
 }
 
 /**
@@ -77,7 +84,7 @@ export async function buildUpstreamRelay(
     `# Upstream task reports (${upstream.length})`,
     ...upstream.map(
       (report) =>
-        `## Upstream task ${report.taskId} (status: ${report.status})\n${report.report}`,
+        `## Upstream task ${report.taskId} (status: ${report.status})\n${failureCaution(report)}${report.report}`,
     ),
   ]
     .filter(Boolean)

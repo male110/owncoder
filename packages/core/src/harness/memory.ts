@@ -2,7 +2,7 @@
  * Layered Memory System
  * Implements a three-tier memory architecture for AI coding agents:
  *
- * Layer 1: Working Memory — current session context, tool results, active plan
+ * Layer 1: Working Memory — current session context, tool results, task plan
  * Layer 2: Short-Term Memory — summarized conversation history, recent edits
  * Layer 3: Long-Term Memory — project knowledge graph, patterns, conventions
  *
@@ -14,8 +14,8 @@
 export interface WorkingMemory {
   /** Current task goal */
   goal: string;
-  /** Active plan steps and progress */
-  activePlan: PlanMemory | null;
+  /** 任务分解工作记忆：目标、步骤与进度 */
+  taskPlan: TaskPlanMemory | null;
   /** Recently read files (path → summary) */
   recentReads: Map<string, FileMemory>;
   /** Recent tool outputs (toolName → output) */
@@ -26,15 +26,15 @@ export interface WorkingMemory {
   contextBudget: { used: number; total: number };
 }
 
-export interface PlanMemory {
+export interface TaskPlanMemory {
   id: string;
   goal: string;
-  steps: PlanStepMemory[];
+  steps: TaskStepMemory[];
   currentStep: number;
   progress: string;
 }
 
-export interface PlanStepMemory {
+export interface TaskStepMemory {
   id: string;
   description: string;
   status: "pending" | "done" | "failed";
@@ -181,7 +181,7 @@ export class MemoryManager {
   private createWorkingMemory(): WorkingMemory {
     return {
       goal: "",
-      activePlan: null,
+      taskPlan: null,
       recentReads: new Map(),
       recentToolOutputs: [],
       hypotheses: [],
@@ -193,8 +193,8 @@ export class MemoryManager {
     this.working.goal = goal;
   }
 
-  setActivePlan(plan: PlanMemory): void {
-    this.working.activePlan = plan;
+  setTaskPlan(plan: TaskPlanMemory): void {
+    this.working.taskPlan = plan;
   }
 
   addRead(path: string, content: string, symbols: string[]): void {
@@ -256,9 +256,9 @@ export class MemoryManager {
       parts.push(`## Current Goal\n${this.working.goal}`);
     }
 
-    if (this.working.activePlan) {
-      const plan = this.working.activePlan;
-      parts.push(`## Active Plan\nGoal: ${plan.goal}`);
+    if (this.working.taskPlan) {
+      const plan = this.working.taskPlan;
+      parts.push(`## Task Plan\nGoal: ${plan.goal}`);
       parts.push(`Progress: ${plan.progress}`);
       for (const step of plan.steps) {
         const icon = { pending: "⬜", done: "✅", failed: "❌" }[step.status];
@@ -693,6 +693,8 @@ export class MemoryManager {
     const mm = new MemoryManager();
     mm.working = {
       ...state.working,
+      // 旧快照的 activePlan 键读时容忍：任务工作记忆按缺省降级。
+      taskPlan: state.working.taskPlan ?? null,
       recentReads: new Map(state.working.recentReads),
     };
     mm.shortTerm = state.shortTerm;

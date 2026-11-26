@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
 
-// ── React hooks mock（与 PlanCard.test.ts 同模式）──────────────────────────────
+// ── React hooks mock（与 DecomposeCard.test.ts 同模式）─────────────────────────
 const hooks = vi.hoisted(() => {
   vi.stubGlobal("self", {});
   return {

@@ -26,7 +26,6 @@ export interface LoadedSession {
   mode: AgentMode;
   history: ChatTurn[];
   terminalLog: TerminalEntry[];
-  lastPlanPath: string | null;
   currentFeature?: string | null;
   todoAnchor: string | null;
   lastCheckpointId: string | null;
@@ -66,7 +65,7 @@ export function applyLoadedSession(host: SessionLoadHost, saved: LoadedSession):
     r.workspaceRoot = host.workspaceRoot() ?? null;
     host.runtimes.set(id, r);
   } else if (host.isSessionIncomplete(id)) {
-    // 运行中/未完成：切回项目时绝不能用磁盘快照覆盖内存中的流式、队列、计划。
+    // 运行中/未完成：切回项目时绝不能用磁盘快照覆盖内存中的流式、队列、任务状态。
     host.state.activeSessionId = id;
     host.state.mode = r.mode;
     host.state.sessionTitle = r.sessionTitle;
@@ -77,7 +76,6 @@ export function applyLoadedSession(host: SessionLoadHost, saved: LoadedSession):
       console.warn(`[session] 磁盘会话数据为空，保留内存中的历史 (${r.history.length} 条)`);
       // 保留内存中的数据，只更新其他字段
       r.mode = saved.mode;
-      r.lastPlanPath = saved.lastPlanPath;
       r.currentFeature = saved.currentFeature ?? null;
       r.todoAnchor = saved.todoAnchor;
       r.lastCheckpointId = saved.lastCheckpointId;
@@ -124,7 +122,6 @@ export function applyLoadedSession(host: SessionLoadHost, saved: LoadedSession):
     r.history = recentHistory;
     r.terminalLog = Array.isArray(saved.terminalLog) ? saved.terminalLog.slice(-20) : [];
     r.mode = saved.mode || 'agent';
-    r.lastPlanPath = saved.lastPlanPath;
     r.currentFeature = saved.currentFeature ?? null;
     r.todoAnchor = saved.todoAnchor;
     r.lastCheckpointId = saved.lastCheckpointId;

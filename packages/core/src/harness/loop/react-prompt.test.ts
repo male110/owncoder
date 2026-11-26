@@ -130,26 +130,18 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(withoutRelay).not.toContain("Upstream results");
   });
 
-  it("执行已批准计划时，不注入分解期遗留的只读约束与计划正文", () => {
+  it("注入任务分解产出的用户约束与可复用历史", () => {
     const task = makeTask({
-      userConstraints: ["本轮不得实施计划内容，只读呈现", "不得修改任何文件"],
-      relevantHistory: "计划已保存：plan_1，版本 v1。Plan state: 0/16 tasks completed，本轮未实施计划内容。",
+      userConstraints: ["只修改目标文件", "不得改动公共 API"],
+      relevantHistory: "src/a.ts L10-40 已核实为唯一调用点。",
     });
 
-    // 待审批语境（executingApprovedPlan=false，默认）：约束与历史照旧注入。
-    const pending = formatCurrentTaskContext(task);
-    expect(pending).toContain("### Task constraints");
-    expect(pending).toContain("本轮不得实施计划内容，只读呈现");
-    expect(pending).toContain("### Reusable history");
-
-    // 已批准执行态：只读类约束与计划正文都不再进入执行上下文，
-    // 执行指引仍是唯一指令来源（否则模型只朗读计划、不实施）。
-    const executing = formatCurrentTaskContext(task, false, undefined, true);
-    expect(executing).not.toContain("### Task constraints");
-    expect(executing).not.toContain("本轮不得实施计划内容，只读呈现");
-    expect(executing).not.toContain("不得修改任何文件");
-    expect(executing).not.toContain("### Reusable history");
-    expect(executing).toContain("Execution guidance (how to carry out this task): 修改示例文件");
+    const text = formatCurrentTaskContext(task);
+    expect(text).toContain("### Task constraints");
+    expect(text).toContain("只修改目标文件");
+    expect(text).toContain("### Reusable history");
+    expect(text).toContain("src/a.ts L10-40 已核实为唯一调用点。");
+    expect(text).toContain("Execution guidance (how to carry out this task): 修改示例文件");
   });
 
   it("迭代预算提示给出当前序号、上限与剩余次数，剩余 0 时改为强制收尾指令", () => {
@@ -168,42 +160,6 @@ describe("任务上下文：短硬执行纪律", () => {
     // 上限被调小到当前序号之后也按 0 兜底，不出现负数剩余
     expect(formatIterationBudgetHint(5, 3)).toContain("剩余 0 次");
     expect(formatIterationBudgetHint(5, 3)).toContain("不得再调用任何工具");
-  });
-
-  it("planner 模式：常规轮引导高效调研与 submit_plan 出口，收尾区注入递进收口压力", () => {
-    // 常规轮（剩余 > PLANNER_WRAP_UP_TURNS）：提示高效调研 + submit_plan 出口，
-    // 不出现执行循环的“核心改动与验证”措辞（只读规划循环不可执行）。
-    const normal = formatIterationBudgetHint(3, 25, "planner");
-    expect(normal).toContain("当前第 3 次迭代，上限 25 次，剩余 22 次");
-    expect(normal).toContain("submit_plan");
-    expect(normal).toContain("高效调研");
-    expect(normal).not.toContain("核心改动与验证");
-
-    // 收尾区（剩余 ≤ PLANNER_WRAP_UP_TURNS）：停止调研、基于已有证据写计划并立即提交。
-    const wrapUp = formatIterationBudgetHint(18, 25, "planner");
-    expect(wrapUp).toContain("仅剩 7 次迭代");
-    expect(wrapUp).toContain("停止进一步调研");
-    expect(wrapUp).toContain("立即调用 submit_plan");
-    expect(wrapUp).toContain("自由格式方案");
-    expect(wrapUp).not.toContain("风险与不确定性");
-    expect(wrapUp).not.toContain("编号步骤");
-
-    // 边界：剩余恰好等于 PLANNER_WRAP_UP_TURNS 时已进入收尾区。
-    expect(formatIterationBudgetHint(17, 25, "planner")).toContain("停止进一步调研");
-
-    // Planner 最后一轮必须通过提交工具交付自由格式方案（不再要求五段模板）。
-    const last = formatIterationBudgetHint(25, 25, "planner");
-    expect(last).toContain("这是最后一次迭代");
-    expect(last).toContain("必须立即调用 submit_plan");
-    expect(last).toContain("不得只输出文本");
-    expect(last).toContain("自由格式方案");
-    expect(last).not.toContain("风险与不确定性");
-    expect(last).not.toContain("编号步骤");
-    expect(last).not.toContain("五段");
-
-    // executor 模式不受 planner 措辞影响（默认模式仍引导工具调用预算）。
-    expect(formatIterationBudgetHint(20, 25)).toContain("请据此安排工具调用预算");
-    expect(formatIterationBudgetHint(20, 25)).not.toContain("submit_plan");
   });
 
   it("explore 模式：常规轮引导高效调研与 submit_report 出口，收尾区注入递进收口压力", () => {
@@ -225,8 +181,8 @@ describe("任务上下文：短硬执行纪律", () => {
     // 最后一轮与 executor 共用强制收尾指令。
     expect(formatIterationBudgetHint(40, 40, "explore")).toContain("不得再调用任何工具");
 
-    // explore 与 planner 的出口措辞互不串扰。
-    expect(formatIterationBudgetHint(35, 40, "explore")).not.toContain("submit_plan");
-    expect(formatIterationBudgetHint(20, 25, "planner")).not.toContain("submit_report");
+    // executor 默认模式不受 explore 措辞影响。
+    expect(formatIterationBudgetHint(20, 25)).toContain("请据此安排工具调用预算");
+    expect(formatIterationBudgetHint(20, 25)).not.toContain("submit_report");
   });
 });

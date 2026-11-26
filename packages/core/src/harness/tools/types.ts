@@ -110,8 +110,6 @@ export interface ToolContext {
   maxOutputChars: number;
   /** Separate cap for bash/type_check output (default lower than maxOutputChars). */
   bashMaxChars: number;
-  /** Last plan path written this turn (for approve UX). */
-  lastPlanPath?: string;
   /** Spec feature this turn is working on (spec → design → tasks chain). */
   currentFeature?: string;
   specRequirementsFollowup?: boolean;

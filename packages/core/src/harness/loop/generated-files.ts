@@ -9,7 +9,6 @@ const FILE_WRITE_TOOLS = new Set([
   "write_file",
   "append_file",
   "apply_patch",
-  "save_plan",
   "save_spec",
   "save_design",
   "save_tasks",
@@ -19,7 +18,6 @@ const FILE_WRITE_TOOLS = new Set([
 /** 各写文件工具结果首行中的路径模式，按工具输出格式逐一匹配。 */
 const PATH_PATTERNS: readonly RegExp[] = [
   /^(?:Wrote|Patched|Appended(?:\s+to)?)\s+([^\s(]+)/i,
-  /^Saved plan:\s*([^\s(]+)/i,
   /^(?:Spec|Design|Tasks|Experience)\s+saved to\s+([^\s(]+)/i,
 ];
 
@@ -66,15 +64,8 @@ export function formatGeneratedFileLinks(paths: readonly string[]): string {
   return `### 📄 生成文件\n${lines.join("\n")}`;
 }
 
-const PLAN_MARKER = "\n\n<!--plan_saved:";
-
-/**
- * 把链接块追加到回复文本末尾；若文本带 plan_saved 标记（渲染端会剥离），
- * 链接块插到标记之前，避免被 stripPlanMarker 一并裁掉。
- */
+/** 把链接块追加到回复文本末尾。 */
 export function appendGeneratedFileLinks(text: string, linksBlock: string): string {
   if (!linksBlock || text.includes(linksBlock)) return text;
-  const idx = text.lastIndexOf(PLAN_MARKER);
-  if (idx < 0) return text.trim() ? `${text}\n\n${linksBlock}` : linksBlock;
-  return `${text.slice(0, idx).trimEnd()}\n\n${linksBlock}${text.slice(idx)}`;
+  return text.trim() ? `${text}\n\n${linksBlock}` : linksBlock;
 }

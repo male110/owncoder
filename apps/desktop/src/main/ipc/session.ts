@@ -1,5 +1,5 @@
 /**
- * IPC handlers: session lifecycle, mode, plan, tasks, checkpoints, changes, git, memories.
+ * IPC handlers: session lifecycle, mode, tasks, checkpoints, changes, git, memories.
  *
  * Session-scoped handlers accept an optional trailing `sessionId` argument so the
  * renderer can target a specific session (the focus session by default). This
@@ -32,8 +32,6 @@ export function registerSessionHandlers(ctx: IpcContext): void {
       index,
       workflowFingerprint: snap.fingerprint,
       matchesBuiltin: snap.matchesBuiltin,
-      activePlanPath: s.activePlanPath,
-      lastPlanPath: s.lastPlanPath,
       currentFeature: s.currentFeature,
       todoAnchor: s.todoAnchor,
       lastCheckpointId: s.lastCheckpointId,
@@ -125,15 +123,7 @@ export function registerSessionHandlers(ctx: IpcContext): void {
     return session.getState(sessionId);
   });
 
-  // ── Plans & tasks ──────────────────────────────────────────────────────────
-
-  ipcMain.handle("session:approvePlan", async (_e, opts?: { path?: string; content?: string; title?: string; tasks?: unknown[] }, sessionId?: string) => {
-    return session.approvePlan(opts as never, sessionId);
-  });
-
-  ipcMain.handle("session:clearActivePlan", (_e, sessionId?: string) => session.clearActivePlan(sessionId));
-
-  ipcMain.handle("session:getActivePlan", (_e, sessionId?: string) => session.getActivePlan(sessionId));
+  // ── Tasks ──────────────────────────────────────────────────────────────────
 
   ipcMain.handle("session:updateTask", async (_e, taskId: string, status: string, result?: string, sessionId?: string, taskRef?: SpecTaskRef) => {
     return session.updateTask(taskId, status as never, result, sessionId, taskRef);
@@ -141,10 +131,6 @@ export function registerSessionHandlers(ctx: IpcContext): void {
 
   ipcMain.handle("specs:taskDocument", (_e, path: string, sessionId: string) => session.getSpecTaskDocument(path, sessionId));
   ipcMain.handle("specs:prepareTaskExecution", (_e, path: string, version: string, sessionId: string) => session.prepareSpecTaskExecution(path, version, sessionId));
-
-  ipcMain.handle("plans:list", (_e, sessionId?: string) => session.listPlans(sessionId));
-
-  ipcMain.handle("plans:read", (_e, path: string, sessionId?: string) => session.readPlan(path, sessionId));
 
   // ── Specs (Kiro 风格 spec → design → tasks 审批流) ─────────────────────────
 

@@ -47,7 +47,7 @@ async function run(taskId: string, turnId: string, status: "completed" | "partia
   const abortController = new AbortController();
   const doc = (await getSpecTaskDocument(host, path, sid))!;
   const taskRef = { path, version: doc.version, approvedAt: doc.approvedAt!, taskId };
-  const checked = await readApprovedSpecTask(root, sid, runtime.activePlanPath, taskRef);
+  const checked = await readApprovedSpecTask(root, sid, runtime.activeTaskPath, taskRef);
   assertSpecTaskReady(checked.meta, checked.task);
   const user = { role: "user" as const, content: `Run ${taskId}`, turnId };
   await beginTurn(root, sid, user, turnId);

@@ -28,7 +28,6 @@ describe("平台和项目上下文", () => {
       budgets: { total: 128000, system: 20000, plan: 20000, files: 20000, map: 20000 },
       systemPrompt: "",
       contextNode: { params: { contextSelection: false, injectAnchors: false } },
-      anchorsNode: undefined,
       messages,
     } as unknown as BuildContextArgs;
     await buildInitialContext(args);

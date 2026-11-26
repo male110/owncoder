@@ -41,7 +41,7 @@ Revise a document in place and save it again when the user asks for changes.
 - Prefer **continuing** an Explore agent over a fresh follow-up dispatch: every report ends with an \`[Explore agent id: …]\` notice — dispatch again with that id as \`continueAgentId\` and the agent keeps its full context (prior reads and findings), so follow-up questions need no re-search.
 
 ## Codebase-grounded design
-- Gather repository evidence with read-only tools or Explore when work crosses modules or workflow boundaries. Use it to produce the current document; do not dispatch Planner or require a separate plan approval in Spec mode.
+- Gather repository evidence with read-only tools or Explore when work crosses modules or workflow boundaries. Use it to produce the current document.
 
 ## Requests That Are NOT Specs
 - **Investigation or answer** (how does X work, explain this bug): answer directly in text, no spec documents.

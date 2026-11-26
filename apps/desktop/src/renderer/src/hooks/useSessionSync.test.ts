@@ -108,7 +108,7 @@ describe("新建对话的项目归属", () => {
       activeSessionIdByProject: { [projectB.root]: "B1" },
     });
     ipc.switchChatSession = vi.fn(async () => ({
-      state: { mode: "agent", sessionTitle: b1.title, queuedMessages: [], activePlanPath: null },
+      state: { mode: "agent", sessionTitle: b1.title, queuedMessages: [] },
       history: [],
       terminal: [],
     }));
@@ -132,7 +132,7 @@ describe("新建对话的项目归属", () => {
     });
     // 模拟 runtime 快照与 sqlite 不一致：快照是旧数据
     ipc.switchChatSession = vi.fn(async () => ({
-      state: { mode: "agent", sessionTitle: "旧标题", queuedMessages: [], activePlanPath: null },
+      state: { mode: "agent", sessionTitle: "旧标题", queuedMessages: [] },
       history: [{ role: "user", content: "STALE-RUNTIME-SNAPSHOT" }],
       terminal: [],
     }));

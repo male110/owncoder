@@ -50,10 +50,9 @@ export async function prepareTurnProjectInformation(
   opts: AgentLoopOpts,
   model: ModelRef,
   _canWrite: boolean,
-  plan: { requested: boolean; approved?: string },
 ): Promise<void> {
-  if (opts.leanPipeline || opts.exploreLoop || opts.plannerLoop || opts.signal?.aborted) return;
-  const effectiveInput = plan.approved ?? opts.userMessage;
+  if (opts.leanPipeline || opts.exploreLoop || opts.signal?.aborted) return;
+  const effectiveInput = opts.userMessage;
   try {
     if (_canWrite && !opts.signal?.aborted) {
       const cleanup = await removeV1IndexedProjectInformation(opts.workspaceRoot, _canWrite, opts.signal);
@@ -75,7 +74,11 @@ export async function prepareTurnProjectInformation(
     if (_canWrite && (opts.draftProjectInformation || opts.askUser)) {
       const { status } = await probeWorkspaceProjectInformation(opts.workspaceRoot);
       if (status === "missing" && opts.draftProjectInformation && !opts.signal?.aborted) {
+        // 起草是独立阶段：发自己的 stage 事件覆盖界面默认的「正在分解任务…」，思考与工具事件由起草器透传。
+        const stage = { id: `project-information-${opts.turnId ?? "turn"}`, nodeType: "project_information", label: "生成项目信息" };
+        opts.onEvent?.({ type: "stage_start", ...stage });
         const result = await opts.draftProjectInformation({ model, effectiveInput });
+        opts.onEvent?.({ type: "stage_done", ...stage, ok: result.status === "saved" });
         if (result.status === "failed") {
           writeEventLog({ category: "stage_error", message: "项目信息未完整保存，继续使用可用资料", details: { reason: result.reason, created: result.created } });
         }

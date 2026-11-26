@@ -755,7 +755,7 @@ function synthesizeFallbackResponse(state: LoopState): string {
     return lastTool.result;
   }
   
-  if (["write_file", "apply_patch", "save_plan"].includes(lastTool.name)) {
+  if (["write_file", "apply_patch"].includes(lastTool.name)) {
     return `Completed file operations. Last action: ${lastTool.name}.`;
   }
   

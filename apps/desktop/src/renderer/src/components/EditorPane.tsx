@@ -141,7 +141,6 @@ type EditorPaneProps = {
   activePlanMeta?: ActivePlanMetaDto | null;
   taskBusy?: boolean;
   onExecuteSpecTasks?: (document: SpecTaskDocumentDto, taskId?: string) => void;
-  onExecutePlan?: () => void;
   onUpdateTask?: (taskId: string, status: TaskStatusDto, document?: SpecTaskDocumentDto) => void;
 } & (
   | {
@@ -176,7 +175,6 @@ export function EditorPane({
   activePlanMeta,
   taskBusy = false,
   onExecuteSpecTasks,
-  onExecutePlan,
   onUpdateTask,
 }: EditorPaneProps) {
   const [value, setValue] = useState("");
@@ -534,7 +532,6 @@ export function EditorPane({
                 tasksDirty={dirty}
                 taskBusy={taskBusy || saving || loading}
                 onExecuteSpecTasks={onExecuteSpecTasks}
-                onExecuteTasks={onExecutePlan}
                 onUpdateTask={onUpdateTask}
               />
             ) : (

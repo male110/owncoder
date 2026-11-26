@@ -27,7 +27,6 @@ const TOOL_LABELS: Record<string, MsgId> = {
   search_symbols: "搜索符号",
   graph_search: "图搜索",
   bash: "运行命令",
-  save_plan: "保存计划",
   repo_map: "仓库地图",
   git_status: "Git 状态",
   project_deps: "项目依赖",
@@ -99,7 +98,6 @@ export function toolStatusLabel(
     search_code: "搜索代码",
     search_symbols: "搜索符号",
     bash: "运行命令",
-    save_plan: "保存计划",
     save_tasks: "保存任务清单",
     list_specs: "列出 Spec",
     repo_map: "生成仓库地图",
@@ -131,9 +129,6 @@ export function buildLogBlocks(
 ): LogBlock[] {
   const out: LogBlock[] = [];
 
-  const isPlanNotice = (t: ChatTurnDto) =>
-    t.role === "assistant" && t.content.includes("<!--plan_saved:");
-
   const rounds: ChatTurnDto[][] = [];
   for (const t of turns) {
     if (t.role === "user" || rounds.length === 0) rounds.push([]);
@@ -155,17 +150,13 @@ export function buildLogBlocks(
       if (
         t.role === "assistant" &&
         t.content.trim() &&
-        !t.content.startsWith("Error:") &&
-        !isPlanNotice(t)
+        !t.content.startsWith("Error:")
       ) {
         finalIdx = i;
       }
     }
 
     if (active || finalIdx < 0) {
-      // 计划通知（plan_saved 标记）是计划轮唯一的助手回复：轮次结束后必须
-      // 可见，否则「计划已保存」在会话里什么都不显示。
-      const planNotices: ChatTurnDto[] = [];
       for (const t of round) {
         if (t.role === "user") out.push({ kind: "user", turn: withOwner(t) });
         if (t.role === "tool") {
@@ -173,19 +164,16 @@ export function buildLogBlocks(
           if (last?.kind === "tools") last.items.push(t);
           else out.push({ kind: "tools", items: [t] });
         }
-        if (!active && isPlanNotice(t)) planNotices.push(t);
       }
       if (!active) {
         const error = [...round].reverse().find((t) => t.role === "assistant" && t.content.startsWith("Error:"));
         if (error) out.push({ kind: "assistant", turn: withOwner(error) });
-        for (const p of planNotices) out.push({ kind: "assistant", turn: withOwner(p) });
       }
       return;
     }
 
     const userTurn = round.find((t) => t.role === "user");
     const process: ChatTurnDto[] = [];
-    const planNotices: ChatTurnDto[] = [];
     const toolArgsById = new Map<string, Record<string, unknown>>();
     for (const t of round) {
       for (const part of t.parts ?? []) {
@@ -205,10 +193,6 @@ export function buildLogBlocks(
         continue;
       }
       if (t.content.startsWith("Error:") || !t.content.trim()) continue;
-      if (isPlanNotice(t)) {
-        planNotices.push(t);
-        continue;
-      }
       if (i === finalIdx) {
         finalTurn = t;
         continue;
@@ -219,7 +203,6 @@ export function buildLogBlocks(
     if (userTurn) out.push({ kind: "user", turn: userTurn });
     if (process.length > 0) out.push({ kind: "process", items: process });
     if (finalTurn) out.push({ kind: "assistant", turn: withOwner(finalTurn) });
-    for (const p of planNotices) out.push({ kind: "assistant", turn: withOwner(p) });
   });
 
   return out;
@@ -253,9 +236,7 @@ export function lastAssistantBlockIndex(blocks: LogBlock[]): number {
   return -1;
 }
 
-/** Only user turns and final assistant replies/errors enter the visible list.
- * 计划通知（plan_saved 标记）不在此过滤：它由 AssistantBubble 渲染成
- * 计划卡片（正文裁剪预览 + PlanCard），是计划轮的正式回复。 */
+/** Only user turns and final assistant replies/errors enter the visible list. */
 export function buildChatItems(blocks: LogBlock[]): ChatItem[] {
   const items: ChatItem[] = [];
   for (let i = 0; i < blocks.length; i++) {

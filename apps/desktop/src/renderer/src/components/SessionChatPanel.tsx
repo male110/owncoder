@@ -40,6 +40,7 @@ const EMPTY_RUNTIME: ChatSessionRuntime = {
   llmRetry: null,
   decomposeFailureNotified: false,
   stopping: false,
+  stopFailed: false,
   pendingDelete: false,
 };
 

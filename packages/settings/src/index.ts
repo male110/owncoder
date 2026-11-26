@@ -595,10 +595,9 @@ export function resolvePrompts(config: SystemWorkflowConfig): {
   // separate user-overridable `config.prompts` layer. The constants remain as
   // a defensive fallback if a node is ever missing.
   const specLlm = findPipelineNode(config.modes.spec.pipeline, "explore_tools");
-  const draft = findPipelineNode(config.modes.spec.pipeline, "draft_plan");
   const exec = findPipelineNode(config.modes.agent.pipeline, "execute_tools");
   return {
-    spec: (specLlm?.prompt || draft?.prompt || "").trim() || BUILTIN_SPEC_PROMPT.trim(),
+    spec: (specLlm?.prompt || "").trim() || BUILTIN_SPEC_PROMPT.trim(),
     agent: (exec?.prompt || "").trim() || BUILTIN_AGENT_PROMPT.trim(),
   };
 }
