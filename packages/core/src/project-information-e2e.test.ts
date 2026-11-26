@@ -24,7 +24,7 @@ const input = `${goal}\n首阶段可以新增账目\n使用 TypeScript\n源码�
 const code = "export const ledger: string[] = [];\n";
 const sourcePath = "src/ledger.ts";
 const sourceLocation = `仓库定位：${sourcePath}`;
-const seed = { seed: { 目标: goal, 首阶段完成定义: "首阶段可以新增账目", 技术栈: "使用 TypeScript", 结构约定: "源码放在 src" } };
+const draftFacts = { facts: [{ entry: "README.md" }] };
 const workspaceBText = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 工作区乙的独立约定\n";
 const legacyRule = "旧规则辨识文本，不得注入";
 
@@ -97,7 +97,7 @@ beforeEach(async () => {
     if (!results.length) return respond("", [root]);
     expect(results).toEqual([{ role: "tool", tool_call_id: root.id, name: "list_dir", is_error: false, content: expect.any(String) }]);
     expect(messages[messages.indexOf(results[0]!) - 1]).toMatchObject({ role: "assistant", tool_calls: [root] });
-    return respond(JSON.stringify(seed));
+    return respond(JSON.stringify(draftFacts));
   });
 });
 
@@ -113,12 +113,12 @@ afterEach(async () => {
 });
 
 describe("项目信息宿主端到端回归", () => {
-  it("从空工作区自动起草种子并自动维护补全，切换工作区不串档", async () => {
+  it("有可探测文件时自动起草（不含用户输入）并自动维护补全，切换工作区不串档", async () => {
     const a = join(dir, "a");
     const b = join(dir, "b");
     const infoA = join(a, PROJECT_INFORMATION_FILE);
     const infoB = join(b, PROJECT_INFORMATION_FILE);
-    await mkdir(a);
+    await put(a, "README.md", "# 演示仓库\n");
     await put(b, PROJECT_INFORMATION_FILE, workspaceBText);
     await put(b, ".owncoder/rules/old.md", legacyRule);
     await host.openWorkspace(a, "甲");
@@ -139,8 +139,10 @@ describe("项目信息宿主端到端回归", () => {
       }, id);
       await expect(readFile(join(a, sourcePath), "utf8")).resolves.toBe(code);
       const savedSeed = await readFile(infoA, "utf8");
-      expect(savedSeed).toContain(goal);
-      expect(savedSeed).not.toContain("仓库定位：");
+      // 用户输入不注入：草稿不含目标原文，只含探测到的目录树与概述。
+      expect(savedSeed).not.toContain(goal);
+      expect(savedSeed).toContain("README.md");
+      expect(savedSeed).not.toContain("待核实");
       const snapshot = validateProjectInformation(savedSeed, "workspace");
       if (snapshot.status !== "available") throw new Error(snapshot.reason);
       for (const prompt of [prompts("task_decompose")[0]!, prompts("react_loop")[0]!]) {

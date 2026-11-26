@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AskUserRequest } from "./harness/tools/types.ts";
 import { DRAFT_EXPLORATION_LIMITS as limits } from "./project-information-draft-exploration.ts";
 import { PROJECT_INFORMATION_DRAFT_LIMITS as draftLimits, createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
-import { PROJECT_INFORMATION_FILE, readWorkspaceProjectInformation, validateProjectInformation } from "./project-information.ts";
+import { PROJECT_INFORMATION_FILE, validateProjectInformation } from "./project-information.ts";
 
 vi.mock("@owncoder/llm", () => ({ chatCompletion: vi.fn() }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -61,7 +61,6 @@ function modelOutput(output: object, batches: ToolCall[][] = [], inspect?: (mess
     return respond(JSON.stringify(output));
   });
 }
-const defaultSeed = { seed: { 目标: goal, 首阶段完成定义: "首阶段可以新增账目", 技术栈: "使用 TypeScript", 结构约定: "源码放在 src" } };
 const childDraft = {
   directory: "apps/ui", id: "ui", name: "界面", responsibility: "处理账目表单", whenToRead: "修改界面时", facts: [{ entry: "form.ts" }],
 };
@@ -69,7 +68,7 @@ const childDraft = {
 beforeEach(async () => {
   workspaceRoot = await mkdtemp(join(tmpdir(), "owncoder-project-draft-"));
   vi.resetAllMocks();
-  modelOutput(defaultSeed);
+  modelOutput({});
 });
 
 afterEach(async () => {
@@ -121,26 +120,23 @@ describe("Agent 项目信息草稿", () => {
     expect(await readdir(workspaceRoot)).toEqual([]);
   });
 
-  it("空项目自动保存四类有原文依据的种子，不询问用户；同回合只运行一次", async () => {
-    modelOutput({ ...defaultSeed, facts: [{ entry: "README.md" }], children: [{ directory: "fake" }] });
+  it("空工作区不引用用户输入、不产出种子文档；同回合只运行一次", async () => {
+    modelOutput({ seed: { 目标: goal }, facts: [{ entry: "README.md" }], children: [{ directory: "fake" }] }, [], (messages) => {
+      // 用户输入不注入上下文：任何消息都不含目标原文。
+      expect(JSON.stringify(messages)).not.toContain(goal);
+    });
     const ask = vi.fn(approve);
     const run = coordinator(ask);
     const result = run(draftRequest);
     expect(run(draftRequest)).toBe(result);
-    await expect(result).resolves.toEqual({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
-    const saved = await readFile(target(), "utf8");
-    expect(saved).toContain("目标：建立离线记账项目");
-    expect(saved).toContain("技术栈：使用 TypeScript");
-    expect(saved).toContain("结构约定：源码放在 src");
-    expect(saved).not.toContain("README.md");
-    expect(saved).not.toContain("验证命令");
+    await expect(result).resolves.toMatchObject({ status: "skipped", created: [] });
     expect(chatCompletion).toHaveBeenCalledTimes(2);
     expect(complete.mock.calls[0]?.[1].map(({ role }) => role)).toEqual(["system", "user"]);
     expect(ask).not.toHaveBeenCalled();
-    expect(await readdir(join(workspaceRoot, ".owncoder"))).toEqual(["project-information.md"]);
+    await expectMissing();
   });
 
-  it("已有项目按需读取代表文件、脱敏并区分事实、原文决定和拟议冲突", async () => {
+  it("已有项目按需读取代表文件并脱敏；decisions/proposals/conflicts 被忽略，不注入用户输入", async () => {
     const agents = "长期禁止联网\nAPI key: sk-abcdefghijklmnopqrstuvwxyz\n";
     const claude = "需要联网\n补充离线缓存方案\n";
     await writeFile(join(workspaceRoot, "AGENTS.md"), agents);
@@ -153,6 +149,7 @@ describe("Agent 项目信息草稿", () => {
       expect(transcript).toContain("长期禁止联网");
       expect(transcript).toContain("敏感内容已省略");
       expect(transcript).not.toContain("sk-abcdefghijklmnopqrstuvwxyz");
+      expect(transcript).not.toContain(goal);
     });
     await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(JSON.stringify(complete.mock.calls[1]?.[1])).not.toContain("长期禁止联网");
@@ -162,19 +159,14 @@ describe("Agent 项目信息草稿", () => {
     expect(saved).toContain("## 3. 完整目录 & 包说明\n- 目录树");
     expect(saved).toContain("- └── config.ts");
     expect(saved).not.toContain("仓库定位：");
-    expect(saved).toContain("## 1. 项目概述\n- 源码放在 src");
-    expect(saved).toContain("拟议：离线缓存方案");
-    expect(saved).toContain("冲突待确认：");
-    // 落盘前已通过整体格式校验：六章节顺序正确、无重复、不含占位。
+    // decisions/proposals/conflicts 不再落盘；用户输入原文不出现。
+    expect(saved).not.toContain("源码放在 src");
+    expect(saved).not.toContain("拟议：");
+    expect(saved).not.toContain("冲突待确认：");
+    expect(saved).not.toContain(goal);
     const validated = validateProjectInformation(saved, "workspace");
     expect(validated).toMatchObject({ status: "available", omitted: false });
     expect(saved).not.toContain("待核实");
-    expect(saved.indexOf("## 1. 项目概述")).toBeLessThan(saved.indexOf("## 3. 完整目录 & 包说明"));
-    expect(saved.indexOf("## 3. 完整目录 & 包说明")).toBeLessThan(saved.indexOf("## 5. 配置 & 环境约定"));
-    expect(await readWorkspaceProjectInformation(workspaceRoot)).toMatchObject({ status: "available", text: expect.not.stringContaining("需要联网") });
-    // 拟议与冲突只保存在文件里，不进入注入文本。
-    expect((await readWorkspaceProjectInformation(workspaceRoot))).toMatchObject({ status: "available",
-      text: expect.not.stringContaining("拟议：离线缓存方案") });
     expect(await readFile(join(workspaceRoot, "AGENTS.md"), "utf8")).toBe(agents);
     expect(await readFile(join(workspaceRoot, "CLAUDE.md"), "utf8")).toBe(claude);
   });
@@ -182,8 +174,6 @@ describe("Agent 项目信息草稿", () => {
   it.each([
     ["未核实的仓库事实", { facts: [{ entry: "pnpm test" }] }],
     ["仅大小写不同的事实", { facts: [{ entry: "Config.ts" }] }],
-    ["模型输出疑似密钥", { proposals: ["token: ghp_abcdefghijklmnopqrstuvwxyz"] }],
-    ["超限正文", { proposals: ["甲".repeat(6000)] }],
   ])("不提交%s", async (_title, output) => {
     const ask = vi.fn(approve);
     await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
@@ -193,13 +183,15 @@ describe("Agent 项目信息草稿", () => {
     await expectMissing();
   });
 
-  it("转述或缺少用户原文依据的决定只丢弃该条，其余条目照常保存", async () => {
+  it("模型输出的占位条目（拟议/待核实/冲突待确认）落盘前整条丢弃", async () => {
     await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
-    modelOutput({ decisions: ["必须联网", "源码放在 src"] });
+    modelOutput({ facts: [{ entry: "config.ts" }], proposals: ["待核实项目中 Processor 文件数量"],
+      conflicts: ["冲突待确认：某约定"], decisions: ["拟议：稍后补充"] });
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const saved = await readFile(target(), "utf8");
-    expect(saved).toContain("- 源码放在 src");
-    expect(saved).not.toContain("必须联网");
+    expect(saved).not.toContain("待核实");
+    expect(saved).not.toContain("拟议：");
+    expect(saved).not.toContain("冲突待确认：");
     expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
   });
 
@@ -214,6 +206,8 @@ describe("Agent 项目信息草稿", () => {
   });
 
   it("发布已发生时，即使同时收到中止，也如实报告落盘", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }] });
     const controller = new AbortController();
     const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     vi.mocked(link).mockImplementationOnce(async (source, destination) => {
@@ -222,10 +216,12 @@ describe("Agent 项目信息草稿", () => {
     });
     await expect(coordinator(approve, controller.signal)(draftRequest))
       .resolves.toEqual({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
-    expect(await readFile(target(), "utf8")).toContain(goal);
+    expect(await readFile(target(), "utf8")).toContain("config.ts");
   });
 
   it("发布失败后不留目标或临时文件", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    modelOutput({ facts: [{ entry: "config.ts" }] });
     vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("发布失败"), { code: "EACCES" }));
     await expect(coordinator(approve)(draftRequest)).resolves.toMatchObject({ status: "failed", created: [] });
     await expectMissing();
@@ -246,7 +242,7 @@ describe("Agent 项目信息草稿", () => {
       });
     const ask = vi.fn(approve);
     const child = `apps/ui/${PROJECT_INFORMATION_FILE}`;
-    await expect(coordinator(ask)({ ...draftRequest, relatedDirectories: ["apps/ui", "../escape", "linked-app"] }))
+    await expect(coordinator(ask)(draftRequest))
       .resolves.toEqual({ status: "saved", created: [child, PROJECT_INFORMATION_FILE] });
     expect(complete).toHaveBeenCalledTimes(4);
     expect(vi.mocked(link).mock.calls.map(([, destination]) => destination)).toEqual([join(workspaceRoot, child), target()]);
@@ -261,7 +257,7 @@ describe("Agent 项目信息草稿", () => {
       await mkdir(join(workspaceRoot, "apps/ui"));
       await fs.link(source, destination);
     });
-    await expect(coordinator(approve)({ ...draftRequest, relatedDirectories: ["apps/ui"] }))
+    await expect(coordinator(approve)(draftRequest))
       .resolves.toMatchObject({ status: "failed", created: [] });
     await expectMissing();
     expect(await readdir(join(workspaceRoot, "apps/ui"))).toEqual([]);
@@ -272,7 +268,7 @@ describe("Agent 项目信息草稿", () => {
     const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     vi.mocked(link).mockImplementationOnce(fs.link).mockRejectedValueOnce(new Error("总索引发布失败"));
     const child = `apps/ui/${PROJECT_INFORMATION_FILE}`;
-    await expect(coordinator(approve)({ ...draftRequest, relatedDirectories: ["apps/ui"] }))
+    await expect(coordinator(approve)(draftRequest))
       .resolves.toMatchObject({ status: "failed", created: [child] });
     expect(await readFile(join(workspaceRoot, child), "utf8")).toContain("仓库定位：form.ts");
     await expectMissing();
@@ -281,7 +277,7 @@ describe("Agent 项目信息草稿", () => {
   it("子文件发布失败不得创建有效总索引", async () => {
     await addChild();
     vi.mocked(link).mockRejectedValueOnce(new Error("子文件发布失败"));
-    await expect(coordinator(approve)({ ...draftRequest, relatedDirectories: ["apps/ui"] }))
+    await expect(coordinator(approve)(draftRequest))
       .resolves.toMatchObject({ status: "failed", created: [] });
     await expectMissing();
     expect(link).toHaveBeenCalledOnce();
@@ -423,11 +419,63 @@ describe("Agent 项目信息草稿", () => {
     expect(saved).toContain("├── docs/\n");
     expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
   });
+
+  it("Maven 多模块：第 3 章含各模块包职责，子项目索引与子档由 pom 探测生成，不注入用户输入", async () => {
+    await writeFile(join(workspaceRoot, "pom.xml"), `<project><artifactId>marking-papers</artifactId><name>MarkingPapers</name>
+      <modules><module>api</module><module>module</module><module>system</module></modules></project>`);
+    await mkdir(join(workspaceRoot, "api/src/main/java"), { recursive: true });
+    await writeFile(join(workspaceRoot, "api/pom.xml"), "<project><artifactId>paper-api</artifactId><description>接口定义</description></project>");
+    await mkdir(join(workspaceRoot, "module/src/main/java"), { recursive: true });
+    await writeFile(join(workspaceRoot, "module/pom.xml"), `<project><artifactId>paper-module</artifactId>
+      <dependencies><dependency><artifactId>paper-api</artifactId></dependency></dependencies></project>`);
+    await mkdir(join(workspaceRoot, "system"), { recursive: true });
+    await writeFile(join(workspaceRoot, "system/pom.xml"), "<project><artifactId>paper-system</artifactId></project>");
+    // 模型只列根目录、不给 children：Maven 子档仍由 pom 探测确定性生成。
+    modelOutput({}, [], (messages) => {
+      expect(JSON.stringify(messages)).not.toContain(goal);
+    });
+    const outcome = await coordinator()(draftRequest);
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(validateProjectInformation(saved, "workspace")).toMatchObject({ status: "available", omitted: false });
+    expect(saved).toContain("包职责：api：Maven 模块（paper-api），接口定义，含 Java 源码");
+    expect(saved).toContain("依赖方向：module → api");
+    expect(saved).toContain("## 子项目索引");
+    expect(saved).toContain(`paper-api | paper-api | api | Maven 模块（paper-api），含 Java 源码 | 修改该模块时 | api/${PROJECT_INFORMATION_FILE}`);
+    expect(saved).not.toContain(goal);
+    expect(saved).not.toContain("待核实");
+    // 三个模块的子档均落盘，内容来自 pom 探测。
+    for (const directory of ["api", "module", "system"]) {
+      const child = await readFile(join(workspaceRoot, directory, PROJECT_INFORMATION_FILE), "utf8");
+      expect(validateProjectInformation(child, "child")).toMatchObject({ status: "available", omitted: false });
+      expect(child).toContain("Maven 模块");
+      expect(child).not.toContain("待核实");
+    }
+    const apiChild = await readFile(join(workspaceRoot, "api", PROJECT_INFORMATION_FILE), "utf8");
+    expect(apiChild).toContain("接口定义");
+    expect(apiChild).toContain("仓库定位：src/main/java/");
+    const moduleChild = await readFile(join(workspaceRoot, "module", PROJECT_INFORMATION_FILE), "utf8");
+    expect(moduleChild).toContain("依赖兄弟模块：paper-api");
+  });
+
+  it("Maven 多模块模型返回 {} 时仍按 pom 探测落盘子档与索引（兜底）", async () => {
+    await writeFile(join(workspaceRoot, "pom.xml"), "<project><modules><module>api</module></modules></project>");
+    await mkdir(join(workspaceRoot, "api"), { recursive: true });
+    await writeFile(join(workspaceRoot, "api/pom.xml"), "<project><artifactId>paper-api</artifactId></project>");
+    modelOutput({});
+    const outcome = await coordinator()(draftRequest);
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: "saved" });
+    const saved = await readFile(target(), "utf8");
+    expect(saved).toContain("## 子项目索引");
+    expect(saved).toContain("包职责：api：Maven 模块（paper-api）");
+    await expect(access(join(workspaceRoot, "api", PROJECT_INFORMATION_FILE))).resolves.toBeUndefined();
+    expect(saved).not.toContain("待核实");
+  });
 });
 
 
 describe("草拟工具协议、停止与发布", () => {
-  const seed = () => respond(JSON.stringify(defaultSeed));
+  const seed = () => respond("{}");
 
   it("首轮提前给稿只提示重试一次；再次提前给稿不发布", async () => {
     steps(seed(), seed());
@@ -446,7 +494,8 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it("一次提醒后可以成功列根；工具伴随文本不采用也不回送", async () => {
-    steps(seed(), respond("不是最终稿", [list()]), seed());
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
+    steps(seed(), respond("不是最终稿", [list()]), respond(JSON.stringify({ facts: [{ entry: "config.ts" }] })));
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(3, [list()])[0]?.is_error).toBe(false);
     expect(JSON.stringify(complete.mock.calls[2]?.[1])).not.toContain("不是最终稿");
@@ -600,9 +649,10 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it("为每轮重用的协议占位 ID 产生唯一历史配对", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
     const root = list(".", "call_0");
     const repeat = list(".", "call_0");
-    steps(respond(null, [root]), respond(null, [repeat]), seed());
+    steps(respond(null, [root]), respond(null, [repeat]), respond(JSON.stringify({ facts: [{ entry: "config.ts" }] })));
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     const history = complete.mock.calls[2]![1];
     const ids = history.filter(({ role }) => role === "tool").map(({ tool_call_id }) => tool_call_id);
@@ -613,8 +663,9 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it("单批超过四个合法工具调用时全部执行，不截取也不拒绝", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
     const batch = [list(), ...Array.from({ length: 5 }, (_, i) => call(`unknown-${i}`, "unknown_tool", {}))];
-    steps(respond(null, batch), seed());
+    steps(respond(null, batch), respond(JSON.stringify({ facts: [{ entry: "config.ts" }] })));
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(complete).toHaveBeenCalledTimes(2);
     const tools = complete.mock.calls[1]?.[1].filter(({ role }) => role === "tool");
@@ -702,11 +753,12 @@ describe("草拟工具协议、停止与发布", () => {
   });
 
   it("已存在有效文件不调用模型；起草期间新建的文件不被覆盖", async () => {
+    await writeFile(join(workspaceRoot, "config.ts"), "export {};\n");
     const other = "# 项目架构文档 v2\n更新日期: 2025-01-01\n## 1. 项目概述\n- 并发创建的工作区约定\n";
     steps(respond(null, [list()]), async () => {
       await mkdir(join(workspaceRoot, ".owncoder"));
       await writeFile(target(), other);
-      return seed();
+      return respond(JSON.stringify({ facts: [{ entry: "config.ts" }] }));
     });
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "failed", created: [] });
     await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "skipped", created: [] });
@@ -724,7 +776,7 @@ describe("有界只读工作区证据", () => {
     const early = [list("apps", "before-root"), list(), read("apps/ui/form.ts", "not-listed")];
     const nested = [list("apps", "apps"), list("apps/ui", "ui"), read("apps/ui/form.ts", "form")];
     steps(respond(null, early), respond(null, nested), respond("{}"));
-    await expect(coordinator()({ ...draftRequest, relatedDirectories: ["apps/ui"] })).resolves.toMatchObject({ status: "saved" });
+    await expect(coordinator()(draftRequest)).resolves.toMatchObject({ status: "saved" });
     expect(toolResults(2, early).map(({ is_error }) => is_error)).toEqual([true, false, true]);
     expect(toolResults(3, nested).map(({ is_error }) => is_error)).toEqual([false, false, false]);
     expect(toolResults(3, nested)[2]?.content).toContain("表单正文");

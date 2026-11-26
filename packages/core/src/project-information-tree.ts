@@ -1,7 +1,7 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isSkipDirName } from "./harness/tools/fs-shared.ts";
-import { PENDING_CONFLICT_PREFIX, type ProjectInformationSnapshot } from "./project-information.ts";
+import { type ProjectInformationSnapshot } from "./project-information.ts";
 
 /**
  * 工作区总档第 3 章的确定性探测：目录树、包职责与依赖方向全部来自 readdir 与 package.json，
@@ -58,6 +58,26 @@ export interface WorkspacePackage extends WorkspaceManifest {
 export interface WorkspacePackages {
   root?: WorkspaceManifest;
   packages: WorkspacePackage[];
+}
+
+/** Maven 模块的确定性探测结果：全部字段来自根 pom.xml 的 <modules> 与模块自身 pom.xml，不猜测业务职责。 */
+export interface MavenModule {
+  /** 工作区相对目录，使用 `/` 分隔。 */
+  directory: string;
+  artifactId?: string;
+  name?: string;
+  packaging?: string;
+  description?: string;
+  /** 模块下存在 src/main/java 目录时为 true。 */
+  hasJavaSource: boolean;
+  /** 模块 pom 的 <dependencies> 中引用的兄弟模块 artifactId（去重排序）。 */
+  internalDependencies: string[];
+}
+
+export interface MavenModules {
+  /** 根 pom.xml 的 artifactId/name/description（packaging 通常为 pom）。 */
+  root?: { artifactId?: string; name?: string; description?: string };
+  modules: MavenModule[];
 }
 
 /** 注释清洗：调用方可注入更严格的敏感内容过滤；默认只拒绝不安全字符。 */
@@ -202,6 +222,126 @@ export async function probeWorkspacePackages(workspaceRoot: string, signal?: Abo
   }
 }
 
+/** 去掉 XML 注释，避免注释里的标签干扰简单解析。 */
+function stripXmlComments(raw: string): string {
+  return raw.replace(/<!--[\s\S]*?-->/gu, "");
+}
+
+/** 取顶层（非嵌套）某标签的首个文本值；用于 artifactId/name/packaging/description。 */
+function xmlTag(raw: string, tag: string): string | undefined {
+  const match = new RegExp(`<${tag}>\\s*([^<]*?)\\s*</${tag}>`, "u").exec(raw);
+  const value = match?.[1]?.trim();
+  return value || undefined;
+}
+
+/** 读取 pom.xml 文本；缺失或不可读时返回 undefined。 */
+async function readPom(directory: string): Promise<string | undefined> {
+  try {
+    return stripXmlComments(await readFile(join(directory, "pom.xml"), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 解析根 pom 的 <modules> 列表（仅取直接 <module> 文本，忽略 profile 内嵌套）。 */
+function mavenModuleNames(raw: string): string[] {
+  const block = /<modules>([\s\S]*?)<\/modules>/u.exec(raw)?.[1];
+  if (!block) return [];
+  const names: string[] = [];
+  for (const match of block.matchAll(/<module>\s*([^<]*?)\s*<\/module>/gu)) {
+    const name = match[1]?.trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+/** 模块 pom 的 <dependencies>（不含 dependencyManagement）中引用的 artifactId 集合。 */
+function mavenDependencyIds(raw: string): string[] {
+  const withoutManagement = raw.replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/gu, "");
+  const block = /<dependencies>([\s\S]*?)<\/dependencies>/u.exec(withoutManagement)?.[1];
+  if (!block) return [];
+  const ids: string[] = [];
+  for (const match of block.matchAll(/<dependency>([\s\S]*?)<\/dependency>/gu)) {
+    const id = xmlTag(match[1] ?? "", "artifactId");
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Maven 多模块探测：读根 pom.xml 的 <modules>，逐模块读其 pom.xml 的 artifactId/name/packaging/description，
+ * 检测 src/main/java 是否存在，并从 <dependencies> 推出兄弟模块依赖。无根 pom 或无 <modules> 时返回空。
+ * 只做字符串解析，不引入 XML 依赖；所有字段均为可核实证据，不猜测业务职责。
+ */
+export async function probeMavenModules(workspaceRoot: string, signal?: AbortSignal): Promise<MavenModules> {
+  try {
+    signal?.throwIfAborted();
+    const rootPom = await readPom(workspaceRoot);
+    if (!rootPom) return { modules: [] };
+    const names = mavenModuleNames(rootPom);
+    if (!names.length) return { modules: [] };
+    const root = { artifactId: xmlTag(rootPom, "artifactId"), name: xmlTag(rootPom, "name"), description: xmlTag(rootPom, "description") };
+    const modules: MavenModule[] = [];
+    const seen = new Set<string>();
+    for (const name of names) {
+      signal?.throwIfAborted();
+      // 模块路径必须是工作区内的相对目录，拒绝越界与绝对路径。
+      const directory = name.replace(/\\/gu, "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
+      if (!directory || directory.startsWith("/") || directory.split("/").includes("..") || seen.has(directory)) continue;
+      seen.add(directory);
+      const modulePom = await readPom(join(workspaceRoot, directory));
+      const artifactId = modulePom ? xmlTag(modulePom, "artifactId") : undefined;
+      modules.push({
+        directory,
+        artifactId,
+        name: modulePom ? xmlTag(modulePom, "name") : undefined,
+        packaging: modulePom ? xmlTag(modulePom, "packaging") : undefined,
+        description: modulePom ? xmlTag(modulePom, "description") : undefined,
+        hasJavaSource: await isDirectory(join(workspaceRoot, directory, "src/main/java")),
+        internalDependencies: modulePom ? mavenDependencyIds(modulePom) : [],
+      });
+    }
+    return { root, modules };
+  } catch {
+    return { modules: [] };
+  }
+}
+
+/** Maven 模块职责描述：中性可核实文案（artifactId + description + 是否含 Java 源码），不猜业务职责。 */
+function mavenResponsibility(module: MavenModule, sanitize: NoteSanitizer): string {
+  const parts = [`Maven 模块${module.artifactId ? `（${module.artifactId}）` : ""}`];
+  const description = noteText(module.description, sanitize);
+  if (description) parts.push(description);
+  if (module.hasJavaSource) parts.push("含 Java 源码");
+  return parts.join("，");
+}
+
+/** Maven 模块的包职责与依赖方向：只写 pom 能核实的兄弟模块依赖。 */
+export function mavenSummaryEntries(maven: MavenModules, sanitizeNote: NoteSanitizer = defaultSanitize): string[] {
+  if (!maven.modules.length) return [];
+  // 键为 artifactId，值为该模块；同名只保留首个，避免依赖指向歧义。
+  const byId = new Map<string, MavenModule>();
+  for (const item of maven.modules) if (item.artifactId && !byId.has(item.artifactId)) byId.set(item.artifactId, item);
+  const entries: string[] = [];
+  const edges: Array<readonly [string, string]> = [];
+  for (const item of maven.modules) {
+    const internal = item.internalDependencies.filter((id) => byId.has(id) && byId.get(id) !== item)
+      .sort((a, b) => a.localeCompare(b, "en"));
+    entries.push(`包职责：${item.directory}：${mavenResponsibility(item, sanitizeNote)}；${internal.length ? `依赖：${internal.join("、")}` : "无兄弟模块依赖"}`);
+    for (const id of internal) edges.push([item.directory, byId.get(id)!.directory]);
+  }
+  if (edges.length) entries.push(`依赖方向：${edges.map(([from, to]) => `${from} → ${to}`).join("；")}`);
+  return entries;
+}
+
 interface TreeContext {
   lines: string[];
   /** 已发现但因配额或行数上限未列出的条目数。 */
@@ -209,6 +349,8 @@ interface TreeContext {
   budget: number;
   rootOnly: boolean;
   packages: Map<string, WorkspacePackage>;
+  /** 键为相对目录路径，值为 Maven 模块的中性职责注释（artifactId/description/含 Java 源码）。 */
+  maven: Map<string, string>;
   /** 键为相对目录路径，值为模型提供且已清洗的注释。 */
   notes: Map<string, string>;
   /** pnpm-workspace.yaml 覆盖的顶层分组目录名。 */
@@ -230,10 +372,11 @@ async function listLevel(directory: string, relative: string, prefix: string, de
     const last = index === shown.length - 1;
     const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
     const manifest = context.packages.get(childRelative);
-    // 确定性注释优先：包用 description/name，workspace 分组用 yaml 可核实的中性说明，其余目录才用模型注释。
+    // 确定性注释优先：包用 description/name，Maven 模块用 pom 中性职责，workspace 分组用 yaml 说明，其余目录才用模型注释。
     const note = manifest ? noteText(manifest.description ?? manifest.name, context.sanitize)
-      : entry.isDirectory && depth === 0 && context.groups.has(entry.name) ? workspaceGroupNote
-      : entry.isDirectory ? context.notes.get(childRelative) : undefined;
+      : context.maven.get(childRelative)
+      ?? (entry.isDirectory && depth === 0 && context.groups.has(entry.name) ? workspaceGroupNote
+        : entry.isDirectory ? context.notes.get(childRelative) : undefined);
     const label = `${entry.name}${entry.isDirectory ? "/" : ""}`;
     context.lines.push(`${prefix}${last ? "└── " : "├── "}${label}${note ? `  # ${note}` : ""}`);
     if (!entry.isDirectory || context.rootOnly) continue;
@@ -268,6 +411,8 @@ export interface DirectoryTreeOptions {
   maxLines?: number;
   manifest?: WorkspaceManifest;
   packages?: readonly WorkspacePackage[];
+  /** Maven 模块探测结果；命中目录树时附加中性职责注释。 */
+  maven?: MavenModules;
   /** 模型提供的目录注释；只有路径命中本次生成的树时才附加。 */
   directoryNotes?: readonly DirectoryNote[];
   /** pnpm workspace 分组目录名；缺省时读取根 pnpm-workspace.yaml 探测。 */
@@ -285,6 +430,7 @@ export async function probeDirectoryTree(workspaceRoot: string, options: Directo
     lines: [], omitted: 0, budget: rootOnly ? limits.rootEntries + 1 : maxLines, rootOnly,
     // 键为工作区相对目录，值为该目录的 package.json 探测结果。
     packages: new Map((options.packages ?? []).map((item) => [item.directory, item])),
+    maven: new Map((options.maven?.modules ?? []).map((item) => [item.directory, mavenResponsibility(item, sanitize)])),
     notes: noteMap(options.directoryNotes ?? [], sanitize),
     groups: new Set(options.workspaceGroups ?? (rootOnly ? [] : await probeWorkspaceGroupNames(workspaceRoot, signal))),
     sanitize, signal,
@@ -319,7 +465,7 @@ export function packageSummaryEntries(packages: readonly WorkspacePackage[], san
   for (const [from, to] of edges) {
     if (seen.has(`${to}→${from}`)) cycles.add([from, to].sort((a, b) => a.localeCompare(b, "en")).join(" ↔ "));
   }
-  if (cycles.size) entries.push(`${PENDING_CONFLICT_PREFIX}检测到循环依赖 ${[...cycles].join("、")}`);
+  if (cycles.size) entries.push(`检测到循环依赖：${[...cycles].join("、")}`);
   else entries.push("禁止反向依赖：被依赖的包不得 import 依赖它的包（上列边均为单向）");
   return entries;
 }
@@ -339,14 +485,17 @@ export async function composeWorkspaceDirectorySection(
   sanitizeNote: NoteSanitizer = defaultSanitize,
   signal?: AbortSignal,
   directoryNotes: readonly DirectoryNote[] = [],
+  maven: MavenModules = { modules: [] },
 ): Promise<{ source: string } | { reason: string }> {
-  const summary = packageSummaryEntries(manifests.packages, sanitizeNote);
+  // 无 package.json 工作区包但有 Maven 模块时，包职责与依赖方向改用 Maven 探测数据。
+  const summary = manifests.packages.length ? packageSummaryEntries(manifests.packages, sanitizeNote)
+    : mavenSummaryEntries(maven, sanitizeNote);
   const workspaceGroups = await probeWorkspaceGroupNames(workspaceRoot, signal);
   let reason = "草稿超过注入预算，须缩短后重新确认";
   for (const maxLines of TREE_LINE_LADDER) {
     signal?.throwIfAborted();
     const tree = await probeDirectoryTree(workspaceRoot,
-      { maxLines, manifest: manifests.root, packages: manifests.packages, directoryNotes, workspaceGroups, sanitizeNote }, signal);
+      { maxLines, manifest: manifests.root, packages: manifests.packages, maven, directoryNotes, workspaceGroups, sanitizeNote }, signal);
     const source = compose(tree.length > 2 ? [...tree, ...summary] : [...located, ...tree, ...summary]);
     const snapshot = validate(source);
     if (snapshot.status === "available" && !snapshot.omitted) return { source };

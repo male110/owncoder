@@ -4,8 +4,10 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   composeWorkspaceDirectorySection,
+  mavenSummaryEntries,
   packageSummaryEntries,
   probeDirectoryTree,
+  probeMavenModules,
   probeWorkspacePackages,
   PROJECT_INFORMATION_TREE_LIMITS as limits,
 } from "./project-information-tree.ts";
@@ -237,21 +239,22 @@ describe("包职责与依赖方向", () => {
     ]);
   });
 
-  it("探测到循环依赖时改为冲突待确认条目，渲染时不注入", async () => {
+  it("探测到循环依赖时输出中性事实条目，不写占位前缀", async () => {
     await manifest(".", { name: "cycle-root" });
     await manifest("packages/a", { name: "@demo/a", dependencies: { "@demo/b": "workspace:*" } });
     await manifest("packages/b", { name: "@demo/b", devDependencies: { "@demo/a": "workspace:*" } });
     const { packages } = await probeWorkspacePackages(root);
     const entries = packageSummaryEntries(packages);
-    expect(entries.at(-1)).toBe("冲突待确认：检测到循环依赖 packages/a ↔ packages/b");
+    expect(entries.at(-1)).toBe("检测到循环依赖：packages/a ↔ packages/b");
     expect(entries.join("\n")).not.toContain("禁止反向依赖");
+    expect(entries.join("\n")).not.toContain("冲突待确认");
     const source = ["# 项目架构文档 v2", "更新日期: 2025-01-01", "", "## 3. 完整目录 & 包说明",
       ...entries.map((entry) => `- ${entry}`), ""].join("\n");
     const snapshot = validateProjectInformation(source, "workspace");
     expect(snapshot).toMatchObject({ status: "available", omitted: false });
     if (snapshot.status !== "available") throw new Error(snapshot.reason);
     expect(snapshot.text).toContain("依赖方向：packages/a → packages/b");
-    expect(snapshot.text).not.toContain("冲突待确认");
+    expect(snapshot.text).toContain("检测到循环依赖：packages/a ↔ packages/b");
   });
 });
 
@@ -314,5 +317,63 @@ describe("第 3 章组装与预算降级", () => {
     const result = await composeWorkspaceDirectorySection(root, manifests, [], compose,
       () => ({ status: "invalid-format", reason: "项目信息超过 128 行 文件预算" }));
     expect(result).toEqual({ reason: "项目信息超过 128 行 文件预算" });
+  });
+});
+
+/** Maven 多模块 fixture：根 pom 声明 api/module/system 三个模块，module 依赖 api。 */
+async function mavenFixture() {
+  await put("pom.xml", `<project><artifactId>marking-papers</artifactId><name>MarkingPapers</name>
+    <description>阅卷系统</description><packaging>pom</packaging>
+    <modules><module>api</module><module>module</module><module>system</module></modules></project>`);
+  await put("api/pom.xml", `<project><artifactId>paper-api</artifactId><description>接口定义</description></project>`);
+  await put("api/src/main/java/com/demo/Api.java", "package com.demo;\n");
+  await put("module/pom.xml", `<project><artifactId>paper-module</artifactId>
+    <dependencies><dependency><groupId>com.demo</groupId><artifactId>paper-api</artifactId></dependency></dependencies></project>`);
+  await put("module/src/main/java/com/demo/Module.java", "package com.demo;\n");
+  await put("system/pom.xml", `<project><artifactId>paper-system</artifactId><packaging>jar</packaging></project>`);
+}
+
+describe("Maven 多模块探测", () => {
+  it("解析根 pom 的 modules 与各模块 artifactId/description/Java 源码，推出兄弟模块依赖", async () => {
+    await mavenFixture();
+    const maven = await probeMavenModules(root);
+    expect(maven.root?.artifactId).toBe("marking-papers");
+    expect(maven.modules.map(({ directory }) => directory)).toEqual(["api", "module", "system"]);
+    expect(maven.modules[0]).toMatchObject({ artifactId: "paper-api", description: "接口定义", hasJavaSource: true });
+    expect(maven.modules[1]?.internalDependencies).toEqual(["paper-api"]);
+    expect(maven.modules[2]).toMatchObject({ artifactId: "paper-system", packaging: "jar", hasJavaSource: false });
+    const entries = mavenSummaryEntries(maven);
+    expect(entries).toContain("包职责：api：Maven 模块（paper-api），接口定义，含 Java 源码；无兄弟模块依赖");
+    expect(entries).toContain("包职责：module：Maven 模块（paper-module），含 Java 源码；依赖：paper-api");
+    expect(entries).toContain("依赖方向：module → api");
+    expect(entries.join("\n")).not.toContain("待核实");
+  });
+
+  it("无根 pom 或无 modules 时返回空；越界模块路径被丢弃", async () => {
+    expect(await probeMavenModules(root)).toEqual({ modules: [] });
+    await put("pom.xml", "<project><artifactId>empty</artifactId></project>");
+    expect(await probeMavenModules(root)).toEqual({ modules: [] });
+    await put("pom.xml", "<project><modules><module>../escape</module><module>ok</module></modules></project>");
+    await put("ok/pom.xml", "<project><artifactId>ok</artifactId></project>");
+    const maven = await probeMavenModules(root);
+    expect(maven.modules.map(({ directory }) => directory)).toEqual(["ok"]);
+  });
+
+  it("无 package.json 但有 Maven 模块时，第 3 章用 Maven 包职责与目录树注释", async () => {
+    await mavenFixture();
+    const manifests = await probeWorkspacePackages(root);
+    expect(manifests.packages).toEqual([]);
+    const maven = await probeMavenModules(root);
+    const compose = (directory: readonly string[]) => ["# 项目架构文档 v2", "更新日期: 2025-01-01", "",
+      "## 3. 完整目录 & 包说明", ...directory.map((entry) => `- ${entry}`), ""].join("\n");
+    const result = await composeWorkspaceDirectorySection(root, manifests, [], compose,
+      (source) => validateProjectInformation(source, "workspace"), undefined, undefined, [], maven);
+    expect("source" in result).toBe(true);
+    if (!("source" in result)) throw new Error(result.reason);
+    expect(result.source).toContain("├── api/  # Maven 模块（paper-api），接口定义，含 Java 源码");
+    expect(result.source).toContain("包职责：module：Maven 模块（paper-module），含 Java 源码；依赖：paper-api");
+    expect(result.source).toContain("依赖方向：module → api");
+    expect(result.source).not.toContain("待核实");
+    expect(validateProjectInformation(result.source, "workspace")).toMatchObject({ status: "available", omitted: false });
   });
 });
