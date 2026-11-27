@@ -8,19 +8,18 @@ import { type ProjectInformationSnapshot } from "./project-information.ts";
  * 不由模型提供，也不写死任何具体仓库的路径。输出仍是单行条目文本，由调用方加 `- ` 前缀。
  */
 
-/** 目录树的体积边界：正文行数上限与每层展开配额；maxLines <= 0 时只列根目录一层。 */
+/**
+ * 目录树体积边界：一律不限量，真实目录与条目全部列出，不做行数阶梯降级、不做字符级截断。
+ * maxLines <= 0 时仍只列根目录一层（由调用方显式指定，非预算降级）。
+ */
 export const PROJECT_INFORMATION_TREE_LIMITS = Object.freeze({
-  maxLines: 44,
-  rootEntries: 16,
-  groupEntries: 12,
-  packageEntries: 8,
-  /** 包内 src/ 再展开一层的「仅目录」子项配额。 */
-  srcSubdirectories: 10,
-  noteChars: 60,
+  maxLines: Number.POSITIVE_INFINITY,
+  rootEntries: Number.POSITIVE_INFINITY,
+  groupEntries: Number.POSITIVE_INFINITY,
+  packageEntries: Number.POSITIVE_INFINITY,
+  /** 包内 src/ 再展开一层的「仅目录」子项配额；不限量。 */
+  srcSubdirectories: Number.POSITIVE_INFINITY,
 });
-
-/** 注入预算不足时依次尝试的树行数上限；全部失败后由调用方放弃目录树。 */
-export const TREE_LINE_LADDER = Object.freeze([44, 28, 16, 0]);
 
 /** 常见构建产物目录：在通用扫描名单之外额外忽略，避免目录树被打包输出占满。 */
 export const TREE_EXTRA_SKIP_DIRS = Object.freeze(new Set(["release", "releases"]));
@@ -38,8 +37,14 @@ const limits = PROJECT_INFORMATION_TREE_LIMITS;
 const unsafeNote = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]|-----BEGIN /u;
 /** 占位文案不得进入正文：注释必须是已核实的说明。 */
 const placeholderNote = /待核实|拟议：|冲突待确认：/u;
-const treeHeader = "目录树（探测生成，已忽略 node_modules、dist、.git 等产物）：";
+const treeHeader = "目录树（仅列源码相关目录）：";
 const workspaceGroupNote = "pnpm workspace 分组";
+const sourceRootDirectories = new Set([
+  "app", "apps", "bin", "client", "config", "configs", "examples", "infra", "lib", "libs",
+  "migrations", "modules", "packages", "public", "resources", "scripts", "server", "source", "src",
+  "spec", "specs", "test", "tests", "tools", "web", "website",
+]);
+const auxiliaryRootDirectories = new Set(["images", "logs"]);
 
 export interface WorkspaceManifest {
   name?: string;
@@ -106,7 +111,7 @@ function noteText(value: unknown, sanitize: NoteSanitizer): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = sanitize(value);
   if (!text || placeholderNote.test(text)) return undefined;
-  return text.length > limits.noteChars ? `${text.slice(0, limits.noteChars)}…` : text;
+  return text;
 }
 
 /** 模型提供的目录注释：path 为相对工作区根的 POSIX 路径，note 为一句话职责说明。 */
@@ -121,7 +126,7 @@ function noteKey(path: string): string {
 }
 
 function noteMap(notes: readonly DirectoryNote[], sanitize: NoteSanitizer): Map<string, string> {
-  // 键为归一后的相对目录路径，值为清洗截断后的注释；同路径只保留首条。
+  // 键为归一后的相对目录路径，值为清洗后的注释；同路径只保留首条。
   const result = new Map<string, string>();
   for (const item of notes) {
     if (!item || typeof item.path !== "string" || typeof item.note !== "string") continue;
@@ -192,7 +197,7 @@ async function readManifest(directory: string): Promise<WorkspaceManifest | unde
 }
 
 /**
- * README 首段摘要：跳过标题、徽章、HTML 与分隔线，取第一行非空正文（只读开头 4 KiB，至多 120 字）；
+ * README 首段摘要：跳过标题、徽章、HTML 与分隔线，取第一行非空正文（只读文件开头一段，正文本身不截断）；
  * 没有 README 或没有正文时返回 undefined。
  */
 async function readmeSummary(directory: string): Promise<string | undefined> {
@@ -202,7 +207,7 @@ async function readmeSummary(directory: string): Promise<string | undefined> {
       const value = line.trim();
       if (!value || /^#{1,6}\s/u.test(value) || /^(?:-{3,}|\*{3,}|_{3,})$/u.test(value)
         || /^!?\[/u.test(value) || /^</u.test(value)) continue;
-      return value.length > 120 ? `${value.slice(0, 120)}…` : value;
+      return value;
     }
   } catch { /* 没有 README 时没有摘要。 */ }
   return undefined;
@@ -378,7 +383,7 @@ function mavenTreeNote(module: MavenModule, sanitize: NoteSanitizer): string | u
       : module.layers.length ? `按层分包（${module.layers.join("/")}）` : undefined), sanitize);
 }
 
-/** 分层职责文案：按固定顺序列出各层及其通用职责，总长不超过注释上限；没有识别到分层目录时返回 undefined。 */
+/** 分层职责文案：按固定顺序列出各层及其通用职责，不做长度裁剪；没有识别到分层目录时返回 undefined。 */
 function mavenLayerText(module: MavenModule): string | undefined {
   if (!module.layers.length) return undefined;
   const flow = module.layers.map((name) => {
@@ -386,7 +391,7 @@ function mavenLayerText(module: MavenModule): string | undefined {
     return duty ? `${name}（${duty}）` : name;
   }).join(" → ");
   const prefix = module.features.length ? `按业务模块分包（${module.features.join("、")}），各模块内 ` : "分层：";
-  return flow.length + prefix.length > limits.noteChars ? `${prefix}${module.layers.join(" → ")}` : `${prefix}${flow}`;
+  return `${prefix}${flow}`;
 }
 
 /**
@@ -506,7 +511,7 @@ export function mavenSummaryEntries(maven: MavenModules, sanitizeNote: NoteSanit
 
 interface TreeContext {
   lines: string[];
-  /** 已发现但因配额或行数上限未列出的条目数。 */
+  /** 已发现但未列出的条目数；配额不限量后仅在调用方显式传入 maxLines 约束时才会累加。 */
   omitted: number;
   budget: number;
   rootOnly: boolean;
@@ -525,7 +530,7 @@ interface TreeContext {
   signal?: AbortSignal;
 }
 
-/** 包内 src/ 展开一层：仅列目录子项（受 srcSubdirectories 配额与行数预算约束），不列其下文件。 */
+/** 包内 src/ 展开一层：仅列目录子项（不限量），不列其下文件。 */
 async function listSrcDirectories(directory: string, prefix: string, relative: string, context: TreeContext): Promise<void> {
   const subdirectories = (await listEntries(directory, context.signal)).filter((child) => child.isDirectory);
   const shown = subdirectories.slice(0, limits.srcSubdirectories);
@@ -544,7 +549,7 @@ async function listSrcDirectories(directory: string, prefix: string, relative: s
 /**
  * Maven 模块 src/ 的确定性展开：main/ → java/ → 包根（探测到的单子目录链合并为一行）→ 包根下各目录；
  * 分层目录附 javaLayers 的通用职责，内含分层目录的子包注明「业务模块目录」。目录名即证据，不推断业务内容。
- * 每层受 srcSubdirectories 配额与行数预算约束，未列出的计入 omitted；main/java 或包根不存在时回退普通 src 展开。
+ * 每层的目录子项与行数均不限量（调用方显式传入 maxLines 时除外），未列出的计入 omitted；main/java 或包根不存在时回退普通 src 展开。
  */
 async function listJavaSourceTree(directory: string, prefix: string, relative: string, module: MavenModule,
   context: TreeContext): Promise<void> {
@@ -586,7 +591,24 @@ async function listJavaSourceTree(directory: string, prefix: string, relative: s
 
 async function listLevel(directory: string, relative: string, prefix: string, depth: number, cap: number,
   context: TreeContext): Promise<void> {
-  const entries = await listEntries(directory, context.signal);
+  const entries: TreeEntry[] = [];
+  for (const entry of await listEntries(directory, context.signal)) {
+    if (!entry.isDirectory) continue;
+    if (relative === "") {
+      const { name } = entry;
+      const lower = name.toLowerCase();
+      if (auxiliaryRootDirectories.has(lower)) continue;
+      if (!sourceRootDirectories.has(lower) && !context.groups.has(name) && !context.packages.has(name)
+        && !context.maven.has(name) && !context.notes.has(name)) {
+        // 非标准模块不一定出现在聚合 POM 或模型注释中；以目录自身的 POM 为准。
+        const module = await probeMavenModuleAt(directory, name, [], context.signal);
+        if (!module) continue;
+        const note = mavenTreeNote(module, context.sanitize);
+        if (note) context.maven.set(name, note);
+      }
+    }
+    entries.push(entry);
+  }
   const shown = entries.slice(0, cap);
   context.omitted += entries.length - shown.length;
   for (const [index, entry] of shown.entries()) {
@@ -600,15 +622,13 @@ async function listLevel(directory: string, relative: string, prefix: string, de
     // 确定性注释优先：包用 description/name，Maven 模块用 pom description/分层职责/README 摘要，workspace 分组用 yaml 说明，其余目录才用模型注释。
     const note = manifest ? noteText(manifest.description ?? manifest.name, context.sanitize)
       : context.maven.get(childRelative)
-      ?? (entry.isDirectory && depth === 0 && context.groups.has(entry.name) ? workspaceGroupNote
-        : entry.isDirectory ? context.notes.get(childRelative) : undefined);
-    const label = `${entry.name}${entry.isDirectory ? "/" : ""}`;
-    context.lines.push(`${prefix}${last ? "└── " : "├── "}${label}${note ? `  # ${note}` : ""}`);
-    if (!entry.isDirectory || context.rootOnly) continue;
+      ?? (depth === 0 && context.groups.has(entry.name) ? workspaceGroupNote : context.notes.get(childRelative));
+    context.lines.push(`${prefix}${last ? "└── " : "├── "}${entry.name}/${note ? `  # ${note}` : ""}`);
+    if (context.rootOnly) continue;
     const childPrefix = prefix + (last ? "    " : "│   ");
     const childDirectory = join(directory, entry.name);
     if (manifest) {
-      // 包目录展开一层入口（src/、package.json 等）；src/ 再展开一层仅目录子项，不列其下文件。
+      // 包目录展开一层子目录；src/ 再展开一层。
       await listLevel(childDirectory, childRelative, childPrefix, depth + 1, limits.packageEntries, context);
     } else if (relative === "" && entry.name === "src" && context.javaModule?.hasJavaSource) {
       // 树根自身是 Maven 模块：src/ 按 Java 源码结构确定性展开。
@@ -624,7 +644,7 @@ async function listLevel(directory: string, relative: string, prefix: string, de
 }
 
 export interface DirectoryTreeOptions {
-  /** 正文行数上限（不含标题行与省略提示行）；<= 0 时只列根目录一层。 */
+  /** 正文行数上限（不含标题行与省略提示行）；默认不限量，<= 0 时只列根目录一层。 */
   maxLines?: number;
   manifest?: WorkspaceManifest;
   packages?: readonly WorkspacePackage[];
@@ -699,8 +719,8 @@ export function packageSummaryEntries(packages: readonly WorkspacePackage[], san
 }
 
 /**
- * 按行数阶梯组装第 3 章并校验整份总档：首个通过格式与注入预算的版本即最终正文，
- * 保证速览与其余章节优先保留；全部失败时返回最后一次的校验结果供调用方报告原因。
+ * 组装第 3 章：目录树一次性按不限量探测，不再按注入预算逐级降级重试。
+ * 只在格式校验失败时返回原因，交由调用方走校验重试；规模超限不构成放弃目录树的理由。
  * 树有真实条目（标题与根行之外）时不再输出与树重复的「仓库定位」条目；
  * 树探测为空（无根 package.json 或 readdir 失败）时保留 located 兜底，避免信息丢失。
  */
@@ -718,16 +738,11 @@ export async function composeWorkspaceDirectorySection(
   // 无 package.json 工作区包但有 Maven 模块时，包职责与依赖方向改用 Maven 探测数据。
   const summary = manifests.packages.length ? packageSummaryEntries(manifests.packages, sanitizeNote)
     : mavenSummaryEntries(maven, sanitizeNote);
+  signal?.throwIfAborted();
   const workspaceGroups = await probeWorkspaceGroupNames(workspaceRoot, signal);
-  let reason = "草稿超过注入预算，须缩短后重新确认";
-  for (const maxLines of TREE_LINE_LADDER) {
-    signal?.throwIfAborted();
-    const tree = await probeDirectoryTree(workspaceRoot,
-      { maxLines, manifest: manifests.root, packages: manifests.packages, maven, directoryNotes, workspaceGroups, sanitizeNote }, signal);
-    const source = compose(tree.length > 2 ? [...tree, ...summary] : [...located, ...tree, ...summary]);
-    const snapshot = validate(source);
-    if (snapshot.status === "available" && !snapshot.omitted) return { source };
-    if (snapshot.status !== "available") reason = snapshot.reason;
-  }
-  return { reason };
+  const tree = await probeDirectoryTree(workspaceRoot,
+    { manifest: manifests.root, packages: manifests.packages, maven, directoryNotes, workspaceGroups, sanitizeNote }, signal);
+  const source = compose(tree.length > 2 ? [...tree, ...summary] : [...located, ...tree, ...summary]);
+  const snapshot = validate(source);
+  return snapshot.status === "available" ? { source } : { reason: snapshot.reason };
 }

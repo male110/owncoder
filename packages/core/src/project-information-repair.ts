@@ -72,7 +72,7 @@ export async function repairProjectInformation(workspaceRoot: string, signal?: A
       const source = removeIndexEntry(version.source, id, date);
       if (!source) continue;
       const snapshot = validateProjectInformation(source, "workspace");
-      if (snapshot.status !== "available" || snapshot.omitted || !snapshot.text) continue;
+      if (snapshot.status !== "available" || !snapshot.text) continue;
       return { kind: "remove-index", directory, targetPath: PROJECT_INFORMATION_FILE,
         reason: `已索引的子项目目录不存在：${directory}`, source, version };
     }
@@ -85,7 +85,7 @@ export async function repairProjectInformation(workspaceRoot: string, signal?: A
     const source = draftChildSource(child.facts, date);
     if (!source) continue;
     const snapshot = validateProjectInformation(source, "child");
-    if (snapshot.status !== "available" || snapshot.omitted) continue;
+    if (snapshot.status !== "available") continue;
     const current = await probeIndexedChildProjectInformation(workspaceRoot, directory);
     if (signal?.aborted) return;
     if (current.status !== "child-missing" || current.root.target !== version.root.target

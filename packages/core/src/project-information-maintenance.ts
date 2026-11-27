@@ -6,7 +6,7 @@ import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import type { AgentLoopOpts } from "./harness/loop/types.ts";
 import { projectInformationDraftLine as line, scrubProjectInformationDraftInput as scrub } from "./project-information-draft.ts";
-import { childProjectInformationPath, PENDING_CONFLICT_PREFIX, PROJECT_INFORMATION_HEADINGS as H, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
+import { childProjectInformationPath, PENDING_CONFLICT_PREFIX, PROJECT_INFORMATION_HEADINGS as H, PROJECT_INFORMATION_PENDING_SECTION, readProjectInformationVersion, updateProjectInformationFile, validateProjectInformation } from "./project-information.ts";
 
 const ignored = new Set([".git", ".owncoder", "node_modules", "dist", "coverage"]);
 const maxEvidenceBytes = 512 * 1024;
@@ -242,10 +242,11 @@ function addEntries(source: string[], heading: string, entries: string[]): void 
   if (!additions.length) return;
   const index = source.indexOf(heading);
   if (index < 0) {
-    // 总档与子档共用五章；总档另有「子项目索引」，子档另有命令与红线。按全局章节序排位，对各自身内不存在的章节自然跳过。
+    // 按白名单顺序找下一个已存在的章节，略过当前文档未输出的章节。
     const order = [H.workspace.overview, H.workspace.stack, H.workspace.directory, H.workspace.index, H.workspace.style,
-      H.workspace.config, H.child.commands, H.child.redlines].map((name) => `## ${name}`);
-    const position = source.findIndex((entry) => entry.startsWith("## ") && order.indexOf(entry) > order.indexOf(heading));
+      H.workspace.config, H.child.commands, H.child.redlines, PROJECT_INFORMATION_PENDING_SECTION].map((name) => `## ${name}`);
+    const targetOrder = order.indexOf(heading);
+    const position = source.findIndex((entry) => entry.startsWith("## ") && order.indexOf(entry) > targetOrder);
     source.splice(position < 0 ? source.length : position, 0, heading, ...additions);
   } else {
     const end = source.findIndex((entry, i) => i > index && entry.startsWith("## "));
@@ -354,10 +355,14 @@ export async function maintainProjectInformation(
           else throw new Error("草稿含未经核实的索引变更");
         }
       }
-      // v2 两档章节集不同：工作区总档（directory 为空）一律用企业级六章落点，子项目档用八个固定模块。
       if (pending.length) addEntries(source, directory ? `## ${H.child.redlines}` : `## ${H.workspace.config}`, pending);
       else {
-        addEntries(source, directory ? `## ${H.child.directory}` : `## ${H.workspace.directory}`, facts.filter((fact) => !fact.startsWith("验证命令")));
+        const workspaceDirectory = `## ${H.workspace.directory}`;
+        // 多子项目总档有意省略第 3 章；全局定位写入概述，子项目自己的定位仍写入子档第 3 章。
+        const locationsHeading = directory ? `## ${H.child.directory}`
+          : root.snapshot.visibleIndex.length >= 2 && !source.includes(workspaceDirectory)
+            ? `## ${H.workspace.overview}` : workspaceDirectory;
+        addEntries(source, locationsHeading, facts.filter((fact) => !fact.startsWith("验证命令")));
         addEntries(source, directory ? `## ${H.child.commands}` : `## ${H.workspace.config}`, facts.filter((fact) => fact.startsWith("验证命令")));
         addEntries(source, directory ? `## ${H.child.overview}` : `## ${H.workspace.overview}`, decisions);
       }
@@ -365,7 +370,7 @@ export async function maintainProjectInformation(
       source[1] = `更新日期: ${new Date().toISOString().slice(0, 10)}`;
       const document = `${source.join("\n")}\n`;
       const valid = validateProjectInformation(document, directory ? "child" : "workspace");
-      if (valid.status !== "available" || valid.omitted) throw new Error("维护草稿格式无效或超限");
+      if (valid.status !== "available") throw new Error("维护草稿格式无效");
       drafts.push({ directory, version, source: document, conflict: pending.length > 0, commands });
     }
     if (!drafts.length) return;
