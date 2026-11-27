@@ -10,7 +10,7 @@ import {
   type IndexClient,
   type SemanticSearchPort,
 } from "@owncoder/index";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { initLlmLogger } from "@owncoder/llm";
 import {
   type AgentLoopResult,
@@ -886,6 +886,57 @@ export class SessionOrchestrator {
       invalidateDir: (path) => this.index.invalidateDir?.(path),
       onDirty: (batch) => this.indexDirtySink?.(batch),
     });
+  }
+
+  /** Release resources held exclusively for a project that is being removed. */
+  async closeWorkspace(root: string): Promise<void> {
+    const sameRoot = (left: string | null | undefined, right: string): boolean => {
+      if (!left) return false;
+      const normalizeRoot = (value: string) => {
+        const normalized = normalize(value).replace(/[\\/]+$/, "");
+        return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+      };
+      return normalizeRoot(left) === normalizeRoot(right);
+    };
+
+    for (const [sessionId, runtime] of Array.from(this.runtimes.entries())) {
+      if (!sameRoot(runtime.workspaceRoot, root)) continue;
+      try {
+        await this.coordinator.interrupt(sessionId);
+      } catch (error) {
+        console.warn(`[session] Failed to interrupt project session ${sessionId}:`, error);
+      }
+      runtime.abort?.abort();
+      runtime.abort = null;
+      try {
+        await this.coordinator.cleanup(sessionId);
+      } catch (error) {
+        console.warn(`[session] Failed to clean up project session ${sessionId}:`, error);
+      }
+      try {
+        runtime.index?.close?.();
+      } catch (error) {
+        console.warn(`[session] Failed to close project index ${sessionId}:`, error);
+      }
+      runtime.index = null;
+      this.runtimes.delete(sessionId);
+      this.sessionRoots.delete(sessionId);
+    }
+
+    for (const [sessionId, workspaceRoot] of this.sessionRoots.entries()) {
+      if (sameRoot(workspaceRoot, root)) this.sessionRoots.delete(sessionId);
+    }
+
+    if (!sameRoot(this.state.workspace?.root, root)) return;
+    this.fileWatcher.close();
+    try {
+      this.index.close?.();
+    } catch (error) {
+      console.warn("[session] Failed to close workspace index:", error);
+    }
+    this.state.workspace = null;
+    this.state.activeSessionId = null;
+    this.state.sessionTitle = null;
   }
 
   private applyLoadedSession(saved: LoadedSession): void {

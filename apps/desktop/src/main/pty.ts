@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { normalize } from "node:path";
 import * as pty from "node-pty";
 import { sendToRenderer, type RendererSink } from "./renderer-send";
 import type { TerminalCompletionAcceptRequest, TerminalCompletionRequest, TerminalShellContext } from "../shared/terminal-completion";
@@ -13,6 +14,7 @@ export interface CreatePtyOptions {
 
 interface PtySession {
   id: string;
+  cwd: string;
   proc: pty.IPty;
   completion?: TerminalCompletionSession;
 }
@@ -39,13 +41,14 @@ export function createPty(sink: RendererSink, opts: CreatePtyOptions): string {
   if (process.platform === "win32") {
     try { integration = createPowerShellIntegration(); } catch { /* Native terminal remains available. */ }
   }
+  const cwd = opts.cwd || homedir();
   let proc: pty.IPty;
   try {
     proc = pty.spawn(file, integration?.args ?? args, {
       name: "xterm-color",
       cols: opts.cols && opts.cols > 0 ? opts.cols : 80,
       rows: opts.rows && opts.rows > 0 ? opts.rows : 24,
-      cwd: opts.cwd || homedir(),
+      cwd,
       env: process.env as Record<string, string>,
     });
   } catch (error) { integration?.dispose(); throw error; }
@@ -64,7 +67,7 @@ export function createPty(sink: RendererSink, opts: CreatePtyOptions): string {
     sendToRenderer(sink, "pty:exit", { id, code: exitCode });
   });
 
-  sessions.set(id, { id, proc, completion });
+  sessions.set(id, { id, cwd, proc, completion });
   return id;
 }
 
@@ -107,6 +110,21 @@ export function killPty(id: string): void {
     s.proc.kill();
   } catch {
     /* already gone */
+  }
+}
+
+function sameWorkspaceRoot(left: string, right: string): boolean {
+  const normalizeRoot = (value: string) => {
+    const normalized = normalize(value).replace(/[\\/]+$/, "");
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  return normalizeRoot(left) === normalizeRoot(right);
+}
+
+/** Kill PTYs whose initial cwd is exactly the removed workspace. */
+export function disposePtysForWorkspace(root: string): void {
+  for (const [id, session] of Array.from(sessions.entries())) {
+    if (sameWorkspaceRoot(session.cwd, root)) killPty(id);
   }
 }
 

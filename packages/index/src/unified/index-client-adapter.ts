@@ -53,6 +53,14 @@ export class UnifiedIndexAdapter implements IndexClient {
     this.fileTypeListener = listener;
   }
 
+  close(): void {
+    this.index.close();
+    this.root = undefined;
+    this.kind = "idle";
+    this.dirtyPaths.clear();
+    this.vecLoaded = false;
+  }
+
   async open(
     root: string,
     diff?: ManifestDiff,

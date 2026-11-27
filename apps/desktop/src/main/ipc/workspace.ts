@@ -4,6 +4,8 @@
 import { dialog, ipcMain, shell } from "electron";
 import { promises as fs } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { indexHost } from "../index-host";
+import { disposePtysForWorkspace } from "../pty";
 import { searchWorkspaceFiles } from "../workspace-search";
 import type { IpcContext } from "./types";
 
@@ -47,7 +49,22 @@ export function registerWorkspaceHandlers(ctx: IpcContext): void {
   ipcMain.handle("workspace:moveProject", (_e, root: string, targetRoot: string, after: boolean) =>
     recentStore.moveProject(root, targetRoot, after));
 
-  ipcMain.handle("workspace:removeProject", (_e, root: string) => {
+  ipcMain.handle("workspace:removeProject", async (_e, root: string) => {
+    try {
+      await session.closeWorkspace(root);
+    } catch (error) {
+      console.warn(`[workspace] Failed to close project ${root}:`, error);
+    }
+    try {
+      indexHost.stopForWorkspace(root);
+    } catch (error) {
+      console.warn(`[workspace] Failed to stop project index ${root}:`, error);
+    }
+    try {
+      disposePtysForWorkspace(root);
+    } catch (error) {
+      console.warn(`[workspace] Failed to close project terminals ${root}:`, error);
+    }
     recentStore.removeProject(root);
     return recentStore.listProjects();
   });

@@ -194,6 +194,15 @@ export function useProjectActions(
       // 删除的是当前项目时，切换到下一个项目
       if (wasCurrent && nextProject) {
         await onSelectProject(nextProject.root);
+      } else if (wasCurrent) {
+        pendingNewSessionRef.current = false;
+        pendingProjectRef.current = null;
+        setPendingNewSession(false);
+        session.setWorkspace(null);
+        session.setSessions([]);
+        session.setGitStatus(null);
+        workspaceRef.current = null;
+        syncFocusSession(null);
       }
     },
     [refreshProjects, onSelectProject],

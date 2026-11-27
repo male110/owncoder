@@ -524,8 +524,10 @@ function createWindow(): void {
     // The renderer can no longer receive events. Stop every in-flight agent
     // turn so streaming deltas stop firing emitChat into a disposed frame.
     rendererReady = false;
+    const workspaceRoot = session.getState().workspace?.root;
     session.cancelAllTurns();
-    void session.cleanupAllSessions();
+    if (workspaceRoot) void session.closeWorkspace(workspaceRoot);
+    else void session.cleanupAllSessions();
     rejectPendingDangerousConfirmations();
     indexHost.stop();
     disposeAllPty();

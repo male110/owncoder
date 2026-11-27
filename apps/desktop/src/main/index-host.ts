@@ -3,7 +3,7 @@
  * Main process keeps a read-only IndexClient for queries; writes happen in the worker.
  */
 import { utilityProcess, type UtilityProcess } from "electron";
-import { basename, join } from "node:path";
+import { basename, join, normalize } from "node:path";
 
 export type IndexHostStatus = {
   kind: "idle" | "building" | "ready" | "error";
@@ -19,6 +19,14 @@ type WorkerOut =
   | { type: "fileTypes"; fileTypes: string[] }
   | { type: "error"; message: string }
   | { type: "log"; message: string };
+
+function sameWorkspaceRoot(left: string, right: string): boolean {
+  const normalizeRoot = (value: string) => {
+    const normalized = normalize(value).replace(/[\\/]+$/, "");
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  return normalizeRoot(left) === normalizeRoot(right);
+}
 
 export class IndexHost {
   private child: UtilityProcess | null = null;
@@ -118,22 +126,27 @@ export class IndexHost {
     });
   }
 
+  stopForWorkspace(root: string): void {
+    if (!this.currentRoot || !sameWorkspaceRoot(this.currentRoot, root)) return;
+    this.stop();
+  }
+
   stop(): void {
-    if (!this.child) {
-      this.currentRoot = null;
-      return;
+    if (this.child) {
+      try {
+        this.child.postMessage({ type: "stop" });
+      } catch {
+        // ignore
+      }
+      try {
+        this.child.kill();
+      } catch {
+        // ignore
+      }
+      this.child = null;
     }
-    try {
-      this.child.postMessage({ type: "stop" });
-    } catch {
-      // ignore
-    }
-    try {
-      this.child.kill();
-    } catch {
-      // ignore
-    }
-    this.child = null;
+    this.currentRoot = null;
+    this.emit({ kind: "idle", root: null, files: 0 });
   }
 }
 
