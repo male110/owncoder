@@ -1,3 +1,10 @@
+/*
+ * Guarded replay types are independently adapted from the Apache-2.0
+ * licensed HarnessMM reference implementation:
+ * https://github.com/YuhuaJiang2002/HarnessMM
+ * Local reference: .owncoder/tmp/HarnessMM-main (commit unknown).
+ * Applicable upstream NOTICE attributes PhiAgent-0 contributors.
+ */
 import type { ChatAttachment, ChatMessage, ToolDef } from "@owncoder/llm";
 import type { ModelRef, SystemWorkflowConfig } from "@owncoder/settings";
 import type { AgentMode, TaskDecompositionDto } from "@owncoder/shared";
@@ -14,6 +21,7 @@ import type { UserMemoryStore } from "../../user-memories.ts";
 import type { TaskItem } from "../../plans.ts";
 import type { TraceReport } from "../observability.ts";
 import type { ContextControlState } from "./context-control.ts";
+import type { GuardedReplayFallbackReason, GuardedReplayRecord } from "../decision-replay.ts";
 
 /** Public, bounded ReAct decision summary; excludes private chain-of-thought. */
 export interface ReactDecisionSummary {
@@ -91,6 +99,15 @@ type TurnEventFields =
   | { type: "decision_summary"; summary: ReactDecisionSummary }
   | { type: "recovery"; errorType: import("../recovery.ts").RecoveryErrorType; action: import("../recovery.ts").RecoveryAction; retryable: boolean; summary: string }
   | { type: "verification_result"; passed: boolean; summary: string }
+  | {
+      type: "guarded_replay";
+      iteration: number;
+      outcome: "executed" | "fallback";
+      reason: GuardedReplayFallbackReason | "guard_matched" | "not_configured" | "no_execution_result";
+      consecutiveSteps: number;
+      recordId?: string;
+      toolName?: string;
+    }
   | { type: "trace_report"; summary: string }
   | { type: "semantic_search"; results: number }
   /** Content-free record of the initial minimum-context selection. */
@@ -353,6 +370,12 @@ export interface AgentLoopOpts {
   initialMessages?: ChatMessage[];
   signal?: AbortSignal;
   onEvent?: (ev: TurnEventInput) => void;
+  /**
+   * 受守卫回放的初始记录；空数组表示只使用运行内登记。
+   * runAgentLoop 默认传空数组；OWNCODER_GUARDED_REPLAY=0 时不向 ReAct 提供记录，关闭回放。
+   * 运行内只登记相邻慢模型单工具调用，不读取历史，也不持久化记录。
+   */
+  guardedReplay?: readonly GuardedReplayRecord[];
   maxIterations?: number;
   /** 可选的经验持久化实现；未提供时使用循环默认的 persistExperiences()。 */
   persistExperiencesOverride?: (

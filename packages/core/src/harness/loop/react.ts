@@ -1,3 +1,10 @@
+/*
+ * Guarded replay integration is independently adapted from the Apache-2.0
+ * licensed HarnessMM reference implementation:
+ * https://github.com/YuhuaJiang2002/HarnessMM
+ * Local reference: .owncoder/tmp/HarnessMM-main (commit unknown).
+ * Applicable upstream NOTICE attributes PhiAgent-0 contributors.
+ */
 /**
  * ReAct 主循环（Enhanced Tool-Calling Stage）。
  *
@@ -61,6 +68,13 @@ import { handleTextResponse } from "./react-text-branch.ts";
 import { executeIterationTools, recordSkippedCall } from "./react-tool-exec.ts";
 import { forcedFinalReport, forcedFinalReportWithStatus } from "./react-forced-report.ts";
 import { appendGeneratedFileLinks, formatGeneratedFileLinks } from "./generated-files.ts";
+import {
+  selectGuardedReplay,
+  type GuardedReplayDecision,
+  type GuardedReplayReceipt,
+} from "../decision-replay.ts";
+import { createGuardedReplayBank } from "../decision-replay-bank.ts";
+import type { ParsedToolCall } from "../parser.ts";
 
 // ── ReAct Loop (Enhanced Tool-Calling Stage) ───────────────
 
@@ -275,6 +289,12 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // task-driven 模式下，每个子任务独立享有 maxIter 次迭代预算，
   // 因此全局循环上限 = maxIter × 子任务数量。
   const totalIterBound = ctx.taskDriven ? maxIter * Math.max(ctx.tasks.length, 1) : maxIter;
+  const guardedReplayBank = opts.guardedReplay && createGuardedReplayBank(opts.guardedReplay);
+  let learningPredecessor: GuardedReplayReceipt | null = null;
+  let guardedReplayReceipt: GuardedReplayReceipt | null = null;
+  let guardedReplaySteps = 0;
+  const completedGuardedReplayRecordIds = new Set<string>();
+  let guardedReplaySlowModelUsage: import("../observability.ts").NormalizedUsage | undefined;
   for (let i = 0; i < totalIterBound; i++) {
     // ═══════════════════════════════════════════════════════════════════════════
     // New Termination Check (在迭代开始时检查)
@@ -317,6 +337,96 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       timestamp: Date.now(),
     });
 
+    const replayRecords = learningPredecessor || guardedReplaySteps > 0
+      ? guardedReplayBank?.records
+      : opts.guardedReplay;
+    const previousSlowReceipt = learningPredecessor;
+    learningPredecessor = null;
+    const guardedReplayDecision: GuardedReplayDecision | { kind: "fallback"; reason: "not_configured" } = replayRecords?.length
+      ? selectGuardedReplay({
+        records: replayRecords,
+        receipt: guardedReplayReceipt,
+        consecutiveSteps: guardedReplaySteps,
+        aborted: Boolean(opts.signal?.aborted ?? toolCtx.signal?.aborted),
+        completedRecordIds: completedGuardedReplayRecordIds,
+        slowModelUsage: guardedReplaySlowModelUsage,
+      })
+      : { kind: "fallback" as const, reason: "not_configured" };
+
+    if (guardedReplayDecision.kind === "execute") {
+      const replayCall: ParsedToolCall = {
+        id: `guarded_replay_${i}_${guardedReplayDecision.record.id}`,
+        name: guardedReplayDecision.record.nextTool,
+        arguments: guardedReplayDecision.record.nextArguments,
+        rawArguments: JSON.stringify(guardedReplayDecision.record.nextArguments),
+      };
+      guardedReplaySteps++;
+      ctx.opts.onEvent?.({
+        type: "guarded_replay",
+        iteration: i,
+        outcome: "executed",
+        reason: guardedReplayDecision.reason,
+        consecutiveSteps: guardedReplaySteps,
+        recordId: guardedReplayDecision.record.id,
+        toolName: replayCall.name,
+      });
+      recordDecision(ctx, {
+        iteration: i,
+        goal: ctx.currentTask?.executionGuidance ?? ctx.currentStep?.description ?? opts.userMessage.slice(0, 200),
+        action: "guarded_replay",
+        reasonSummary: `显式登记记录 ${guardedReplayDecision.record.id} 的守卫已命中`,
+        expectedObservation: "通过既有工具执行门禁获得新的结构化回执",
+        timestamp: Date.now(),
+      });
+      // 回放不发起模型请求；上一轮用量只用于回放准入，不重复记账。
+      const toolOutcome = await executeIterationTools(ctx, i, [replayCall], "", "tool_calls", {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        source: "estimated",
+      });
+      const toolSignal = opts.signal ?? toolCtx.signal;
+      if (toolSignal?.aborted) {
+        return finalizeTerminal(ctx, { lastAssistant: ctx.lastAssistant, aborted: true, correctionCount: ctx.correctionCount }, "interrupted");
+      }
+      const latest = toolOutcome.executedToolResults.at(-1);
+      guardedReplayReceipt = latest
+        ? {
+          tool: latest.name,
+          arguments: latest.arguments,
+          result: latest.toolResult,
+        }
+        : null;
+      if (toolOutcome.executedToolResults.length > 0) {
+        updateStateAfterTools(ctx.loopState, toolOutcome.executedToolResults);
+      }
+      if (guardedReplayReceipt?.result.ok) {
+        completedGuardedReplayRecordIds.add(guardedReplayDecision.record.id);
+      }
+      if (!guardedReplayReceipt) {
+        guardedReplaySteps = 0;
+        ctx.opts.onEvent?.({
+          type: "guarded_replay",
+          iteration: i,
+          outcome: "fallback",
+          reason: "no_execution_result",
+          consecutiveSteps: guardedReplaySteps,
+        });
+      }
+      continue;
+    }
+    if (guardedReplayBank && (guardedReplayReceipt || guardedReplayDecision.reason !== "not_configured")) {
+      ctx.opts.onEvent?.({
+        type: "guarded_replay",
+        iteration: i,
+        outcome: "fallback",
+        reason: guardedReplayDecision.reason,
+        consecutiveSteps: guardedReplaySteps,
+      });
+    }
+    guardedReplayReceipt = null;
+    guardedReplaySteps = 0;
+
     // ── LLM Call (with retry) ──
     const llmOutcome = await callModelForIteration(ctx, i);
     if (llmOutcome.kind === "exit") return llmOutcome.result;
@@ -327,6 +437,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     const content = llmOutcome.content;
     const finishReason = llmOutcome.finishReason;
     const responseUsage = llmOutcome.responseUsage;
+    guardedReplaySlowModelUsage = responseUsage;
 
     const choice = response.choices[0]!.message;
 
@@ -428,6 +539,14 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     if (executedToolResults.length > 0) {
       updateStateAfterTools(ctx.loopState, executedToolResults);
     }
+    guardedReplayReceipt = executedToolResults.length === 1
+      ? {
+        tool: executedToolResults[0]!.name,
+        arguments: executedToolResults[0]!.arguments,
+        result: executedToolResults[0]!.toolResult,
+      }
+      : null;
+    guardedReplaySteps = 0;
 
     // ── 交还用户：report_blocker 已调用，本轮正常结束 ──
     // 放在 auto-fix 之前：auto-fix 会把模型重新拉回自主循环，而 handoff 的整个目的
@@ -600,6 +719,12 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       return status === "failed"
         ? finalizeTerminal(ctx, { ...response, blocked: true, blockedReason: result }, "failed")
         : response;
+    }
+
+    // 只学习相邻的慢模型单调用；过滤后的残余批次和验证/修复轮不成为学习证据。
+    if (guardedReplayBank && guardedReplayReceipt && parsed.length === 1 && calls.length === 1 && dirtyFiles.length === 0) {
+      guardedReplayBank.observe(previousSlowReceipt, [guardedReplayReceipt], completedGuardedReplayRecordIds);
+      learningPredecessor = guardedReplayReceipt;
     }
 
     logReasoningStep(ctx.reasoningTrace, {

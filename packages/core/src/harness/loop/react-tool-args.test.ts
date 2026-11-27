@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultReactSteps } from "@owncoder/settings";
 import { chatCompletionStream } from "@owncoder/llm";
 import { executeTool } from "../execute.ts";
+import { createGuardedReplayArgumentsDigest } from "../decision-replay.ts";
 import { runReActLoop } from "./react.ts";
+import * as toolExecution from "./react-tool-exec.ts";
 import type { ChatTurn, ReActLoopArgs, TurnEvent } from "./types.ts";
 import { MessageProjector } from "../../message-projector.ts";
 
@@ -18,23 +20,28 @@ type Call = { id: string; name: string; arguments: Record<string, unknown> };
 async function runCalls(
   calls: Call[],
   extra: Partial<Omit<ReActLoopArgs, "opts">> & { opts?: Partial<ReActLoopArgs["opts"]> } = {},
+  usage?: Awaited<ReturnType<typeof chatCompletionStream>>["usage"],
+  subsequentBatches: Call[][] = [],
 ) {
   const history: ChatTurn[] = [{ role: "user", content: "检查工具参数" }];
   const events: TurnEvent[] = [];
-  vi.mocked(chatCompletionStream).mockResolvedValueOnce({
-    choices: [{
-      message: {
-        role: "assistant",
-        content: "",
-        tool_calls: calls.map((call) => ({
-          id: call.id,
-          type: "function",
-          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
-        })),
-      },
-      finish_reason: "tool_calls",
-    }],
-  } as Awaited<ReturnType<typeof chatCompletionStream>>);
+  for (const batch of [calls, ...subsequentBatches]) {
+    vi.mocked(chatCompletionStream).mockResolvedValueOnce({
+      usage,
+      choices: [{
+        message: {
+          role: "assistant",
+          content: "",
+          tool_calls: batch.map((call) => ({
+            id: call.id,
+            type: "function",
+            function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+          })),
+        },
+        finish_reason: "tool_calls",
+      }],
+    } as Awaited<ReturnType<typeof chatCompletionStream>>);
+  }
   const { opts, ...rest } = extra;
   const args = {
     opts: { mode: "spec", sessionId: "args-test", userMessage: "检查工具参数", onEvent: (ev: TurnEvent) => events.push(ev), ...opts },
@@ -63,6 +70,71 @@ describe("ReAct 工具历史参数", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(executeTool).mockResolvedValue({ ok: true, output: "完成" });
+  });
+
+  it("守卫命中时执行回放工具，但只记一次慢模型的 Token 和成本", async () => {
+    const executeIterationTools = toolExecution.executeIterationTools;
+    const totals: Array<{ tokens: number; cost: number; iteration: number }> = [];
+    const spy = vi.spyOn(toolExecution, "executeIterationTools").mockImplementation(async (...args) => {
+      const outcome = await executeIterationTools(...args);
+      const { totalTokens, totalCost, iteration } = args[0].loopState;
+      totals.push({ tokens: totalTokens, cost: totalCost, iteration });
+      return outcome;
+    });
+    const firstArgs = { file_path: "src/first.ts" };
+    const nextArgs = { file_path: "src/next.ts" };
+    try {
+      const { events } = await runCalls([{ id: "first", name: "read_file", arguments: firstArgs }], {
+        maxIter: 2,
+        opts: { guardedReplay: [{
+          id: "next-file",
+          predecessorTool: "read_file",
+          predecessorArgumentsDigest: createGuardedReplayArgumentsDigest(firstArgs),
+          guard: { kind: "ok" },
+          nextTool: "read_file",
+          nextArguments: nextArgs,
+          maxConsecutiveSteps: 1,
+          expectedReplayCostTokens: 0,
+        }] },
+      }, { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 });
+
+      expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+      expect(executeTool).toHaveBeenCalledTimes(2);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "guarded_replay", outcome: "executed", reason: "guard_matched", recordId: "next-file",
+      }));
+      expect(totals).toEqual([
+        { tokens: 2000, cost: 0.012, iteration: 1 },
+        { tokens: 2000, cost: 0.012, iteration: 2 },
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([true, false])("重复遇到前驱时仅在配置后回放已观察到的后继：启用=%s", async (enabled) => {
+    const first = { id: "first", name: "read_file", arguments: { file_path: "src/first.ts" } };
+    const next = { id: "next", name: "read_file", arguments: { file_path: "src/next.ts" } };
+    const batches = [[next], [{ ...first, id: "first-again" }]];
+    if (!enabled) batches.push([{ ...next, id: "next-again" }]);
+
+    const { events, history } = await runCalls([first], {
+      maxIter: 4,
+      opts: { guardedReplay: enabled ? [] : undefined },
+    }, { prompt_tokens: 1900, completion_tokens: 100, total_tokens: 2000 }, batches);
+
+    expect(chatCompletionStream).toHaveBeenCalledTimes(enabled ? 3 : 4);
+    expect(history.filter((turn) => turn.role === "tool").map((turn) => turn.toolArgs))
+      .toEqual([first.arguments, next.arguments, first.arguments, next.arguments]);
+    const replayEvents = events.filter((event) => event.type === "guarded_replay");
+    if (enabled) {
+      expect(replayEvents).toEqual(expect.arrayContaining([
+        expect.objectContaining({ outcome: "fallback", reason: "not_configured" }),
+        expect.objectContaining({ outcome: "executed", iteration: 3, reason: "guard_matched" }),
+      ]));
+    } else {
+      expect(replayEvents).toEqual([]);
+    }
   });
 
   it.each([true, false])("工具成功或失败后保留参数，且与事件投影一致：ok=%s", async (ok) => {

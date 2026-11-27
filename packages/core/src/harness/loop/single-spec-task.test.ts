@@ -6,6 +6,7 @@ import { chatCompletionStream, type ToolCall } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import type { VerificationResult } from "../../task-run.ts";
 import { runAgentLoop } from "../loop.ts";
+import * as reactLoop from "./react.ts";
 import { SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
 import type { AgentLoopOpts } from "./types.ts";
 
@@ -79,6 +80,23 @@ describe("single Spec task execution", () => {
     ]));
     for (const name of ["add_tasks", "submit_plan"]) {
       expect(names).not.toContain(name);
+    }
+  });
+
+  it.each([
+    { setting: undefined, expected: [] },
+    { setting: "0", expected: undefined },
+  ])("向 ReAct 传递回放配置：OWNCODER_GUARDED_REPLAY=$setting", async ({ setting, expected }) => {
+    vi.stubEnv("OWNCODER_GUARDED_REPLAY", setting);
+    const react = vi.spyOn(reactLoop, "runReActLoop");
+    try {
+      model.mockResolvedValueOnce(respond("", [submission()]));
+      await runAgentLoop(options());
+      expect(react).toHaveBeenCalledTimes(1);
+      expect(react.mock.calls[0]?.[0].opts.guardedReplay).toEqual(expected);
+    } finally {
+      react.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 

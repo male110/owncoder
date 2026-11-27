@@ -33,6 +33,7 @@ import { featureDirRel, phaseFileName, publicPhaseRel } from "../../specs.ts";
 import { updateStateAfterResponse } from "./termination.ts";
 import { activeInformationTask, applyRunEvent, recordDecision } from "./react-finalize.ts";
 import { type FreshnessFollowUp } from "./context-control.ts";
+import type { ToolResult } from "../tools/types.ts";
 import { collectGeneratedFiles } from "./generated-files.ts";
 import { normalizeRel, toAbs } from "../tools/shared.ts";
 import type { ParsedToolCall } from "../parser.ts";
@@ -75,14 +76,21 @@ function recordSameFileCapSkippedCall(ctx: ReActLoopContext, call: ParsedToolCal
 const STOPPED_TOOL_RESULT = { ok: false, output: "操作已停止" };
 
 /** 单轮工具执行的临时状态（替代原循环体内的闭包变量）。 */
+export interface ExecutedToolResult {
+  name: string;
+  arguments: Record<string, unknown>;
+  result: string;
+  toolResult: ToolResult;
+}
+
 interface ToolExecIterationState {
   askUserExecutedInBatch: boolean;
-  executedToolResults: Array<{ name: string; arguments: Record<string, unknown>; result: string }>;
+  executedToolResults: ExecutedToolResult[];
 }
 
 /** executeIterationTools 的显式结果：nextTi/openaiCalls 供编排层补记跳过调用。 */
 export interface ToolExecutionOutcome {
-  executedToolResults: Array<{ name: string; arguments: Record<string, unknown>; result: string }>;
+  executedToolResults: ExecutedToolResult[];
   openaiCalls: ToolCall[];
   nextTi: number;
 }
@@ -250,6 +258,7 @@ function recordResult(
     name: r.call.name,
     arguments: r.call.arguments ?? {},
     result: r.result.output,
+    toolResult: r.result,
   });
   if (r.result.ok && resultMetadata?.kind === "file_mutation") {
     const generated = collectGeneratedFiles([

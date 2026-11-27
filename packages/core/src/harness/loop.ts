@@ -679,7 +679,11 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   };
 
   const schedulerCtx: SchedulerContext = {
-    opts: { ...opts },
+    opts: {
+      ...opts,
+      // 正常宿主默认只使用运行内登记；环境变量可显式关闭（包括调用方提供的记录）。
+      guardedReplay: process.env.OWNCODER_GUARDED_REPLAY === "0" ? undefined : opts.guardedReplay ?? [],
+    },
     originalUserMessage: opts.userMessage,
     messages,
     history,
