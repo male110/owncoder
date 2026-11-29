@@ -53,6 +53,29 @@ const tools: NonNullable<ChatCompletionOpts["tools"]> = [
       },
     },
   },
+  {
+    type: "function", readOnly: true,
+    function: {
+      name: "grep",
+      description: "在工作区文件内容中搜索正则或字面文本。path / file_path 默认为根目录 .；pattern 必填，query 是其别名。结果按 路径:行号:内容 返回，limit 为最多返回的匹配数，省略或 0 表示不限。",
+      parameters: {
+        type: "object", additionalProperties: true,
+        properties: {
+          pattern: { type: "string", description: "要搜索的正则或文本" },
+          query: { type: "string", description: "pattern 的别名" },
+          path: { type: "string", description: "工作区文件或目录路径，默认 ." },
+          file_path: { type: "string" }, dir_path: { type: "string" }, directory: { type: "string" },
+          limit: { type: "integer", minimum: 0, description: "最多返回的匹配数，0 表示不限" },
+          max_results: { type: "integer", minimum: 0, description: "limit 的别名" },
+          maxResults: { type: "integer", minimum: 0, description: "limit 的别名" },
+          head_limit: { type: "integer", minimum: 0, description: "limit 的别名" },
+          headLimit: { type: "integer", minimum: 0, description: "limit 的别名" },
+          ignore_case: { type: "boolean", description: "是否忽略大小写，默认 true" },
+        },
+        anyOf: [{ required: ["pattern"] }, { required: ["query"] }],
+      },
+    },
+  },
 ];
 
 const toolNames = new Set(tools.map((tool) => tool.function.name));
@@ -124,6 +147,8 @@ const PATH_ARG_KEYS = ["path", "file_path", "filePath", "dir_path", "dirPath", "
 const OFFSET_ARG_KEYS = ["offset", "start", "start_line", "startLine"] as const;
 const LIMIT_ARG_KEYS = ["limit", "max_lines", "maxLines", "lines", "count", "max_results", "maxResults", "head_limit", "headLimit"] as const;
 const END_ARG_KEYS = ["end", "end_line", "endLine"] as const;
+const PATTERN_ARG_KEYS = ["pattern", "query"] as const;
+const IGNORE_CASE_ARG_KEYS = ["ignore_case", "ignoreCase"] as const;
 
 function sameIdentity(a: Stats, b: Stats): boolean {
   return a.ino !== 0 && a.dev === b.dev && a.ino === b.ino;
@@ -208,7 +233,9 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
         signal?.throwIfAborted();
         if (!entry) break;
         if (!visibleComponent(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
-        if (!entry.isFile() || !referenceName.test(entry.name)) hasProject = true;
+        // 自动生成留下的 .owncoder 状态不能让空工作区看起来像已有项目。
+        const isOwncoderDirectory = key === "." && entry.isDirectory() && entry.name.toLowerCase() === ".owncoder";
+        if (!isOwncoderDirectory && (!entry.isFile() || !referenceName.test(entry.name))) hasProject = true;
         const kind = entry.isDirectory() ? "directory" : "file";
         const size = kind === "file" ? (await lstat(join(before.target, entry.name))).size : 0;
         const label = kind === "directory" ? `${entry.name}/` : `${entry.name} (${size}B)`;
@@ -274,6 +301,50 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     return formatWithLines(slice.join("\n"), offset);
   }
 
+  async function grep(key: string, pattern: string, limit: number, ignoreCase: boolean): Promise<string> {
+    const currentRoot = await ensureRoot();
+    const expression = new RegExp(pattern, ignoreCase ? "iu" : "u");
+    const matches: string[] = [];
+
+    async function searchFile(fileKey: string) {
+      const text = await readFile(fileKey, 1, undefined);
+      for (const line of text.split("\n")) {
+        const match = /^\s*(\d+)\|(.*)$/u.exec(line);
+        if (!match || !expression.test(match[2]!)) continue;
+        matches.push(`${fileKey}:${match[1]}:${match[2]}`);
+        if (limit > 0 && matches.length >= limit) return true;
+      }
+      return false;
+    }
+
+    async function searchDirectory(directoryKey: string): Promise<boolean> {
+      const directory = await locate(currentRoot, directoryKey);
+      if (!directory.info.isDirectory()) return searchFile(directoryKey);
+      const dir = await opendir(directory.target);
+      try {
+        while (true) {
+          signal?.throwIfAborted();
+          const entry = await dir.read();
+          signal?.throwIfAborted();
+          if (!entry) break;
+          if (!visibleComponent(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
+          const childKey = normalizeRel(currentRoot.target, join(directory.target, entry.name));
+          if (await searchDirectory(childKey)) break;
+        }
+      } finally {
+        await dir.close();
+      }
+      const after = await locate(currentRoot, directoryKey);
+      if (!sameDirectory(directory.info, after.info) || !sameAncestors(directory.ancestors, after.ancestors)) {
+        throw new EvidenceError("搜索目录期间路径或内容已变化");
+      }
+      return limit > 0 && matches.length >= limit;
+    }
+
+    await searchDirectory(key);
+    return matches.join("\n") || "No matches";
+  }
+
   async function execute(name: string, rawArguments: string): Promise<DraftResult> {
     signal?.throwIfAborted();
     let receivedKeys = "(参数尚未解析)";
@@ -298,11 +369,11 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
       if (PATH_ARG_KEYS.some((key) => args[key] !== undefined) && !pickStringArg(args, PATH_ARG_KEYS)) {
         throw new EvidenceError(`${name} 路径参数必须是非空字符串`);
       }
-      const rawPath = pickStringArg(args, PATH_ARG_KEYS) ?? (name === "list_dir" ? "." : undefined);
+      const rawPath = pickStringArg(args, PATH_ARG_KEYS) ?? (name === "list_dir" || name === "grep" ? "." : undefined);
       if (!rawPath) {
         throw new EvidenceError(`${name} 缺少 path 参数，收到 keys: ${Object.keys(args).join(", ") || "(无)"}`);
       }
-      const key = draftPathKey(rawPath, name === "list_dir");
+      const key = draftPathKey(rawPath, name === "list_dir" || name === "grep");
       if (!key) throw new EvidenceError(`${name} 收到无效的工作区相对路径：${rawPath}`);
       if (name === "read_file") {
         const offset = pickPositiveIntArg(args, OFFSET_ARG_KEYS);
@@ -312,6 +383,16 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
           if (end !== undefined) limit = Math.max(1, end - (offset ?? 1) + 1);
         }
         return emit(await readFile(key, offset, limit), true);
+      }
+      if (name === "grep") {
+        const pattern = pickStringArg(args, PATTERN_ARG_KEYS);
+        if (!pattern) throw new EvidenceError("grep 缺少 pattern 或 query 参数");
+        const limit = pickOptionalCount(args, LIMIT_ARG_KEYS) ?? 0;
+        const rawIgnoreCase = args[IGNORE_CASE_ARG_KEYS.find((candidate) => args[candidate] !== undefined) ?? ""];
+        if (rawIgnoreCase !== undefined && typeof rawIgnoreCase !== "boolean") {
+          throw new EvidenceError(`ignore_case 必须是布尔值，收到 ${String(rawIgnoreCase)}`);
+        }
+        return emit(await grep(key, pattern, limit, rawIgnoreCase ?? true), true);
       }
       const result = await listDirectory(key);
       const message = emit(result.output, true);

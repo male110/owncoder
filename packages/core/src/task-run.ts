@@ -581,8 +581,8 @@ export function formatVerificationFailureNotice(state: TaskRunState): string {
 /**
  * ReAct 最终成功路径的纯函数门禁（供 runReActLoop.finalizeSuccess 与单测共用）。
  * - 无 taskRunState / 已 aborted / blocked / handoff / 等待确认：原样返回
- * - 有改动落盘（hasDiskChanges）且验证未通过：不拒绝、不 blocked，只把失败明细作为警告追加正文
- * - 无落盘且 seal 失败：phase=failed，blocked+successRejected；只把短提示写入 lastAssistant
+ * - 有改动落盘（hasDiskChanges）且验证未通过：不拒绝、不 blocked，返回结构化警告
+ * - 无落盘且 seal 失败：phase=failed，blocked+successRejected；保留原始 lastAssistant
  * - seal 成功：返回更新后的 taskRunState，不改写业务结果
  */
 export function finalizeTaskSuccess<T extends {
@@ -616,30 +616,22 @@ export function finalizeTaskSuccess<T extends {
   }
 
   const sealed = sealTaskRunSuccess(taskRunState, { requiresVerification, hasDiskChanges });
-  // 有落盘但验证未通过：seal 返回 ok + reason（警告）。失败明细进正文，不拒绝成功。
+  // 有落盘但验证未通过：seal 返回 ok + reason（警告），不拒绝成功。
   if (sealed.ok && sealed.reason) {
     const notice = formatVerificationFailureNotice(sealed.state);
     const warning = `⚠️ ${sealed.reason}\n${notice}`;
-    const lastAssistant = result.lastAssistant?.trim()
-      ? `${result.lastAssistant}\n\n${warning}`
-      : warning;
     return {
       taskRunState: sealed.state,
-      result: { ...result, lastAssistant },
+      result,
       warning,
     };
   }
   if (!sealed.ok) {
     const reason = sealed.reason ?? "成功门禁未通过";
-    const notice = formatVerificationFailureNotice(sealed.state);
-    const lastAssistant = result.lastAssistant?.trim()
-      ? `${result.lastAssistant}\n\n${notice}`
-      : notice;
     return {
       taskRunState: sealed.state,
       result: {
         ...result,
-        lastAssistant,
         aborted: false,
         blocked: true,
         blockedReason: reason,

@@ -277,12 +277,6 @@ async function ensureActiveDir(workspaceRoot: string): Promise<void> {
   await fs.mkdir(resolve(workspaceRoot, ACTIVE_DIR), { recursive: true });
 }
 
-/** 清单是否全部成功收尾：failed 虽放行依赖，但不算完成（收尾时仍需给出失败警告汇总）。 */
-export function allPlanTasksCompleted(tasks: TaskItem[]): boolean {
-  return Array.isArray(tasks) && tasks.length > 0
-    && tasks.every((task) => !!task && (task.status === "completed" || task.status === "skipped"));
-}
-
 export async function readActiveMeta(workspaceRoot: string, sessionId?: string): Promise<ActivePlanMeta | null> {
   try {
     const path = activeMetaPath(workspaceRoot, sessionId);

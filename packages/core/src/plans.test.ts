@@ -10,7 +10,6 @@
  */
 import { describe, expect, it } from "vitest";
 import {
-  allPlanTasksCompleted,
   applyTaskListOps,
   formatTaskList,
   isDependencySatisfied,
@@ -218,20 +217,3 @@ describe("isDependencySatisfied / selectNextPendingTask — 失败不阻断后�
   });
 });
 
-describe("allPlanTasksCompleted — failed 放行依赖但不算完成", () => {
-  it("全部 completed/skipped 才算完成", () => {
-    const tasks: TaskItem[] = [
-      makeTask({ id: "t1", executionGuidance: "a", status: "completed" }),
-      makeTask({ id: "t2", executionGuidance: "b", status: "skipped" }),
-    ];
-    expect(allPlanTasksCompleted(tasks)).toBe(true);
-  });
-
-  it("含 failed（即使 verification）不算全部完成，收尾仍需失败警告汇总", () => {
-    const tasks: TaskItem[] = [
-      makeTask({ id: "t1", executionGuidance: "a", status: "failed", failureKind: "verification" }),
-      makeTask({ id: "t2", executionGuidance: "b", status: "completed" }),
-    ];
-    expect(allPlanTasksCompleted(tasks)).toBe(false);
-  });
-});

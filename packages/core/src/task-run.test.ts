@@ -287,8 +287,7 @@ describe("task-run success gate", () => {
     expect(out.result.successRejected).toBe(true);
     expect(out.result.blocked).toBe(true);
     expect(out.result.blockedReason).toMatch(/验证门禁未通过/);
-    expect(out.result.lastAssistant).toMatch(/typecheck 验证失败/);
-    expect(out.result.lastAssistant).not.toMatch(/无法报告成功/);
+    expect(out.result.lastAssistant).toBe("看起来完成了");
     expect(out.taskRunState?.phase).toBe("failed");
   });
 
@@ -316,8 +315,7 @@ describe("task-run success gate", () => {
     expect(out.result.blockedReason).toBeUndefined();
     expect(out.taskRunState?.phase).toBe("completed");
     expect(out.warning).toMatch(/改动已落盘/);
-    expect(out.result.lastAssistant).toMatch(/改动已写入/);
-    expect(out.result.lastAssistant).toMatch(/验证未通过（改动已落盘，待修复）/);
+    expect(out.result.lastAssistant).toBe("改动已写入");
   });
 
   it("repair_completed 耗尽修复次数不再置 phase=failed", () => {

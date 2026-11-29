@@ -82,13 +82,18 @@ it("未经列目录可直接读大文件，保留行号并支持参数别名", a
   expect(part.output.trim()).toBe("2|second");
 });
 
-it("只提供 list_dir 与 read_file，glob/grep 被当作未知工具拒绝", async () => {
-  expect(session.tools.map((tool) => tool.function.name)).toEqual(["list_dir", "read_file"]);
-  for (const name of ["glob", "grep"]) {
-    const result = await callTool(name, { pattern: "*" });
-    expect(result.ok).toBe(false);
-    expect(result.output).toContain(`未知工具 ${name}`);
-  }
+it("提供 grep 并可在工作区文件中搜索内容", async () => {
+  await mkdir(join(workspaceRoot, "src"));
+  await writeFile(join(workspaceRoot, "src", "main.ts"), "export const value = 'Needle';\n");
+
+  expect(session.tools.map((tool) => tool.function.name)).toEqual(["list_dir", "read_file", "grep"]);
+  const result = await callTool("grep", { query: "needle", path: "src" });
+  expect(result.ok).toBe(true);
+  expect(result.output).toBe("src/main.ts:1:export const value = 'Needle';");
+
+  const unknown = await callTool("glob", { pattern: "*" });
+  expect(unknown.ok).toBe(false);
+  expect(unknown.output).toContain("未知工具 glob");
 });
 
 it("未知工具、缺参、非法数量和路径不存在均返回具体错误", async () => {
@@ -110,9 +115,9 @@ it("读取和列目录拒绝词法越界与链接越界，并给出真实原因"
   try {
     await writeFile(join(outside, "secret.txt"), "secret needle");
     await symlink(outside, join(workspaceRoot, "external"), process.platform === "win32" ? "junction" : "dir");
-    for (const name of ["read_file", "list_dir"]) {
+    for (const name of ["read_file", "list_dir", "grep"]) {
       const path = name === "read_file" ? join(outside, "secret.txt") : outside;
-      const result = await callTool(name, { file_path: path });
+      const result = await callTool(name, name === "grep" ? { file_path: path, pattern: "needle" } : { file_path: path });
       expect(result.ok).toBe(false);
       expect(result.output).toContain("路径超出工作区");
     }
@@ -120,6 +125,10 @@ it("读取和列目录拒绝词法越界与链接越界，并给出真实原因"
     expect(linked.ok).toBe(false);
     expect(linked.output).toContain("路径超出工作区");
     expect(linked.output).not.toContain("secret needle");
+    const searchedLink = await callTool("grep", { pattern: "needle", file_path: "external" });
+    expect(searchedLink.ok).toBe(false);
+    expect(searchedLink.output).toContain("路径超出工作区");
+    expect(searchedLink.output).not.toContain("secret needle");
   } finally {
     await rm(outside, { recursive: true, force: true });
   }

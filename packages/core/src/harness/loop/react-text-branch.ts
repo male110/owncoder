@@ -249,12 +249,10 @@ export async function advanceTask(
     ? attributeVerificationFailure(outcome.report, taskTouched)
     : undefined;
   const evidenceOnly = attribution === "unrelated" || attribution === "unknown";
-  // 已执行且有改动落盘：测试/验证失败不判 failed，降级为完成 + 一句警告。
+  // 已执行且有改动落盘：测试/验证失败不判 failed，降级为完成。
   const landed = outcome.status === "failed" && taskHasDiskChanges(ctx);
   const status = landed || evidenceOnly ? "completed" : outcome.status;
-  const report = landed || evidenceOnly
-    ? `${outcome.report}\n\n⚠️ 验证未通过（改动已落盘，待修复）。`
-    : outcome.report;
+  const report = outcome.report;
   task.status = status;
   task.result = report;
   const failureKind = status === "failed" ? outcome.failureKind ?? "implementation" : undefined;

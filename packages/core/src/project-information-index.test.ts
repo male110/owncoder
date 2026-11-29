@@ -6,6 +6,7 @@ import { chatCompletion } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
 import { maintainProjectInformation, ProjectInformationChanges } from "./project-information-maintenance.ts";
+import * as projectInformation from "./project-information.ts";
 import {
   childProjectInformationPath,
   createProjectInformationFile,
@@ -34,6 +35,7 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "owncoder-pi-index-"));
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -248,6 +250,35 @@ it.each([false, true])("定稿不能提供结构化字段时仍按目录证据�
   expect(source).toMatch(/└── package\.json/u);
   expect(source).not.toContain("仓库定位：");
   expect(source).not.toContain("先说明，再给出草稿");
+});
+
+it.each([false, true])("首次生成时子档失败不阻止其他档案，重新起草也不重试该子档（目标目录被占用：%s）", async (blocked) => {
+  await seedWorkspace();
+  stubDraft({ workspace: { overview: ["演示仓库"] }, children: [
+    { directory: "apps", responsibility: "前端" }, { directory: "packages", responsibility: "公共库" },
+  ] });
+  const publish = vi.spyOn(projectInformation, "createProjectInformationFile");
+  const blockedParent = join(root, ".owncoder", "projects", "apps");
+  if (blocked) {
+    await mkdir(join(root, ".owncoder", "projects"), { recursive: true });
+    await writeFile(blockedParent, "占用子档目录");
+  } else {
+    publish.mockRejectedValueOnce(new Error("无法发布子档"));
+  }
+  const appsPath = childProjectInformationPath("apps")!;
+  const packagesPath = childProjectInformationPath("packages")!;
+  await expect(runDraft()).resolves.toMatchObject({ status: "saved", created: [packagesPath, PROJECT_INFORMATION_FILE] });
+  expect(await readWorkspaceProjectInformation(root)).toMatchObject({ status: "available", visibleIndex: expect.arrayContaining([
+    expect.objectContaining({ path: appsPath }), expect.objectContaining({ path: packagesPath }),
+  ]) });
+  if (blocked) await rm(blockedParent);
+  await expect(readFile(join(root, appsPath))).rejects.toMatchObject({ code: "ENOENT" });
+
+  await rm(join(root, PROJECT_INFORMATION_FILE));
+  publish.mockClear();
+  await expect(runDraft()).resolves.toMatchObject({ status: "saved", created: [PROJECT_INFORMATION_FILE] });
+  expect(publish).toHaveBeenCalledOnce();
+  await expect(readFile(join(root, appsPath))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("首次发布及更新均原样保存非模板正文，非派生路径不进入可操作索引", async () => {

@@ -8,6 +8,8 @@ import { createDraftExplorationSession } from "./project-information-draft-explo
 import {
   childProjectInformationPath,
   createProjectInformationFile,
+  isProjectInformationCoolingDown,
+  PROJECT_INFORMATION_FILE,
   PROJECT_INFORMATION_HEADINGS as H,
   PROJECT_INFORMATION_INDEX_HINT,
   PROJECT_INFORMATION_INDEX_LEGEND,
@@ -16,6 +18,7 @@ import {
   formatProjectInformationTableRow,
   readChildProjectInformation,
   readWorkspaceProjectInformation,
+  recordProjectInformationFailure,
   removeV1IndexedProjectInformation,
   removeV1WorkspaceProjectInformation,
 } from "./project-information.ts";
@@ -388,16 +391,17 @@ async function runDraft(turn: Turn, request: DraftRequest): Promise<DraftResult>
     signal.throwIfAborted();
     const effectiveInput = scrub(request.effectiveInput.trim(), Number.POSITIVE_INFINITY);
     if (!effectiveInput.replaceAll(omittedSensitive, "").trim()) return { status: "skipped", created };
+    if (await isProjectInformationCoolingDown(turn.workspaceRoot, PROJECT_INFORMATION_FILE)) return { status: "skipped", created };
+    signal.throwIfAborted();
     const cleanup = await removeV1IndexedProjectInformation(turn.workspaceRoot, true, signal);
     if (typeof cleanup !== "string" && cleanup.status !== "missing") throw new Error(cleanup.reason);
     const existing = await readWorkspaceProjectInformation(turn.workspaceRoot);
     signal.throwIfAborted();
-    if (existing.status !== "missing") return { status: existing.status === "available" ? "skipped" : "failed", created,
-      reason: existing.status === "available" ? undefined : existing.reason };
+    if (existing.status === "available") return { status: "skipped", created };
+    if (existing.status !== "missing") throw new Error(existing.reason);
     const explored = await exploreProjectInformationDraft(turn, request, signal);
     signal.throwIfAborted();
-    // 没有根目录证据或没有非空回复时才跳过。
-    if (!explored) return { status: "skipped", created, reason: "模型未完成根目录探索，未形成草稿" };
+    if (!explored) throw new Error("模型未完成根目录探索，未形成草稿");
     const { draft = {}, evidence: sources } = explored;
     const empty = !sources.workspace.hasProject;
     const workspace = draftProfile(draft.workspace);
@@ -424,25 +428,34 @@ async function runDraft(turn: Turn, request: DraftRequest): Promise<DraftResult>
         if (!identity.isDirectory()) continue;
         signal.throwIfAborted();
         seenDirectories.add(directory.toLowerCase());
-        const profile = draftProfile(child.profile);
-        // 子档目录树优先用模型整理结果；缺失时兜底为该子目录真实探测到的条目，不编造。
-        const childFacts = sources.children.find((item) => labelKey(item.directory).replace(/\/+$/u, "") === directory);
-        const tree = profile.tree ?? (childFacts ? probedTree(childFacts.facts, directory.split("/").at(-1) ?? directory) : undefined);
-        const sections = documentSections({ ...profile, tree });
-        const cleanupChild = await removeV1WorkspaceProjectInformation(turn.workspaceRoot, true, signal, directory);
-        if (typeof cleanupChild !== "string" && cleanupChild.status !== "missing") throw new Error(cleanupChild.reason);
-        const existingChild = await readChildProjectInformation(turn.workspaceRoot, directory);
-        signal.throwIfAborted();
-        if (existingChild.status !== "missing" && existingChild.status !== "available") throw new Error(existingChild.reason);
-        const directoryName = directory.split("/").at(-1) ?? directory;
-        if (existingChild.status === "missing") {
-          const childSections = sections.length ? sections : documentSections({ ...profile, tree, overview: [responsibility] });
-          const title = profile.name ?? entryText(directoryName) ?? "子项目";
-          documents.push({ child: { directory, identity }, source: document(childSections, title) });
-        }
+
+        // 子档暂不可用时仍保留有效索引，之后可按索引补建，不影响总档生成。
         indexes.push(formatProjectInformationTableRow([
           indexId(child.id, directory, usedIds), pathCell(directory), responsibility, pathCell(path),
         ]));
+        if (await isProjectInformationCoolingDown(turn.workspaceRoot, path)) continue;
+        signal.throwIfAborted();
+        try {
+          const cleanupChild = await removeV1WorkspaceProjectInformation(turn.workspaceRoot, true, signal, directory);
+          if (typeof cleanupChild !== "string" && cleanupChild.status !== "missing") throw new Error(cleanupChild.reason);
+          const existingChild = await readChildProjectInformation(turn.workspaceRoot, directory);
+          signal.throwIfAborted();
+          if (existingChild.status !== "missing" && existingChild.status !== "available") throw new Error(existingChild.reason);
+          if (existingChild.status === "missing") {
+            const directoryName = directory.split("/").at(-1) ?? directory;
+            const profile = draftProfile(child.profile);
+            // 子档目录树优先用模型整理结果；缺失时仅复用实际探测到的条目。
+            const childFacts = sources.children.find((item) => labelKey(item.directory).replace(/\/+$/u, "") === directory);
+            const tree = profile.tree ?? (childFacts ? probedTree(childFacts.facts, directoryName) : undefined);
+            const sections = documentSections({ ...profile, tree });
+            const childSections = sections.length ? sections : documentSections({ ...profile, tree, overview: [responsibility] });
+            const title = profile.name ?? entryText(directoryName) ?? "子项目";
+            documents.push({ child: { directory, identity }, source: document(childSections, title) });
+          }
+        } catch {
+          signal.throwIfAborted();
+          await recordProjectInformationFailure(turn.workspaceRoot, path);
+        }
       }
     }
     if (empty) return { status: "skipped", created, reason: "工作区为空，未生成项目信息" };
@@ -451,25 +464,30 @@ async function runDraft(turn: Turn, request: DraftRequest): Promise<DraftResult>
     // 模型没有给出正文时只落盘真实探测到的根目录树（仅无子项目时保留，有索引时由 documentSections 下沉到子档），不生成「仓库定位：文件名」式占位条目。
     const tree = workspace.tree ?? (probedOnly ? probedTree(sources.workspace.facts, rootName) : undefined);
     const sections = documentSections({ ...workspace, overview, tree }, indexes);
-    const noSections = sections.length === 0;
-    if (noSections) return { status: "skipped", created, reason: "模型未给出可核实内容，未生成项目信息" };
+    if (!sections.length) throw new Error("模型未给出可核实内容，未生成项目信息");
     documents.push({ source: document(sections, workspace.name ?? entryText(rootName) ?? "工作区") });
     // 全自动落盘，不覆盖起草期间出现的文件。
     signal.throwIfAborted();
     const current = await readWorkspaceProjectInformation(turn.workspaceRoot);
     signal.throwIfAborted();
-    if (current.status !== "missing") {
-      throw new Error(current.status === "available" ? "起草期间总文件已被创建，不覆盖现有资料"
-        : `写入前无法确认总文件缺失：${current.reason}`);
-    }
+    if (current.status === "available") return { status: "skipped", created };
+    if (current.status !== "missing") throw new Error(`写入前无法确认总文件缺失：${current.reason}`);
     for (const { child, source } of documents) {
       signal.throwIfAborted();
-      created.push(await createProjectInformationFile(turn.workspaceRoot, sources.root, source, signal, child));
+      try {
+        created.push(await createProjectInformationFile(turn.workspaceRoot, sources.root, source, signal, child));
+      } catch (error) {
+        if (!child) throw error;
+        signal.throwIfAborted();
+        const path = childProjectInformationPath(child.directory);
+        if (path) await recordProjectInformationFailure(turn.workspaceRoot, path);
+      }
     }
     return { status: "saved", created,
       ...(probedOnly ? { note: "模型未给出可核实条目，已按通用目录探测结果生成最小目录树" } : {}) };
   } catch (error) {
-    if (turn.signal?.aborted && !created.length) return { status: "aborted", created };
+    if (turn.signal?.aborted) return { status: "aborted", created };
+    await recordProjectInformationFailure(turn.workspaceRoot, PROJECT_INFORMATION_FILE);
     if (deadline.aborted) return { status: "failed", created, reason: "项目信息草拟超时" };
     return { status: "failed", created, reason: error instanceof Error ? error.message : "项目信息草稿处理失败" };
   }

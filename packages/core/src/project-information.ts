@@ -1,10 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 
 export const PROJECT_INFORMATION_FILE = ".owncoder/project-information.md";
+const PROJECT_INFORMATION_RETRY_DIRECTORY = [".owncoder", "project-information-retries"] as const;
+const PROJECT_INFORMATION_RETRY_COOLDOWN_MS = 5 * 24 * 60 * 60 * 1000;
 /** 子项目档统一存放于工作区根 `.owncoder/projects/<子项目目录>/` 下，不在子项目目录内另建 .owncoder。 */
 const CHILD_PROJECT_INFORMATION_DIRECTORY = ".owncoder/projects";
 /** 子项目索引的四列表头。 */
@@ -312,7 +314,7 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
-async function checkFile(root: string, parts: readonly string[], directory = false, probeMissing = false): Promise<Failure | { target: string; info: Stats }> {
+async function checkFile(root: string, parts: readonly string[], directory = false, probeMissing = false): Promise<(Failure & { parentNotDirectory?: true }) | { target: string; info: Stats }> {
   let target = root;
   let parent: Stats | undefined;
   for (const [index, part] of parts.entries()) {
@@ -336,6 +338,7 @@ async function checkFile(root: string, parts: readonly string[], directory = fal
     const leaf = index === parts.length - 1;
     const expectFile = leaf && !directory;
     if (expectFile ? !info.isFile() : !info.isDirectory()) {
+      if (probeMissing && !leaf) return { ...failure("not-regular-file", "项目信息路径不是目录"), parentNotDirectory: true };
       return failure("not-regular-file", expectFile ? "项目信息不是普通文件" : "项目信息路径不是目录");
     }
     const actual = await realpath(target);
@@ -431,7 +434,7 @@ async function readProjectInformation(workspaceRoot: string, scope: Scope, direc
 }
 
 /** 仅检查路径和文件类型，不读取正文。 */
-export async function probeWorkspaceProjectInformation(workspaceRoot: string): Promise<Failure | { status: "present" }> {
+export async function probeWorkspaceProjectInformation(workspaceRoot: string): Promise<(Failure & { probeFailed?: true }) | { status: "present" }> {
   const root = await checkRoot(workspaceRoot);
   if ("status" in root) return root;
   try {
@@ -440,7 +443,7 @@ export async function probeWorkspaceProjectInformation(workspaceRoot: string): P
   } catch (error) {
     const code = errorCode(error);
     return code === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
-      : failure("unreadable", `无法检查项目信息：${code ?? "未知错误"}`);
+      : { ...failure("unreadable", `无法检查项目信息：${code ?? "未知错误"}`), probeFailed: true };
   }
 }
 
@@ -604,7 +607,7 @@ export async function probeProjectInformationDirectory(workspaceRoot: string, di
 
 type IndexedChildProbe = { status: "present" | "unavailable" }
   | { status: "directory-missing"; root: WorkspaceIdentity }
-  | { status: "child-missing"; root: WorkspaceIdentity; identity: Stats };
+  | { status: "child-missing" | "child-probe-failed"; root: WorkspaceIdentity; identity: Stats };
 
 /** 先核实索引目录，再探测固定子档路径；不读取子档正文。 */
 export async function probeIndexedChildProjectInformation(workspaceRoot: string, directory: string): Promise<IndexedChildProbe> {
@@ -623,12 +626,13 @@ export async function probeIndexedChildProjectInformation(workspaceRoot: string,
       return scope.status === "missing" && await rootUnchanged()
         ? { status: "directory-missing", root } : { status: "unavailable" };
     }
-    const file = await checkFile(root.target, childFileParts(child), false, true);
-    if ("status" in file && file.status !== "missing") return { status: "unavailable" };
+    const file = await checkFile(root.target, childFileParts(child), false, true).catch(() => undefined);
+    if (file && "status" in file && file.status !== "missing" && !file.parentNotDirectory) return { status: "unavailable" };
     const current = await checkFile(root.target, parts, true);
     if ("status" in current || !sameVersion(scope.info, current.info) || !await rootUnchanged()) {
       return { status: "unavailable" };
     }
+    if (!file || ("status" in file && file.parentNotDirectory)) return { status: "child-probe-failed", root, identity: current.info };
     return "status" in file ? { status: "child-missing", root, identity: current.info } : { status: "present" };
   } catch {
     return { status: "unavailable" };
@@ -699,7 +703,9 @@ export async function createProjectInformationFile(
   signal?: AbortSignal,
   childScope?: { directory: string; identity: Stats },
 ): Promise<string> {
-  return publishProjectInformationFile(workspaceRoot, expectedRoot, source, signal, childScope);
+  const targetPath = await publishProjectInformationFile(workspaceRoot, expectedRoot, source, signal, childScope);
+  await clearProjectInformationFailure(workspaceRoot, targetPath);
+  return targetPath;
 }
 
 /** 逐级创建父目录（不递归）：每一级都由随后的 checkFile 逐一核实，不允许借符号链接或目录联接落地。 */
@@ -712,6 +718,95 @@ async function ensureParentDirectory(root: string, parentParts: readonly string[
       if (errorCode(error) !== "EEXIST") throw error;
     }
   }
+}
+
+function projectInformationRetryPaths(targetPath: string): string[][] {
+  const parts = targetPath.split("/");
+  const directory = parts.slice(2, -1).join("/");
+  if (targetPath !== PROJECT_INFORMATION_FILE && childProjectInformationPath(directory) !== targetPath) return [];
+  const key = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+  return [
+    [...parts.slice(0, -1), "project-information.state.json"],
+    [...PROJECT_INFORMATION_RETRY_DIRECTORY, `${createHash("sha256").update(key).digest("hex")}.json`],
+  ];
+}
+
+export async function isProjectInformationCoolingDown(workspaceRoot: string, targetPath: string): Promise<boolean> {
+  try {
+    const root = await checkRoot(workspaceRoot);
+    if ("status" in root) return false;
+    for (const parts of projectInformationRetryPaths(targetPath)) {
+      try {
+        const state = await readBoundedText(root.target, parts, 128);
+        if ("status" in state) continue;
+        const lastFailedAt: unknown = JSON.parse(state.text)?.lastFailedAt;
+        const now = Date.now();
+        if (typeof lastFailedAt === "number" && Number.isSafeInteger(lastFailedAt) && lastFailedAt >= 0
+          && lastFailedAt <= now && now - lastFailedAt < PROJECT_INFORMATION_RETRY_COOLDOWN_MS) return true;
+      } catch { /* 不可读或损坏的记录视为缺失。 */ }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function writeProjectInformationFailure(root: string, parts: readonly string[], lastFailedAt: number): Promise<boolean> {
+  try {
+    const parentParts = parts.slice(0, -1);
+    for (let depth = 1; depth <= parentParts.length; depth++) {
+      const prefix = parentParts.slice(0, depth);
+      const directory = await checkFile(root, prefix, true, true);
+      if (!("status" in directory)) continue;
+      if (directory.status !== "missing") return false;
+      await mkdir(join(root, ...prefix)).catch((error: unknown) => {
+        if (errorCode(error) !== "EEXIST") throw error;
+      });
+    }
+    const parent = await checkFile(root, parentParts, true);
+    if ("status" in parent) return false;
+    const temporary = join(parent.target, `.retry-${randomUUID()}.tmp`);
+    const handle = await open(temporary, "wx", 0o600);
+    try {
+      try {
+        await handle.writeFile(JSON.stringify({ lastFailedAt }), "utf8");
+      } finally {
+        await handle.close();
+      }
+      const current = await checkFile(root, parentParts, true);
+      if ("status" in current || !sameFile(parent.info, current.info)) return false;
+      await rename(temporary, join(current.target, parts.at(-1)!));
+      return true;
+    } finally {
+      const current = await checkFile(root, parentParts, true).catch(() => undefined);
+      if (current && !("status" in current) && sameFile(parent.info, current.info)) await unlink(temporary).catch(() => {});
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function recordProjectInformationFailure(workspaceRoot: string, targetPath: string): Promise<void> {
+  const lastFailedAt = Date.now();
+  try {
+    const root = await checkRoot(workspaceRoot);
+    if ("status" in root) return;
+    // 优先与目标同目录；目标目录不可写时回退到工作区的状态目录。
+    for (const parts of projectInformationRetryPaths(targetPath)) {
+      if (await writeProjectInformationFailure(root.target, parts, lastFailedAt)) return;
+    }
+  } catch { /* 不因状态不可写中断本轮。 */ }
+}
+
+async function clearProjectInformationFailure(workspaceRoot: string, targetPath: string): Promise<void> {
+  try {
+    const root = await checkRoot(workspaceRoot);
+    if ("status" in root) return;
+    for (const parts of projectInformationRetryPaths(targetPath)) {
+      const parent = await checkFile(root.target, parts.slice(0, -1), true).catch(() => undefined);
+      if (parent && !("status" in parent)) await unlink(join(parent.target, parts.at(-1)!)).catch(() => {});
+    }
+  } catch { /* 状态可能不存在或不可写，不影响已经生成的文件。 */ }
 }
 
 async function publishProjectInformationFile(

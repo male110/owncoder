@@ -467,7 +467,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     }
 
     // post_verify 未通过：无落盘时与 successRejected 对齐（硬失败）；
-    // 有落盘时只追加待修复警告，不置 blocked/failed。
+    // 有落盘时仅保留结构化警告，不置 blocked/failed 或改写正文。
     if (state.postVerifyFailed && !state.postVerifyWarning) {
       state.successRejected = true;
       state.blocked = true;
@@ -487,15 +487,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
           phase: "failed",
           reason: state.blockedReason,
         });
-      }
-    } else if (state.postVerifyWarning) {
-      const warning = `⚠️ 验证未通过（改动已落盘，待修复）。`;
-      if (!state.lastAssistant.includes(warning)) {
-        state.lastAssistant = state.lastAssistant?.trim() ? `${state.lastAssistant}\n\n${warning}` : warning;
-        const last = history[history.length - 1];
-        if (last?.role === "assistant") last.content = state.lastAssistant;
-        else history.push({ role: "assistant", content: state.lastAssistant });
-        opts.onEvent?.({ type: "assistant_delta", text: `\n\n${warning}` });
       }
     }
 
