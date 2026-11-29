@@ -7,71 +7,111 @@ import { TextDecoder } from "node:util";
 export const PROJECT_INFORMATION_FILE = ".owncoder/project-information.md";
 /** 子项目档统一存放于工作区根 `.owncoder/projects/<子项目目录>/` 下，不在子项目目录内另建 .owncoder。 */
 const CHILD_PROJECT_INFORMATION_DIRECTORY = ".owncoder/projects";
-/** 子项目索引的列顺序说明：文件中位于索引首条，注入时始终渲染在首条索引之前。 */
-export const PROJECT_INFORMATION_INDEX_LEGEND = "列顺序：标识 | 名称 | 子项目目录 | 职责 | 阅读时机 | 子项目文档路径";
-/** v2 富 Markdown 下工作区总档与子项目档的预算放宽：模块更多、正文更详尽。 */
-export const PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 128, fileBytes: 16384, renderedBytes: 8192 });
-/** 子项目架构文档：与企业级五章同结构、可另附命令与红线，故预算按 scope 单独放宽。 */
-export const CHILD_PROJECT_INFORMATION_LIMITS = Object.freeze({ lines: 400, fileBytes: 48 * 1024, renderedBytes: 16384 });
+/** 子项目索引的四列表头。 */
+export const PROJECT_INFORMATION_INDEX_LEGEND = "| 标识 | 目录 | 职责 | 子项目文档路径 |";
+/** 子项目索引的使用提示：位于索引表格之前。 */
+export const PROJECT_INFORMATION_INDEX_HINT = "操作某个子项目前，先读取对应的子项目文档。";
+export const PROJECT_INFORMATION_SCOPE_NOTICE = "仅保留会影响代码生成正确性的架构约束、技术版本与定位信息。";
+export const PROJECT_INFORMATION_INDEX_SEPARATOR = "|---|---|---|---|";
+/**
+ * 工作区总档的规模上限默认值（单位均为 UTF-8 字节 / 行数）。
+ * 文档读写不限量；保留预算查询接口供调用方使用，注入侧仍由 context.ts 的 tokenBudget.inputBudget 把关。
+ */
+export const PROJECT_INFORMATION_LIMITS = Object.freeze({
+  lines: Number.POSITIVE_INFINITY, fileBytes: Number.POSITIVE_INFINITY, renderedBytes: Number.POSITIVE_INFINITY,
+});
+/** 子项目架构文档默认不限量。 */
+export const CHILD_PROJECT_INFORMATION_LIMITS = Object.freeze({
+  lines: Number.POSITIVE_INFINITY, fileBytes: Number.POSITIVE_INFINITY, renderedBytes: Number.POSITIVE_INFINITY,
+});
+/**
+ * 历史降级哨兵章节名：仅为兼容读取既有文档而保留，生成链路已不再产生该章节。
+ */
+export const PROJECT_INFORMATION_PENDING_SECTION = "待补充（预算不足未生成）";
 
 export interface ProjectInformationIndexEntry {
   readonly id: string;
-  readonly name: string;
   readonly directory: string;
   readonly responsibility: string;
-  readonly whenToRead: string;
+  /** 仅为旧版索引的类型兼容保留，读取快照不再填充。 */
+  readonly name?: string;
+  readonly whenToRead?: string;
   /** 子项目文档真实路径，由已核实的 directory 派生，不经模型输出。 */
   readonly path: string;
 }
 
 type Scope = "workspace" | "child";
 
-function limitsFor(scope: Scope) {
-  return scope === "child" ? CHILD_PROJECT_INFORMATION_LIMITS : PROJECT_INFORMATION_LIMITS;
+type ProjectInformationLimits = Readonly<{ lines: number; fileBytes: number; renderedBytes: number }>;
+
+/** 预算覆盖入口：按 scope 分别指定三个维度的环境变量名，非法值（非正整数）回退默认值（默认不限量）。 */
+const PROJECT_INFORMATION_LIMIT_ENV_KEYS: Record<Scope, Readonly<{ lines: string; fileBytes: string; renderedBytes: string }>> = {
+  workspace: {
+    lines: "OWNCODER_PROJECT_INFORMATION_LINES",
+    fileBytes: "OWNCODER_PROJECT_INFORMATION_FILE_BYTES",
+    renderedBytes: "OWNCODER_PROJECT_INFORMATION_RENDERED_BYTES",
+  },
+  child: {
+    lines: "OWNCODER_CHILD_PROJECT_INFORMATION_LINES",
+    fileBytes: "OWNCODER_CHILD_PROJECT_INFORMATION_FILE_BYTES",
+    renderedBytes: "OWNCODER_CHILD_PROJECT_INFORMATION_RENDERED_BYTES",
+  },
+};
+
+function envLimit(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-function budgetReason(scope: Scope) {
-  return scope === "child"
-    ? { file: "48 KiB", lines: "400 行" }
-    : { file: "16 KiB", lines: "128 行" };
+/** 预算唯一读取点：默认常量叠加环境变量覆盖，覆盖只在此处生效。 */
+function limitsFor(scope: Scope): ProjectInformationLimits {
+  const base: ProjectInformationLimits = scope === "child" ? CHILD_PROJECT_INFORMATION_LIMITS : PROJECT_INFORMATION_LIMITS;
+  const keys = PROJECT_INFORMATION_LIMIT_ENV_KEYS[scope];
+  return {
+    lines: envLimit(keys.lines, base.lines),
+    fileBytes: envLimit(keys.fileBytes, base.fileBytes),
+    renderedBytes: envLimit(keys.renderedBytes, base.renderedBytes),
+  };
 }
 
-type FailureStatus = "missing" | "unreadable" | "invalid-format" | "outside-workspace" | "not-regular-file";
+function formatFileBudget(fileBytes: number): string {
+  if (!Number.isFinite(fileBytes)) return "不限";
+  if (fileBytes >= 1024 * 1024 && fileBytes % (1024 * 1024) === 0) return `${fileBytes / (1024 * 1024)} MiB`;
+  if (fileBytes >= 1024 && fileBytes % 1024 === 0) return `${fileBytes / 1024} KiB`;
+  return `${fileBytes} 字节`;
+}
+
+/** 对外暴露的上限读取口：默认不限量，仅当调用方用环境变量主动设限时返回有限值。 */
+export function projectInformationLimits(scope: Scope): ProjectInformationLimits {
+  return limitsFor(scope);
+}
+
+type FailureStatus = "missing" | "unreadable" | "outside-workspace" | "not-regular-file";
 type Failure = Readonly<{ status: FailureStatus; reason: string }>;
-export type ProjectInformationSnapshot = Failure | Readonly<{
+export type ProjectInformationSnapshot = Failure | AvailableProjectInformation;
+type AvailableProjectInformation = Readonly<{
   status: "available";
-  updatedOn: string;
+  legacy?: true;
+  updatedOn?: string;
   text: string;
   visibleIndex: readonly ProjectInformationIndexEntry[];
   omitted: boolean;
 }>;
 
-/** 顶部「速览」固定字段：渲染在更新日期行之后、第一个章节之前，不占用章节序号；总档与子项目档共用。 */
-export const WORKSPACE_SPEEDVIEW_LABELS = ["项目名称", "项目类型", "核心技术栈", "架构风格", "核心受众"] as const;
-/** 子项目档速览额外允许「额外要求」（如团队对本子项目的补充要求）；起草不写「无」占位。 */
-export const CHILD_SPEEDVIEW_LABELS = [...WORKSPACE_SPEEDVIEW_LABELS, "额外要求"] as const;
-const speedviewLabels: Record<Scope, readonly string[]> = { workspace: WORKSPACE_SPEEDVIEW_LABELS, child: CHILD_SPEEDVIEW_LABELS };
+/** 总档与子项目档共用的章节骨架：概览、技术栈清单、带注释目录树、分层红线、命名规范、构建红线。 */
+const sharedHeadings = ["概览与依赖方向", "技术栈", "完整目录 & 包说明", "分层职责（团队红线）", "代码风格 & 命名规范", "构建与环境红线"] as const;
 
-/** 总档与子项目档共用的企业级五章；子项目档同样按「1 → 5」输出，内容取该子项目自身范围。 */
-const sharedHeadings = [
-  "1. 项目概述", "2. 技术栈", "3. 完整目录 & 包说明", "4. 代码风格 & 命名规范", "5. 配置 & 环境约定",
-] as const;
-/** 工作区总档章节的校验顺序（速览不占章节位；「子项目索引」不带序号、位于第 3 章之后，visibleIndex 与维护链路按该名称解析）。 */
-const workspaceHeadings = [
-  sharedHeadings[0], sharedHeadings[1], sharedHeadings[2], "子项目索引", sharedHeadings[3], sharedHeadings[4],
-] as const;
-/** 子项目档：共用五章之后可追加命令与红线模块；子项目档不得使用「子项目索引」。 */
-const childHeadings = [...sharedHeadings, "构建与运行命令", "开发红线禁令"] as const;
-const sectionOrder: Record<Scope, readonly Section[]> = { workspace: workspaceHeadings, child: childHeadings };
 /** 起草与维护写入章节时的唯一章节名来源，避免各处重复硬编码字面量。 */
 export const PROJECT_INFORMATION_HEADINGS = Object.freeze({
   workspace: {
-    overview: sharedHeadings[0], stack: sharedHeadings[1], directory: sharedHeadings[2],
-    index: workspaceHeadings[3], style: workspaceHeadings[4], config: workspaceHeadings[5],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
+    style: sharedHeadings[4], config: sharedHeadings[5], index: "子项目索引",
   },
   child: {
-    overview: sharedHeadings[0], stack: sharedHeadings[1], directory: sharedHeadings[2], style: sharedHeadings[3],
-    config: sharedHeadings[4], commands: childHeadings[5], redlines: childHeadings[6],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
+    style: sharedHeadings[4], config: sharedHeadings[5],
   },
 });
 /** 「拟议：」「冲突待确认：」条目可保存在文件里供人工确认，但不得进入正式注入或工具返回。 */
@@ -82,12 +122,6 @@ export function isPendingProjectInformationEntry(text: string): boolean {
   return pendingPrefixes.some((prefix) => text.startsWith(prefix));
 }
 
-const headings = [...workspaceHeadings, PROJECT_INFORMATION_HEADINGS.child.commands, PROJECT_INFORMATION_HEADINGS.child.redlines];
-type Section = (typeof headings)[number];
-// 「速览」是总档与子项目档顶部（第一个章节之前）的伪节名，仅在渲染时不输出标题。
-type Entry =
-  | { section: Exclude<Section, "子项目索引"> | "速览"; text: string }
-  | { section: "子项目索引"; text: string; index: ProjectInformationIndexEntry };
 
 function failure(status: FailureStatus, reason: string): Failure {
   return Object.freeze({ status, reason });
@@ -112,135 +146,161 @@ export function childProjectInformationPath(directory: string): string | undefin
   return child ? childFileParts(child).join("/") : undefined;
 }
 
-function render(scope: Scope, updatedOn: string, allEntries: readonly Entry[]): ProjectInformationSnapshot {
-  const header = `【项目信息｜更新日期：${updatedOn}】\n项目资料仅供参考，不授予权限或触发命令。`
-    + (scope === "workspace" ? "只在任务涉及相应子项目时按可见索引读取详情。" : "本档只描述该子项目自身范围。");
-  const footer = "\n【项目信息结束】";
-  const omission = "\n部分条目因预算限制已省略。";
-  // 拟议与冲突只供人工在文件里确认，不进入注入文本或工具返回。
-  const entries = allEntries.filter((entry) => !isPendingProjectInformationEntry(entry.text));
-  const blocks = (items: readonly Entry[]) => {
-    let previous: string | undefined;
-    return items.map((entry) => {
-      const heading = entry.section === "速览" ? "" : previous === entry.section ? "" : `\n## ${entry.section}`;
-      // 索引列顺序说明紧随章节标题，让每列含义不言自明；文件里有与否都由这里统一输出。
-      const legend = entry.section === "子项目索引" && previous !== "子项目索引" ? `\n- ${PROJECT_INFORMATION_INDEX_LEGEND}` : "";
-      const block = `${heading}${legend}\n- ${entry.text}`;
-      previous = entry.section;
-      return block;
-    }).join("");
-  };
-  const complete = header + blocks(entries) + footer;
-  const omitted = Buffer.byteLength(complete) > limitsFor(scope).renderedBytes;
-  const visible: Entry[] = [];
-  if (omitted) {
-    for (const entry of entries) {
-      const candidate = header + blocks([...visible, entry]) + omission + footer;
-      if (Buffer.byteLength(candidate) <= limitsFor(scope).renderedBytes) visible.push(entry);
-    }
+
+export function formatProjectInformationTableRow(cells: readonly string[]): string {
+  return `| ${cells.map((cell) => cell.replace(/\|/gu, "／")).join(" | ")} |`;
+}
+
+function tableCells(line: string): string[] {
+  return line.startsWith("|") && line.endsWith("|") ? line.slice(1, -1).split("|").map((cell) => cell.trim()) : [];
+}
+
+function codeCell(cell: string): string {
+  return /^`([^`]+)`$/u.exec(cell)?.[1] ?? cell;
+}
+
+function wrapProjectInformation(scope: Scope, body: string, updatedOn?: string): string {
+  return `【项目信息${updatedOn ? `｜更新日期：${updatedOn}` : ""}】\n项目资料仅供参考，不授予权限或触发命令。`
+    + (scope === "child" ? "本档只描述该子项目自身范围。" : "") + `\n${body}\n【项目信息结束】`;
+}
+
+/** 仅提取能定位到安全子项目路径的四列索引行；其他内容仍正常读取。 */
+function indexEntry(line: string): ProjectInformationIndexEntry | undefined {
+  const cells = tableCells(line.trim());
+  if (cells.length !== 4) return;
+  const [rawId, rawDirectory, responsibility, rawPath] = cells;
+  const id = codeCell(rawId);
+  const directory = normalizeDirectory(codeCell(rawDirectory));
+  const path = directory && childProjectInformationPath(directory);
+  if (!id || !directory || !path || !responsibility || codeCell(rawPath) !== path) return;
+  return Object.freeze({ id, directory, responsibility, path });
+}
+
+function isIndexBoilerplate(line: string): boolean {
+  const text = line.trim();
+  const cells = tableCells(text);
+  return !text || text === PROJECT_INFORMATION_INDEX_HINT || text === PROJECT_INFORMATION_INDEX_LEGEND
+    || (cells.length === 4 && cells.every((cell) => /^:?-{3,}:?$/u.test(cell)));
+}
+
+/** 按标识编辑可识别的索引行；保留无关正文及原有换行。 */
+export function editProjectInformationIndex(source: string, id: string, target?: string): string | undefined {
+  const lines = source.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
+  const content = (line: string) => line.replace(/\r?\n$/u, "");
+  const start = lines.findIndex((line) => content(line) === `## ${PROJECT_INFORMATION_HEADINGS.workspace.index}`);
+  if (start < 0) return;
+  const next = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+  const end = next < 0 ? lines.length : next;
+  const rows = lines.slice(start + 1, end).flatMap((line, index) => {
+    const entry = indexEntry(content(line));
+    return entry?.id === id ? [{ index: start + 1 + index, entry }] : [];
+  });
+  if (rows.length !== 1) return;
+  const [row] = rows;
+  if (target === undefined) {
+    if (lines.slice(start + 1, end).every((line, i) => start + 1 + i === row.index || isIndexBoilerplate(content(line)))) {
+      let sectionStart = start;
+      while (sectionStart > 0 && content(lines[sectionStart - 1]) === "") sectionStart--;
+      lines.splice(sectionStart, end - sectionStart);
+    } else lines.splice(row.index, 1);
   } else {
-    visible.push(...entries);
+    const path = childProjectInformationPath(target);
+    if (!path) return;
+    const ending = /\r?\n$/u.exec(lines[row.index])?.[0] ?? "";
+    lines[row.index] = formatProjectInformationTableRow([row.entry.id, target, row.entry.responsibility, path]) + ending;
   }
+  return lines.join("");
+}
+
+function availableDocument(scope: Scope, lines: readonly string[], visibleIndex: ProjectInformationIndexEntry[],
+  legacy?: { updatedOn?: string }): AvailableProjectInformation {
+  const body = lines.join("\n").trim();
   return Object.freeze({
     status: "available",
-    updatedOn,
-    // 只有拟议条目时视为没有可注入的有效条目，不输出空壳。
-    text: entries.length ? header + blocks(visible) + (omitted ? omission : "") + footer : "",
-    visibleIndex: Object.freeze(visible.flatMap((entry) => entry.section === "子项目索引" ? [entry.index] : [])),
-    omitted,
+    ...(legacy ? { legacy: true as const, updatedOn: legacy.updatedOn } : {}),
+    text: body ? wrapProjectInformation(scope, body, legacy?.updatedOn) : "",
+    visibleIndex: Object.freeze(visibleIndex),
+    omitted: false,
   });
 }
 
-/**
- * v2：首行为 `# 项目架构文档 v2`，第二行为 `更新日期: YYYY-MM-DD`。
- * 总档与子项目档结构一致：速览条目（`- 标签：值`，位于首章节前；子档额外允许「额外要求」）加企业级五章模板；
- * 子项目档另可追加「构建与运行命令」「开发红线禁令」，总档另含「子项目索引」。每模块以 `## 模块名` 开头，条目为单行 `- `。
- * 子项目索引条目为 `标识 | 名称 | 子项目目录 | 职责 | 阅读时机 | 子项目文档路径`（六段；首条之前为列顺序说明）；
- * 五段（无路径列）或末列仍为旧位置「子项目目录/.owncoder/project-information.md」的既有文件仅兼容读取，读取时一律归一到新路径。
- * 草稿需通过格式校验且未发生预算省略；长期性、事实依据与敏感内容由起草和审阅环节判断。
- */
-export function validateProjectInformation(source: string, scope: Scope): ProjectInformationSnapshot {
-  if (Buffer.byteLength(source) > limitsFor(scope).fileBytes) {
-    return failure("invalid-format", `项目信息超过 ${budgetReason(scope).file} 文件预算`);
-  }
-  const normalized = source.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").replace(/\n$/u, "");
-  const lines = normalized.split("\n");
-  if (lines.length > limitsFor(scope).lines) return failure("invalid-format", `项目信息超过 ${budgetReason(scope).lines} 文件预算`);
-  if (lines[0] !== "# 项目架构文档 v2") return failure("invalid-format", "项目信息版本不受支持");
-  const updatedOn = /^更新日期: (\d{4}-\d{2}-\d{2})$/u.exec(lines[1] ?? "")?.[1];
-  const date = updatedOn ? new Date(`${updatedOn}T00:00:00.000Z`) : undefined;
-  if (!date || !updatedOn || updatedOn.startsWith("0000-") || !Number.isFinite(date.getTime())
-    || date.toISOString().slice(0, 10) !== updatedOn) return failure("invalid-format", "项目信息更新日期无效");
+function pendingLine(line: string): boolean {
+  const text = line.trim().replace(/^[-*+]\s+/u, "");
+  return isPendingProjectInformationEntry(text) || tableCells(text).some(isPendingProjectInformationEntry);
+}
 
-  const entries: Entry[] = [];
-  const sections = new Set<Section>();
+/** 历史占位条目「仓库定位：文件名」把探测到的文件名当正文，读取时直接丢弃，不再注入。 */
+function placeholderLine(line: string): boolean {
+  return /^[-*+]\s+仓库定位：/u.test(line.trim());
+}
+
+/** 任意正文均可读；只提取能识别的索引，并继续隔离待确认条目。 */
+function readDocument(source: string, scope: Scope): AvailableProjectInformation {
+  const lines = source.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n");
+  if (lines[0] === "# 项目架构文档 v2") return readLegacyDocument(lines, scope);
+  let inIndex = false;
+  const candidates: ProjectInformationIndexEntry[] = [];
+  const body = lines.filter((line) => {
+    if (pendingLine(line) || placeholderLine(line)) return false;
+    if (line.startsWith("## ")) inIndex = scope === "workspace" && line === `## ${PROJECT_INFORMATION_HEADINGS.workspace.index}`;
+    if (inIndex) {
+      const entry = indexEntry(line);
+      if (entry) candidates.push(entry);
+    }
+    return true;
+  });
+  // 键分别为索引标识和目录，值为出现次数；有歧义的索引不供自动操作。
+  const ids = new Map<string, number>();
+  const directories = new Map<string, number>();
+  for (const { id, directory } of candidates) {
+    ids.set(id, (ids.get(id) ?? 0) + 1);
+    const key = directory.toLowerCase();
+    directories.set(key, (directories.get(key) ?? 0) + 1);
+  }
+  const visibleIndex = candidates.filter(({ id, directory }) => ids.get(id) === 1 && directories.get(directory.toLowerCase()) === 1);
+  return availableDocument(scope, body, visibleIndex);
+}
+
+const legacyIndex = "子项目索引";
+const legacyLegend = "列顺序：标识 | 名称 | 子项目目录 | 职责 | 阅读时机 | 子项目文档路径";
+const legacyHint = "需要对某个子项目进行操作时，先按下表末列的子项目文档路径读取该子项目信息";
+
+/** 旧档只从原存储位置兼容读取；标题即可标记为只读，不依赖日期或正文。 */
+function readLegacyDocument(lines: readonly string[], scope: Scope): AvailableProjectInformation {
+  const updatedOn = /^更新日期: (\d{4}-\d{2}-\d{2})$/u.exec(lines[1] ?? "")?.[1];
+  const visibleIndex: ProjectInformationIndexEntry[] = [];
+  const body: string[] = [];
   const ids = new Set<string>();
   const directories = new Set<string>();
-  let section: Section | undefined;
-  let previousSectionIndex = -1;
-  let indexLegendSeen = false;
-  for (const [index, line] of lines.entries()) {
-    if (index < 2 || line === "") continue;
-    if (line.startsWith("## ")) {
-      section = sectionOrder[scope].find((heading) => line === `## ${heading}`);
-      if (!section || sections.has(section) || sectionOrder[scope].indexOf(section) <= previousSectionIndex) {
-        return failure("invalid-format", `第 ${index + 1} 行的分类不受支持、重复或顺序无效`);
-      }
-      previousSectionIndex = sectionOrder[scope].indexOf(section);
-      sections.add(section);
+  let inIndex = false;
+  for (const raw of lines.slice(updatedOn ? 2 : 1)) {
+    if (pendingLine(raw)) continue;
+    if (raw.startsWith("## ")) {
+      inIndex = scope === "workspace" && raw === `## ${legacyIndex}`;
+      body.push(raw);
+      if (inIndex) body.push(`- ${legacyLegend}`, `- ${legacyHint}`);
       continue;
     }
-    const text = line.startsWith("- ") ? line.slice(2).trim() : "";
-    // 速览块必须出现在第一个章节之前；速览之后只能跟随章节标题，不允许散落条目。
-    if (!section) {
-      if (!text || /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(line)) {
-        return failure("invalid-format", `第 ${index + 1} 行不是完整的单行条目`);
-      }
-      const label = /^([^：:]+)[：:]/u.exec(text)?.[1]?.trim();
-      if (!label || !speedviewLabels[scope].includes(label) || ids.has(label)) {
-        return failure("invalid-format", `第 ${index + 1} 行的速览条目不受支持或重复`);
-      }
-      ids.add(label);
-      entries.push({ section: "速览", text });
-      continue;
-    }
-    if (!section || !text || /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u.test(line)) {
-      return failure("invalid-format", `第 ${index + 1} 行不是完整的单行条目`);
-    }
-    if (section === "子项目索引") {
-      const fields = text.split("|").map((field) => field.trim());
-      // 列顺序说明只允许出现在索引首条且至多一次；注入文本由 render 统一输出，不作为条目保留。
-      if (text === PROJECT_INFORMATION_INDEX_LEGEND) {
-        if (indexLegendSeen || entries.some((entry) => entry.section === "子项目索引")) {
-          return failure("invalid-format", `第 ${index + 1} 行的子项目索引列顺序说明重复或位置无效`);
-        }
-        indexLegendSeen = true;
+    if (inIndex && raw.startsWith("- ")) {
+      const text = raw.slice(2).trim();
+      if (text === legacyLegend || text === legacyHint) continue;
+      const cells = text.split("|").map((cell) => cell.trim());
+      if (cells.some(isPendingProjectInformationEntry)) continue;
+      const [id, name, rawDirectory, responsibility, whenToRead] = cells;
+      const directory = rawDirectory && normalizeDirectory(rawDirectory);
+      const path = directory && childProjectInformationPath(directory);
+      if ((cells.length === 5 || cells.length === 6) && id && name && directory && responsibility && whenToRead && path
+        && !ids.has(id) && !directories.has(directory.toLowerCase())) {
+        ids.add(id);
+        directories.add(directory.toLowerCase());
+        visibleIndex.push(Object.freeze({ id, directory, responsibility, path }));
+        body.push(`- ${[id, name, directory, responsibility, whenToRead, path].join(" | ")}`);
         continue;
       }
-      const [id, name, third, responsibility, whenToRead, sixth] = fields;
-      const directory = third ? normalizeDirectory(third) : undefined;
-      // 子档路径由目录列派生到根 .owncoder/projects 下，不经模型输出；五段为最早的旧格式，路径同样按目录派生。
-      const derivedPath = directory ? childProjectInformationPath(directory) ?? "" : "";
-      // 末列仍写着旧位置（子项目目录下的 .owncoder/）的既有总档兼容读取，输出时一律归一到新路径。
-      const legacyPath = directory ? `${directory}/${PROJECT_INFORMATION_FILE}` : "";
-      const documentPath = fields.length === 6 ? sixth.replace(/\\/g, "/") : derivedPath;
-      if ((fields.length !== 5 && fields.length !== 6) || !id || !/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(id)
-        || !name || !directory || !responsibility || !whenToRead || ids.has(id) || directories.has(directory.toLowerCase())
-        || (documentPath !== derivedPath && documentPath !== legacyPath)) {
-        return failure("invalid-format", `第 ${index + 1} 行的子项目索引不完整、路径无效或重复`);
-      }
-      ids.add(id);
-      directories.add(directory.toLowerCase());
-      // 目录已归一且校验通过时 derivedPath 必为字符串。
-      const path = derivedPath as string;
-      entries.push({ section, text: [id, name, directory, responsibility, whenToRead, path].join(" | "),
-        index: Object.freeze({ id, name, directory, responsibility, whenToRead, path }) });
-    } else {
-      entries.push({ section, text });
     }
+    body.push(raw);
   }
-  if (!entries.length) return failure("invalid-format", "项目信息没有条目");
-  return render(scope, updatedOn, entries);
+  return availableDocument(scope, body, visibleIndex, { updatedOn });
 }
 
 function isInside(root: string, target: string): boolean {
@@ -301,7 +361,7 @@ async function checkRoot(workspaceRoot: string) {
   }
 }
 
-async function readBoundedText(root: string, parts: readonly string[], maxBytes: number, preserveBom = false) {
+async function readBoundedText(root: string, parts: readonly string[], maxBytes = Number.POSITIVE_INFINITY, preserveBom = false) {
   let checked: Awaited<ReturnType<typeof checkFile>>;
   try {
     checked = await checkFile(root, parts);
@@ -311,7 +371,7 @@ async function readBoundedText(root: string, parts: readonly string[], maxBytes:
       : failure("unreadable", `无法检查项目信息：${code ?? "未知错误"}`);
   }
   if ("status" in checked) return checked;
-  if (checked.info.size > maxBytes) return failure("invalid-format", `文件超过 ${maxBytes / 1024} KiB 读取预算`);
+  if (checked.info.size > maxBytes) return failure("unreadable", `文件超过 ${formatFileBudget(maxBytes)} 读取预算`);
 
   try {
     const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -325,23 +385,25 @@ async function readBoundedText(root: string, parts: readonly string[], maxBytes:
         || opened.dev !== current.info.dev || opened.ino !== current.info.ino) {
         return failure("unreadable", "项目信息路径在打开期间发生变更");
       }
-      if (opened.size > maxBytes) return failure("invalid-format", `文件超过 ${maxBytes / 1024} KiB 读取预算`);
-      const buffer = Buffer.alloc(maxBytes + 1);
+      if (opened.size > maxBytes) return failure("unreadable", `文件超过 ${formatFileBudget(maxBytes)} 读取预算`);
+      // 默认不限量：按文件实际大小分配（Infinity 无法 alloc），有限预算时多留 1 字节以检出读取期间的增长。
+      const buffer = Buffer.alloc(Number.isFinite(maxBytes) ? maxBytes + 1 : opened.size + 1);
       let length = 0;
       while (length < buffer.length) {
         const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
         if (bytesRead === 0) break;
         length += bytesRead;
       }
-      if (length > maxBytes) return failure("invalid-format", `文件超过 ${maxBytes / 1024} KiB 读取预算`);
+      if (length > maxBytes) return failure("unreadable", `文件超过 ${formatFileBudget(maxBytes)} 读取预算`);
       const after = await handle.stat();
       if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) {
         return failure("unreadable", "项目信息在读取期间发生变更");
       }
       try {
-        return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: preserveBom }).decode(buffer.subarray(0, length)) };
+        const bytes = buffer.subarray(0, length);
+        return { text: new TextDecoder("utf-8", { fatal: Number.isFinite(maxBytes), ignoreBOM: preserveBom }).decode(bytes), bytes };
       } catch (error) {
-        if (error instanceof TypeError) return failure("invalid-format", "项目信息不是有效的 UTF-8 文本");
+        if (error instanceof TypeError) return failure("unreadable", "参考文件不是有效的 UTF-8 文本");
         throw error;
       }
     } finally {
@@ -364,8 +426,8 @@ async function readProjectInformation(workspaceRoot: string, scope: Scope, direc
     if ("status" in scope) return scope;
   }
   const parts = child ? childFileParts(child) : PROJECT_INFORMATION_FILE.split("/");
-  const source = await readBoundedText(root.target, parts, limitsFor(scope).fileBytes);
-  return "status" in source ? source : validateProjectInformation(source.text, scope);
+  const source = await readBoundedText(root.target, parts);
+  return "status" in source ? source : readDocument(source.text, scope);
 }
 
 /** 仅检查路径和文件类型，不读取正文。 */
@@ -397,7 +459,7 @@ export async function removeV1WorkspaceProjectInformation(
     errorCode(error) === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
       : failure("unreadable", "无法检查项目信息文件"));
   if ("status" in initial) return initial;
-  const raw = await readBoundedText(root.target, parts, limitsFor(child ? "child" : "workspace").fileBytes, true);
+  const raw = await readBoundedText(root.target, parts, undefined, true);
   if ("status" in raw) return raw;
   const firstLine = raw.text.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n", 1)[0];
   if (firstLine !== "# 项目信息 v1") return "unchanged";
@@ -411,8 +473,8 @@ export async function removeV1WorkspaceProjectInformation(
   if ("status" in current || !sameVersion(current.info, initial.info)) {
     return failure("unreadable", "项目信息文件在清理期间发生变更");
   }
-  const verified = await readBoundedText(root.target, parts, limitsFor(child ? "child" : "workspace").fileBytes, true);
-  if ("status" in verified || verified.text !== raw.text) {
+  const verified = await readBoundedText(root.target, parts, undefined, true);
+  if ("status" in verified || !verified.bytes.equals(raw.bytes)) {
     return failure("unreadable", "项目信息文件在清理期间发生变更");
   }
   signal?.throwIfAborted();
@@ -427,7 +489,7 @@ export async function removeV1IndexedProjectInformation(
   if (signal?.aborted) return failure("unreadable", "项目信息清理已取消");
   const root = await checkRoot(workspaceRoot);
   if ("status" in root) return root;
-  const raw = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), PROJECT_INFORMATION_LIMITS.fileBytes, true);
+  const raw = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), undefined, true);
   if ("status" in raw) return raw;
   const lines = raw.text.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n");
   if (lines[0] !== "# 项目信息 v1") return "unchanged";
@@ -445,8 +507,8 @@ export async function removeV1IndexedProjectInformation(
     if ("status" in currentRoot || currentRoot.target !== root.target || !sameVersion(currentRoot.info, root.info)) {
       return failure("unreadable", "项目信息工作区在清理期间发生变更");
     }
-    const current = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), PROJECT_INFORMATION_LIMITS.fileBytes, true);
-    if ("status" in current || current.text !== raw.text) return failure("unreadable", "项目信息文件在清理期间发生变更");
+    const current = await readBoundedText(root.target, PROJECT_INFORMATION_FILE.split("/"), undefined, true);
+    if ("status" in current || !current.bytes.equals(raw.bytes)) return failure("unreadable", "项目信息文件在清理期间发生变更");
     const result = await removeV1WorkspaceProjectInformation(workspaceRoot, canWrite, signal, directory);
     if (typeof result !== "string" && result.status !== "missing") return result;
   }
@@ -457,7 +519,7 @@ export function readWorkspaceProjectInformation(workspaceRoot: string): Promise<
   return readProjectInformation(workspaceRoot, "workspace");
 }
 
-/** 调用方应先从本轮可见索引解析目录；这里仅负责存储路径及内容校验。 */
+/** 调用方应先从本轮可见索引解析目录；这里核实存储路径并读取正文。 */
 export function readChildProjectInformation(workspaceRoot: string, directory: string): Promise<ProjectInformationSnapshot> {
   return readProjectInformation(workspaceRoot, "child", directory);
 }
@@ -493,15 +555,14 @@ export async function readProjectInformationVersion(workspaceRoot: string, direc
     const fileParts = child ? childFileParts(child) : PROJECT_INFORMATION_FILE.split("/");
     const before = await checkFile(root.target, fileParts);
     if ("status" in before) return before;
-    const raw = await readBoundedText(root.target, fileParts, limitsFor(scopeName).fileBytes, true);
+    const raw = await readBoundedText(root.target, fileParts, undefined, true);
     if ("status" in raw) return raw;
     const after = await checkFile(root.target, fileParts);
     if ("status" in after) return after;
     if (!sameVersion(before.info, after.info)) return failure("unreadable", "项目信息在读取期间发生变更");
-    const snapshot = validateProjectInformation(raw.text, child ? "child" : "workspace");
-    return snapshot.status === "available"
-      ? { snapshot, source: raw.text, root, child: child ? { directory: child, identity: scope.info } : undefined, file: after.info }
-      : snapshot;
+    const snapshot = readDocument(raw.text, scopeName);
+    return { snapshot, source: raw.text, bytes: raw.bytes, root,
+      child: child ? { directory: child, identity: scope.info } : undefined, file: after.info };
   } catch (error) {
     return errorCode(error) === "ENOENT" ? failure("missing", "项目信息文件或父目录不存在")
       : failure("unreadable", "无法读取项目信息版本");
@@ -663,8 +724,7 @@ async function publishProjectInformationFile(
 ): Promise<string> {
   const child = childScope && normalizeDirectory(childScope.directory);
   if (childScope && !child) throw new Error("子项目目录不合法");
-  const snapshot = validateProjectInformation(source, child ? "child" : "workspace");
-  if (snapshot.status !== "available" || snapshot.omitted) throw new Error("项目信息草稿无效或超限");
+  if (version?.snapshot.legacy) throw new Error("旧版项目信息仅可读取，未覆盖现有资料");
   const checkWorkspace = async () => {
     const root = await checkRoot(workspaceRoot);
     if ("status" in root || root.target !== expectedRoot.target || !sameFile(root.info, expectedRoot.info)) {
@@ -699,7 +759,7 @@ async function publishProjectInformationFile(
   const checkExpected = async () => {
     if (version) {
       const checked = await readProjectInformationVersion(workspaceRoot, child);
-      if ("status" in checked || checked.source !== version.source || !sameVersion(checked.file, version.file)) {
+      if ("status" in checked || !checked.bytes.equals(version.bytes) || !sameVersion(checked.file, version.file)) {
         throw new Error("项目信息已发生并发变更，未覆盖现有资料");
       }
       return;

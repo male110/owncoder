@@ -317,7 +317,7 @@ describe("task-run success gate", () => {
     expect(out.taskRunState?.phase).toBe("completed");
     expect(out.warning).toMatch(/改动已落盘/);
     expect(out.result.lastAssistant).toMatch(/改动已写入/);
-    expect(out.result.lastAssistant).toMatch(/typecheck 验证失败/);
+    expect(out.result.lastAssistant).toMatch(/验证未通过（改动已落盘，待修复）/);
   });
 
   it("repair_completed 耗尽修复次数不再置 phase=failed", () => {

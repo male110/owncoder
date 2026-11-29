@@ -218,9 +218,50 @@ describe("conversation store", () => {
     ];
     expect(projectConversationTurns(turns)).toEqual([
       { ...user("run tools"), turnId: "live-tools" },
-      { role: "tool", id: "c1", toolName: "bash", toolArgs: { command: "ls" }, content: "ok", turnId: "live-tools" },
-      { role: "tool", id: "c2", toolName: "web_fetch", toolArgs: { url: "https://x" }, content: "html", turnId: "live-tools" },
-      { role: "tool", id: "c3", toolName: "ask_user", toolArgs: {}, content: "answered", turnId: "live-tools" },
+      { role: "tool", id: "c1", toolName: "bash", toolArgs: { command: "ls" }, content: "ok", ok: true, turnId: "live-tools" },
+      { role: "tool", id: "c2", toolName: "web_fetch", toolArgs: { url: "https://x" }, content: "html", ok: true, turnId: "live-tools" },
+      { role: "tool", id: "c3", toolName: "ask_user", toolArgs: {}, content: "answered", ok: true, turnId: "live-tools" },
+    ]);
+  });
+
+  it("projectConversationTurns keeps a failure reason for outputOmitted failed tools", () => {
+    const turns = [
+      {
+        turnId: "live-fail",
+        turnSeq: 1,
+        status: "completed" as const,
+        startedAt: "t0",
+        completedAt: "t2",
+        user: user("run tools"),
+        taskDecomposition: null,
+        report: null,
+        events: [
+          {
+            seq: 1,
+            eventType: "tool_start",
+            payload: { type: "tool_start", id: "f1", name: "read_file", args: { path: "missing.yml" } },
+            at: "t0",
+          },
+          {
+            seq: 2,
+            eventType: "tool_end",
+            payload: { type: "tool_end", id: "f1", name: "read_file", ok: false, outputOmitted: true },
+            at: "t1",
+          },
+          {
+            seq: 3,
+            eventType: "tool_end",
+            payload: { type: "tool_end", id: "f2", name: "bash", ok: false, output: "Error: boom" },
+            at: "t2",
+          },
+        ],
+        final: { error: "", aborted: false },
+      },
+    ];
+    expect(projectConversationTurns(turns)).toEqual([
+      { ...user("run tools"), turnId: "live-fail" },
+      { role: "tool", id: "f1", toolName: "read_file", toolArgs: { path: "missing.yml" }, content: "Error: tool failed", ok: false, turnId: "live-fail" },
+      { role: "tool", id: "f2", toolName: "bash", content: "Error: boom", ok: false, turnId: "live-fail" },
     ]);
   });
 
@@ -451,7 +492,7 @@ describe("conversation store", () => {
     const page = await loadRecentTurns(r, "s", 10);
     expect(projectConversationTurns(page.turns)).toEqual([
       { ...user("hello"), turnId: turn.turnId },
-      { role: "tool", id: "t1", toolName: "bash", toolArgs: {}, content: "ok", turnId: turn.turnId },
+      { role: "tool", id: "t1", toolName: "bash", toolArgs: {}, content: "ok", ok: true, turnId: turn.turnId },
       { ...assistant("done"), turnId: turn.turnId },
     ]);
   });
@@ -597,7 +638,7 @@ describe("conversation store", () => {
 
     expect(projectConversationTurns([loaded!])).toEqual([
       { ...user("run"), turnId: turn.turnId },
-      { role: "tool", id: "c9", toolName: "bash", content: payload?.output, turnId: turn.turnId },
+      { role: "tool", id: "c9", toolName: "bash", content: payload?.output, ok: true, turnId: turn.turnId },
       { ...assistant("done"), turnId: turn.turnId },
     ]);
   });

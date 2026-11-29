@@ -14,7 +14,7 @@ import {
   taskRunTotalDurationMs,
 } from "../../task-run.ts";
 import { allPlanTasksCompleted, taskProgress, type TaskItem } from "../../plans.ts";
-import { failureReasonExcerpt, formatFinalTaskReports } from "./task-reports.ts";
+import { formatFinalTaskReports } from "./task-reports.ts";
 import type { ReactDecisionSummary } from "./types.ts";
 import type {
   FinalizeSuccessInput,
@@ -76,7 +76,7 @@ function withRunState(ctx: ReActLoopContext, result: Omit<ReActReturn, "taskRunS
   // 如果自动修复耗尽，在最终报告末尾追加失败提示（不中断流程）。
   let out = { ...result, taskRunState: ctx.taskRunState, decisionSummaries: ctx.decisionSummaries };
   if (ctx.autoFixFailureSummary && out.lastAssistant) {
-    out = { ...out, lastAssistant: `${out.lastAssistant}\n\n> ⚠️ ${ctx.autoFixFailureSummary}` };
+    out = { ...out, lastAssistant: `${out.lastAssistant}\n\n⚠️ ${ctx.autoFixFailureSummary}` };
   }
   // turn 的 git 快照锚点：ctx 优先（loop 内建立），调用方传入的次之。
   if (ctx.turnSnapshot) {
@@ -153,35 +153,21 @@ export function finalizeTerminal(
 
 /**
  * 清单存在失败或未执行任务时的非错误警告汇总（仅进正文，不置 blocked/failed）。
- * 失败任务已放行后继并继续执行，这里只如实汇报进度与失败明细。
+ * 失败任务已放行后继并继续执行，这里只如实给出一句极简进度提示。
  */
 export function planWarningSummary(ctx: ReActLoopContext): string | undefined {
   if (!ctx.taskDriven || ctx.opts.singleSpecTask) return undefined;
   // 已落盘但验证未通过的任务记为 completed，仍需在此提示待修复。
   const pendingFix = ctx.taskReports.filter((report) => report.verificationWarning);
   if (allPlanTasksCompleted(ctx.tasks) && pendingFix.length === 0) return undefined;
-  const { done, total } = taskProgress(ctx.tasks);
   const failedTasks = ctx.tasks.filter((task) => task.status === "failed");
-  // 失败任务附简短原因（报告首个失败片段），避免汇总只报 id 无从排查。
-  const failed = failedTasks
-    .filter((task) => task.failureKind !== "verification")
-    .map((task) => {
-      const excerpt = task.result?.trim() ? failureReasonExcerpt(task.result) : "";
-      return excerpt ? `${task.id}（${excerpt}）` : task.id;
-    });
-  const verificationFailed = failedTasks.filter((task) => task.failureKind === "verification").map((task) => task.id);
   const remaining = ctx.tasks.filter((task) => task.status !== "completed" && task.status !== "skipped" && task.status !== "failed");
-  const fixIds = [...new Set(pendingFix.map((report) => report.taskId))];
-  const headline = failed.length || verificationFailed.length || remaining.length
-    ? `⚠️ 任务清单执行完毕（完成 ${done}/${total}），存在失败或未执行项，明细如下：`
-    : `⚠️ 任务清单执行完毕（完成 ${done}/${total}），改动已落盘但验证未通过，需修复：`;
-  return [
-    headline,
-    failed.length ? `失败（已继续执行后继）：${failed.join("、")}` : "",
-    verificationFailed.length ? `验证未通过（已放行后继）：${verificationFailed.join("、")}` : "",
-    fixIds.length ? `已落盘待修复（不判失败）：${fixIds.join("、")}` : "",
-    remaining.length ? `未执行：${remaining.map((task) => task.id).join("、")}` : "",
-  ].filter(Boolean).join("；");
+  const parts: string[] = [];
+  if (failedTasks.length) parts.push(`失败 ${failedTasks.length}`);
+  if (pendingFix.length) parts.push(`待修复 ${pendingFix.length}`);
+  if (remaining.length) parts.push(`未执行 ${remaining.length}`);
+  // 一句极短提示：不带完成计数与任务 id 清单，失败明细由逐任务报告给出。
+  return `⚠️ 任务清单未全部完成${parts.length ? `：${parts.join("、")}` : ""}。`;
 }
 
 /** 没有下一项可以执行时收尾：失败/未执行项以警告汇总进正文，不再作为错误中断。 */
@@ -189,9 +175,11 @@ export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActRe
   await persistTaskUpdate(ctx, null);
   const { done, total } = taskProgress(ctx.tasks);
   const finalReport = formatFinalTaskReports(ctx.taskReports);
-  if (finalReport.trim()) {
-    ctx.history.push({ role: "assistant", content: finalReport });
-    ctx.opts.onEvent?.({ type: "assistant_delta", text: finalReport });
+  const warning = planWarningSummary(ctx);
+  const lastAssistant = [finalReport.trim(), warning].filter(Boolean).join("\n\n");
+  if (lastAssistant) {
+    ctx.history.push({ role: "assistant", content: lastAssistant });
+    ctx.opts.onEvent?.({ type: "assistant_delta", text: lastAssistant });
   }
   writeEventLog({
     category: "react_loop",
@@ -199,7 +187,7 @@ export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActRe
     details: { stageId: ctx.stageId, done, total },
   });
   const result = {
-    lastAssistant: finalReport,
+    lastAssistant,
     aborted: false,
     correctionCount: ctx.correctionCount,
     documentWorkflow: ctx.documentWorkflowUpdate,

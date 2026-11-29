@@ -22,7 +22,11 @@ import {
   EXPLORE_SUBAGENT_ALLOWED_TOOLS,
   EXPLORE_SUBAGENT_TYPE,
 } from "./explore-subagent.ts";
-import { queryIndexNavigation, renderNavigationBlock } from "../index-navigation.ts";
+import {
+  type NavigationFileHit,
+  queryIndexNavigation,
+  renderNavigationBlock,
+} from "../index-navigation.ts";
 import { isRedactionEnabled, redactPromptSecrets } from "../redact.ts";
 
 export interface DispatchSubagentRequest {
@@ -32,6 +36,11 @@ export interface DispatchSubagentRequest {
   task: string;
   /** 任务分解阶段提取的背景证据；仅注入提示词，不作为子代理指令。 */
   relevantHistory?: string;
+  /**
+   * 任务分解阶段已确认的文件/行段锚点（由 loop.ts 从当前任务
+   * executionGuidance 自动提取）；渲染为提示词独立小节，空时省略。
+   */
+  confirmedAnchors?: string[];
   /**
    * 续接：由父循环（loop.ts 的 dispatchSubagent 闭包）解析 continueAgentId 后
    * 注入的既有子代理消息转录。携带时跳过系统提示/导航块构建与历史注入，
@@ -119,6 +128,80 @@ const SUBAGENT_TOOL_ID_PREFIX = "subagent-tool";
  */
 let subagentStageSeq = 0;
 
+/** brief 中已点名的 workspace 相对文件锚点（含可选 :line / #Lx-Ly 后缀）。 */
+const TASK_FILE_ANCHOR_RE =
+  /(?:^|[\s`"'(\[])((?:[\w.-]+[/\\])+[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9})(?=[:#L\d\s`"')\].,;，。；]|$)/g;
+
+/**
+ * brief 是否已点名具体文件锚点：已点名时子代理应直达具名文件，
+ * 冷启动索引导航块只会引入无关起点，整体跳过。
+ */
+export function taskNamesFileAnchors(task: string): boolean {
+  TASK_FILE_ANCHOR_RE.lastIndex = 0;
+  return TASK_FILE_ANCHOR_RE.test(task);
+}
+
+/** 自动转发锚点上限：过多锚点会稀释 brief 的核心问题。 */
+const MAX_CONFIRMED_ANCHORS = 12;
+
+/**
+ * 从任务分解的 executionGuidance/title 提取已确认锚点：workspace 相对
+ * 文件路径（含 :line / :x-y / #Lx-Ly 后缀），并携带紧随其后的符号名。
+ * 与 brief 中已出现的锚点去重；去重、限量（≤ MAX_CONFIRMED_ANCHORS）。
+ */
+export function extractConfirmedAnchors(text: string, brief = ""): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re =
+    /(?:^|[\s`"'(\[])((?:[\w.-]+[/\\])+[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9}(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s`"')\].,;:，。；])/g;
+  for (const m of text.matchAll(re)) {
+    const anchor = m[1]!.replace(/\\/g, "/");
+    const path = anchor.split(/[:#]/)[0]!;
+    if (seen.has(path) || brief.includes(anchor) || brief.includes(path)) continue;
+    seen.add(path);
+    const rest = text.slice((m.index ?? 0) + m[0]!.length);
+    const symbol = rest.match(/^[\s`]*(?:的\s*)?([A-Za-z_$][A-Za-z0-9_$]{2,})\b/)?.[1];
+    out.push(symbol ? `${anchor} (${symbol})` : anchor);
+    if (out.length >= MAX_CONFIRMED_ANCHORS) break;
+  }
+  return out;
+}
+
+/** 冷启动导航块最多保留的文件数（top 3，避免无关命中淹没 brief）。 */
+const NAV_MAX_FILES = 3;
+
+/** 路径/符号 → 小写词元集合（按分隔符与驼峰切分），用于与 task 文本做重叠过滤。 */
+function navTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const part of text.split(/[^A-Za-z0-9]+/)) {
+    if (!part) continue;
+    for (const piece of part.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(" ")) {
+      const token = piece.toLowerCase();
+      if (token.length >= 3 && !/^\d+$/.test(token)) out.add(token);
+    }
+  }
+  return out;
+}
+
+/**
+ * 冷启动导航命中的相关性过滤：命中路径或符号词元与 task 文本至少
+ * 重叠一个词元才保留，最多 NAV_MAX_FILES 个文件；全部无关时返回空
+ * 数组（调用方跳过注入，不输出空标题）。
+ */
+export function filterNavigationHitsForTask(
+  task: string,
+  hits: NavigationFileHit[] | undefined,
+): NavigationFileHit[] {
+  if (!hits?.length) return [];
+  const taskTokens = navTokens(task);
+  if (taskTokens.size === 0) return [];
+  const relevant = hits.filter((hit) => {
+    const candidates = [hit.path, ...hit.symbols.map((s) => s.name)];
+    return candidates.some((text) => [...navTokens(text)].some((t) => taskTokens.has(t)));
+  });
+  return relevant.slice(0, NAV_MAX_FILES);
+}
+
 /**
  * 运行一个 Explore 子智能体并返回它的最终结论文本与消息转录。
  * 通过依赖注入 runAgentLoop，避免 subagent → loop 的静态导入环。
@@ -151,16 +234,20 @@ export async function runExploreSubagent(
   // 续接（initialMessages）：跳过系统提示与导航块构建——转录头部已含系统提示，
   // 续接的追问不重复冷启动检索；userMessage 由 loop 追加到转录末尾。
   const isContinuation = Boolean(request.initialMessages);
-  const navBlock = isContinuation ? "" : await queryIndexNavigation(deps.index, request.task).then((navHits) =>
-    navHits?.length
-      ? "\n\n" + renderNavigationBlock(
-          "Starting points from the index — go straight to the named file and range",
-          navHits,
-        )
-      : "");
+  // 冷启动导航块两道闸门：brief 已点名文件锚点 → 跳过索引查询；
+  // 否则对命中做 task 词元重叠过滤（top 3），全部无关时不注入。
+  const navHits = isContinuation || taskNamesFileAnchors(request.task)
+    ? []
+    : filterNavigationHitsForTask(request.task, await queryIndexNavigation(deps.index, request.task));
+  const navBlock = navHits.length
+    ? "\n\n" + renderNavigationBlock(
+        "Starting points from the index — go straight to the named file and range",
+        navHits,
+      )
+    : "";
 
   const userMessage = request.task;
-  const basePrompt = buildExploreSubagentPrompt(env, request.relevantHistory);
+  const basePrompt = buildExploreSubagentPrompt(env, request.relevantHistory, request.confirmedAnchors);
   const systemPromptOverride = isContinuation ? undefined : basePrompt + navBlock;
   const redact = (text: string) => isRedactionEnabled(deps.workflow)
     ? redactPromptSecrets(text, deps.workflow.secrets?.patterns)

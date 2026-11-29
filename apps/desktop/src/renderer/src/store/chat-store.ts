@@ -269,10 +269,19 @@ export function pushToolFn(events: LiveEvent[], tool: PendingTool): LiveEvent[] 
   return [...events, { kind: "tool", tool }];
 }
 
+function mergeTool(tool: PendingTool, patch: Partial<PendingTool>): PendingTool {
+  const updated = { ...tool, ...patch };
+  // 后到的空失败事件不能抹掉已经收到的真实详情。
+  if (updated.status === "error" && !updated.output?.trim() && tool.output?.trim()) {
+    updated.output = tool.output;
+  }
+  return updated;
+}
+
 export function updateToolFn(events: LiveEvent[], id: string, patch: Partial<PendingTool>): LiveEvent[] {
   return events.map((e) =>
     e.kind === "tool" && e.tool.id === id
-      ? { ...e, tool: { ...e.tool, ...patch } }
+      ? { ...e, tool: mergeTool(e.tool, patch) }
       : e,
   );
 }
@@ -325,7 +334,7 @@ export function updateSubagentToolFn(
 ): LiveEvent[] {
   return mapSubagentGroup(events, groupId, (group) => {
     const tools = group.tools.map((tool) =>
-      tool.id === toolId ? { ...tool, ...patch } : tool,
+      tool.id === toolId ? mergeTool(tool, patch) : tool,
     );
     // 不因单个工具失败把整组标 error：工具失败后 LLM 下一步会自行修正再调，
     // 组的终态改由 stage_done（节点成败）决定。
@@ -379,33 +388,12 @@ function sealAllStreamingFn(events: LiveEvent[]): LiveEvent[] {
 
 const MAX_LIVE_EVENTS = 120;
 const MAX_LIVE_TEXT = 64 * 1024;
-const MAX_TOOL_OUTPUT = 32 * 1024;
 
 function boundLiveEvent(event: LiveEvent): LiveEvent {
   if (event.kind === "thinking" || event.kind === "text") {
     return event.text.length > MAX_LIVE_TEXT
       ? { ...event, text: event.text.slice(-MAX_LIVE_TEXT) }
       : event;
-  }
-  if (event.kind === "tool" && event.tool.output && event.tool.output.length > MAX_TOOL_OUTPUT) {
-    return { ...event, tool: { ...event.tool, output: event.tool.output.slice(-MAX_TOOL_OUTPUT) } };
-  }
-  if (event.kind === "subagent") {
-    const bounded = event.group.tools.some(
-      (tool) => tool.output && tool.output.length > MAX_TOOL_OUTPUT,
-    );
-    if (!bounded) return event;
-    return {
-      ...event,
-      group: {
-        ...event.group,
-        tools: event.group.tools.map((tool) =>
-          tool.output && tool.output.length > MAX_TOOL_OUTPUT
-            ? { ...tool, output: tool.output.slice(-MAX_TOOL_OUTPUT) }
-            : tool,
-        ),
-      },
-    };
   }
   return event;
 }

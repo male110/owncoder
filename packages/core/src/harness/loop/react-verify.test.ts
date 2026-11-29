@@ -39,16 +39,14 @@ describe("runVerifyReport", () => {
   it("默认提示词要求 Markdown 结构报告", () => {
     expect(DEFAULT_VERIFY_PROMPT).toMatch(/Markdown/);
     expect(DEFAULT_VERIFY_PROMPT).toContain("## Verdict");
-    expect(DEFAULT_VERIFY_PROMPT).toContain("## Evidence");
     expect(DEFAULT_VERIFY_PROMPT).toContain("## Gaps");
+    expect(DEFAULT_VERIFY_PROMPT).not.toContain("## Evidence");
   });
 
   it("默认节点返回 Markdown 报告并原样透传", async () => {
     const report = [
       "## Verdict",
       "**Verified**",
-      "## Evidence",
-      "- `src/a.ts` 已修改并通过测试",
       "## Gaps",
       "None",
     ].join("\n");

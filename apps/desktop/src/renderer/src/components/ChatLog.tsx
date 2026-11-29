@@ -153,6 +153,12 @@ export function ChatLog({
           onDiscardInflight={onDiscardInflight}
         />
       );
+    if (b.kind === "decompose" && b.turn.taskDecomposition)
+      return (
+        <div className="chat-log-decomposition">
+          <DecomposeCard decomposition={b.turn.taskDecomposition} planTasks={planTasks} />
+        </div>
+      );
     if (b.kind === "process") return <ProcessSteps items={b.items} />;
     if (b.kind === "assistant") {
       return (
@@ -169,7 +175,7 @@ export function ChatLog({
       );
     }
     return null;
-  }, [sessionId, workspaceRoot, lastAssistantIdx, sending, stopping, liveEvents.length, onRegenerate, onDeleteTurn, onDiscardInflight, onOpenFile]);
+  }, [sessionId, workspaceRoot, lastAssistantIdx, sending, stopping, liveEvents.length, planTasks, onRegenerate, onDeleteTurn, onDiscardInflight, onOpenFile]);
 
   // 初始贴底 effect 的稳定触发信号：只关心「从空到有内容」的翻转，
   // 不把 liveEvents.length / sending 这类流式高频值放进 deps，
@@ -378,9 +384,16 @@ export function ChatLog({
   const liveStatusText = deriveLiveStatus(sending, liveStatus, liveEvents);
   // 本轮的分解结果卡片必须渲染在本轮回复之前：
   // LiveEventStream 会跳过 decompose 事件，由这里负责出块。
+  // 历史区已渲染该轮分解（turn.taskDecomposition）时不再重复出卡。
+  const historyHasDecomposition = useMemo(
+    () => turns.some((turn) => turn.taskDecomposition),
+    [turns],
+  );
   const decompositionCards = useMemo(
-    () => liveEvents.filter((e): e is Extract<LiveEvent, { kind: "decompose" }> => e.kind === "decompose"),
-    [liveEvents],
+    () => historyHasDecomposition
+      ? []
+      : liveEvents.filter((e): e is Extract<LiveEvent, { kind: "decompose" }> => e.kind === "decompose"),
+    [liveEvents, historyHasDecomposition],
   );
   const nonDecomposeLiveEvents = useMemo(
     () => liveEvents.filter((e) => e.kind !== "decompose"),

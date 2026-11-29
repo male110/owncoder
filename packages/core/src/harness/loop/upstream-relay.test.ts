@@ -19,7 +19,7 @@ function makeCtx(reports: TaskReport[]): ReActLoopContext {
 }
 
 function report(taskId: string, text: string, status: TaskReport["status"] = "completed"): TaskReport {
-  return { taskId, executionGuidance: "guidance", status, report: text };
+  return { taskId, executionGuidance: `guidance-${taskId}`, status, report: text };
 }
 
 const longReport = (id: string) => report(id, `Task ${id} done. `.repeat(120));
@@ -43,7 +43,8 @@ describe("buildUpstreamRelay", () => {
       dependsOn: ["t1", "t2"],
     } as never);
     expect(chatCompletionStream).not.toHaveBeenCalled();
-    expect(relay).toContain("Upstream task t1");
+    expect(relay).toContain("Upstream task: guidance-t1");
+    expect(relay).not.toContain("Upstream task t1");
     expect(relay).toContain("short report two");
   });
 
@@ -72,7 +73,8 @@ describe("buildUpstreamRelay", () => {
       executionGuidance: "g",
       dependsOn: ["t1"],
     } as never);
-    expect(relay).toContain("Upstream task t1");
+    expect(relay).toContain("Upstream task: guidance-t1");
+    expect(relay).not.toContain("Upstream task t1");
   });
 
   it("falls back when the LLM returns empty content", async () => {
@@ -85,6 +87,7 @@ describe("buildUpstreamRelay", () => {
       executionGuidance: "g",
       dependsOn: ["t1"],
     } as never);
-    expect(relay).toContain("Upstream task t1");
+    expect(relay).toContain("Upstream task: guidance-t1");
+    expect(relay).not.toContain("Upstream task t1");
   });
 });

@@ -356,7 +356,7 @@ test("run_script code 参数描述保留载荷纪律与单次调用禁令", () =
   }
 });
 
-test("executeTool exposes grep and glob as controlled workspace searches", async () => {
+test("主分发搜索不按忽略规则过滤，非法路径参数返回原因", async () => {
   await withWorkspace(async root => {
     await writeFile(join(root, ".gitignore"), "ignored.java\n");
     await writeFile(join(root, "TaskStudentPaperMarketEntity.java"), "class TaskStudentPaperMarketEntity {}\n");
@@ -382,7 +382,7 @@ test("executeTool exposes grep and glob as controlled workspace searches", async
     });
     assert.equal(grep.ok, true, grep.output);
     assert.match(grep.output, /TaskStudentPaperMarketEntity\.java/);
-    assert.doesNotMatch(grep.output, /ignored\.java/);
+    assert.match(grep.output, /ignored\.java/);
 
     const blankPath = await executeTool(ctx, {
       id: "glob-blank-path-test",
@@ -390,8 +390,8 @@ test("executeTool exposes grep and glob as controlled workspace searches", async
       arguments: { pattern: "**/*TaskStudentPaperMarketEntity.java", file_path: "   " },
       rawArguments: "{}",
     });
-    assert.equal(blankPath.ok, true, blankPath.output);
-    assert.match(blankPath.output, /TaskStudentPaperMarketEntity\.java/);
+    assert.equal(blankPath.ok, false);
+    assert.match(blankPath.output, /glob 参数错误.*file_path.*非空字符串/);
   });
 });
 

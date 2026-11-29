@@ -62,13 +62,13 @@ Put all history information relevant to the current task into \`relevantHistory\
     {
       "id": "t1",
       "title": "Make the Explore forced report always include a Gaps section",
-      "executionGuidance": "Update the Explore forced-report fallback in react-forced-report.ts so the limit-exit report always ends with an explicit Gaps section. Confirmed anchors: packages/core/src/harness/loop/react-forced-report.ts, the FORCED_REPORT_INSTRUCTION builder near the top of the file whose output format is the headings Searched, Findings, and Gaps, and the failure branch in forcedFinalReportWithStatus that returns the existing text or a placeholder hint; the caller packages/core/src/harness/subagent/run-subagent.ts prefixes a blocked result with the Explore partial-result marker. Read those ranges in one pass, then change only the fallback branch so an empty report still produces the placeholder hint, an aborted run keeps its existing early return, and the Searched/Findings/Gaps wording stays intact. Verify with the react-forced-report tests under packages/core/src/harness/loop/ plus the project's type check, and report the changed file, the symbols you touched, the line ranges you read as evidence, and the verification commands with their results.",
+      "executionGuidance": "Update the Explore forced-report fallback in react-forced-report.ts so the limit-exit report always ends with an explicit Gaps section. Confirmed anchors: packages/core/src/harness/loop/react-forced-report.ts, the FORCED_REPORT_INSTRUCTION builder near the top of the file whose output format is the headings Searched, Findings, and Gaps, and the failure branch in forcedFinalReportWithStatus that returns the existing text or a placeholder hint. Read those ranges in one pass, then change only the fallback branch so an empty report still produces the placeholder hint, an aborted run keeps its existing early return, and the Searched/Findings/Gaps wording stays intact. Verify with the react-forced-report tests under packages/core/src/harness/loop/ plus the project's type check. Report only whether the task is done, in one or two sentences.",
       "dependsOn": [],
       "cognitiveOnly": false,
       "kind": "implementation"
     }
   ],
-  "relevantHistory": "Confirmed in the previous round: the forced-report format at packages/core/src/harness/loop/react-forced-report.ts is Searched/Findings/Gaps; the failure branch returns existing text or a placeholder hint. packages/core/src/harness/subagent/run-subagent.ts adds the Explore partial-result marker for blocked results."
+  "relevantHistory": "Confirmed in the previous round: the forced-report format at packages/core/src/harness/loop/react-forced-report.ts is Searched/Findings/Gaps; the failure branch returns existing text or a placeholder hint."
 }
 \`\`\`
 

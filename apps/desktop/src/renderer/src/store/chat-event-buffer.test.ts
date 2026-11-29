@@ -111,6 +111,41 @@ describe("chat-event-buffer", () => {
     );
   });
 
+  it("flushes pending deltas before a tool event so arrival order matches emission order", () => {
+    const { buffer, sendBatch, sendSingle } = createFixture();
+
+    buffer.emitChatEvent("s1", { type: "assistant_delta", text: "final report" });
+    buffer.emitChatEvent("s1", { type: "tool_start", id: "t1", name: "read_file", args: { file_path: "a.ts" } });
+    buffer.emitChatEvent("s1", { type: "tool_end", id: "t1", name: "read_file", ok: true, output: "x" });
+
+    // 非缓冲事件先冲掉同会话已缓冲的 delta：batch 必须早于两次 single。
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+    expect(sendBatch.mock.calls[0]?.[0]).toBe("s1");
+    expect(sendBatch.mock.calls[0]?.[1]).toEqual([
+      { type: "assistant_delta", text: "final report", sessionId: "s1" },
+    ]);
+    expect(sendSingle).toHaveBeenCalledTimes(2);
+    expect(sendSingle.mock.calls[0]?.[1]).toMatchObject({ type: "tool_start", id: "t1" });
+    expect(sendSingle.mock.calls[1]?.[1]).toMatchObject({ type: "tool_end", id: "t1" });
+  });
+
+  it("does not flush another session buffer when emitting a non-buffered event", () => {
+    const { buffer, sendBatch, sendSingle } = createFixture();
+
+    buffer.emitChatEvent("a", { type: "assistant_delta", text: "a1" });
+    buffer.emitChatEvent("b", { type: "thinking_delta", text: "b1" });
+    buffer.emitChatEvent("b", { type: "tool_start", id: "t1", name: "bash", args: { command: "ls" } });
+
+    // 只有 b 的缓冲被冲出，a 的 delta 仍在缓冲里等待自己的定时器。
+    expect(sendBatch).toHaveBeenCalledTimes(1);
+    expect(sendBatch.mock.calls[0]?.[0]).toBe("b");
+    expect(sendBatch.mock.calls[0]?.[1]).toEqual([
+      { type: "thinking_delta", text: "b1", sessionId: "b" },
+    ]);
+    expect(sendSingle).toHaveBeenCalledTimes(1);
+    expect(sendSingle.mock.calls[0]?.[0]).toBe("b");
+  });
+
   it("flushes pending then sends task_run_state immediately", () => {
     const { buffer, sendBatch, sendSingle } = createFixture();
 

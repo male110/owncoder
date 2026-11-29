@@ -9,7 +9,6 @@ import type { DocumentMetadata, DocumentWorkflowState, DocumentType } from "./ty
 const PHASE_OF_TOOL: Record<string, DocumentType> = {
   save_spec: "spec",
   save_design: "design",
-  save_tasks: "tasks",
 };
 
 export function specPhaseOfTool(toolName: string): DocumentType | undefined {
@@ -22,7 +21,7 @@ export function documentIntentContext(state: DocumentWorkflowState): string {
     state.stage === "awaiting_spec_confirmation"
       ? "Requirements review: use the conversation context to decide whether to revise the requirements or draft the technical design."
       : state.stage === "awaiting_design_confirmation"
-        ? "Design review: use the conversation context to decide whether to revise the design or draft tasks.md."
+        ? "Design review: use the conversation context to decide whether to revise the design or finalize it."
         : state.stage === "awaiting_tasks_confirmation"
           ? "Task list ready for review: start one task with 执行 or run the list with 全部执行 in its preview."
           : "The Spec document workflow is complete.";
@@ -36,8 +35,9 @@ export function documentIntentContext(state: DocumentWorkflowState): string {
 }
 
 /**
- * Build the workflow state update for a save_spec / save_design / save_tasks
- * tool call, preserving previous documents and recording the one just saved.
+ * Build the workflow state update for a save_spec / save_design tool call,
+ * preserving previous documents and recording the one just saved.
+ * The tasks phase mapping is kept for legacy persisted states.
  */
 export function buildSpecWorkflowUpdate(
   document: { feature: string; path: string; phase: DocumentType },

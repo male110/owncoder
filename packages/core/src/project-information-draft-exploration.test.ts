@@ -1,0 +1,126 @@
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { createDraftExplorationSession } from "./project-information-draft-exploration.ts";
+
+let workspaceRoot: string;
+let session: ReturnType<typeof createDraftExplorationSession>;
+
+beforeEach(async () => {
+  workspaceRoot = await mkdtemp(join(tmpdir(), "owncoder-draft-exploration-"));
+  session = createDraftExplorationSession({ workspaceRoot, scrub: (text) => text });
+});
+
+afterEach(async () => {
+  await rm(workspaceRoot, { recursive: true, force: true });
+});
+
+const listDirectory = (path: string) => session.execute("list_dir", JSON.stringify({ path }));
+
+it("可在未列父目录前直接列出深层目录，并可重复列出根目录", async () => {
+  await mkdir(join(workspaceRoot, "apps", "web", "src"), { recursive: true });
+  await writeFile(join(workspaceRoot, "apps", "web", "src", "main.ts"), "export {};\n");
+
+  const deep = await listDirectory("apps/web/src");
+  expect(deep.ok).toBe(true);
+  expect(deep.output).toContain("main.ts");
+  expect(session.rootListed).toBe(false);
+  expect(session.getEvidence()?.workspace.directory).toBe("apps/web/src");
+
+  const firstRoot = await listDirectory(".");
+  const secondRoot = await listDirectory(".");
+  expect(firstRoot.ok).toBe(true);
+  expect(secondRoot.ok).toBe(true);
+  expect(session.rootListed).toBe(true);
+  expect(session.getEvidence()?.workspace.facts).toEqual(["apps/"]);
+});
+
+it("不存在的路径和文件路径仍不能作为目录列出", async () => {
+  await writeFile(join(workspaceRoot, "README.md"), "project\n");
+
+  const missing = await listDirectory("missing");
+  const file = await listDirectory("README.md");
+
+  expect(missing.ok).toBe(false);
+  expect(file.ok).toBe(false);
+});
+
+it("拒绝越界路径和非法参数", async () => {
+  const outside = await listDirectory("../outside");
+  const invalid = await session.execute("list_dir", JSON.stringify({ path: 42 }));
+
+  expect(outside.ok).toBe(false);
+  expect(invalid.ok).toBe(false);
+});
+
+it("目录完整返回，不受旧条目数与字节预算限制", async () => {
+  const longName = (index: number) => `${String(index).padStart(2, "0")}-${"a".repeat(180)}.txt`;
+  await Promise.all(Array.from({ length: 64 }, (_, index) =>
+    writeFile(join(workspaceRoot, longName(index)), "x"),
+  ));
+
+  const result = await listDirectory(".");
+
+  expect(result.ok).toBe(true);
+  expect(result.output).not.toContain("[结果已截断]");
+  expect(result.output.split("\n")).toHaveLength(64);
+  expect(Buffer.byteLength(result.output)).toBeGreaterThan(8 * 1024);
+});
+
+const callTool = (name: string, args: Record<string, unknown>) => session.execute(name, JSON.stringify(args));
+
+it("未经列目录可直接读大文件，保留行号并支持参数别名", async () => {
+  const content = "x".repeat(700_000);
+  await writeFile(join(workspaceRoot, "large.txt"), `${content}\nsecond\n`);
+  const full = await callTool("read_file", { file_path: "large.txt" });
+  expect(full.ok).toBe(true);
+  expect(full.output).toContain(`1|${content}`);
+  expect(full.output).toContain("2|second");
+  const part = await callTool("read_file", { dir_path: "large.txt", startLine: 2, maxResults: 1 });
+  expect(part.ok).toBe(true);
+  expect(part.output.trim()).toBe("2|second");
+});
+
+it("只提供 list_dir 与 read_file，glob/grep 被当作未知工具拒绝", async () => {
+  expect(session.tools.map((tool) => tool.function.name)).toEqual(["list_dir", "read_file"]);
+  for (const name of ["glob", "grep"]) {
+    const result = await callTool(name, { pattern: "*" });
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain(`未知工具 ${name}`);
+  }
+});
+
+it("未知工具、缺参、非法数量和路径不存在均返回具体错误", async () => {
+  for (const [name, args, expected] of [
+    ["unknown_tool", {}, "可用工具："],
+    ["list_dir", { file_path: "missing" }, "ENOENT"],
+    ["read_file", { file_path: "missing" }, "ENOENT"],
+    ["read_file", { file_path: "missing", limit: -1 }, "非负安全整数"],
+  ] as const) {
+    const result = await callTool(name, args);
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain(expected);
+    expect(result.output).toContain(name);
+  }
+});
+
+it("读取和列目录拒绝词法越界与链接越界，并给出真实原因", async () => {
+  const outside = await mkdtemp(join(tmpdir(), "owncoder-draft-outside-"));
+  try {
+    await writeFile(join(outside, "secret.txt"), "secret needle");
+    await symlink(outside, join(workspaceRoot, "external"), process.platform === "win32" ? "junction" : "dir");
+    for (const name of ["read_file", "list_dir"]) {
+      const path = name === "read_file" ? join(outside, "secret.txt") : outside;
+      const result = await callTool(name, { file_path: path });
+      expect(result.ok).toBe(false);
+      expect(result.output).toContain("路径超出工作区");
+    }
+    const linked = await callTool("read_file", { file_path: "external/secret.txt" });
+    expect(linked.ok).toBe(false);
+    expect(linked.output).toContain("路径超出工作区");
+    expect(linked.output).not.toContain("secret needle");
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+});

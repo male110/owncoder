@@ -279,6 +279,8 @@ export interface ChatTurn {
   toolName?: string;
   /** 工具调用参数，用于历史执行过程回放。 */
   toolArgs?: Record<string, unknown>;
+  /** 工具执行结果标记（仅 tool 行）；false 表示失败，供历史回放判定失败并展示原因。 */
+  ok?: boolean;
   
   /**
    * 结构化消息部件（阶段三架构）
@@ -290,7 +292,13 @@ export interface ChatTurn {
    * 消息元数据（阶段三架构）
    */
   metadata?: MessageMetadata;
-  
+
+  /**
+   * 本轮任务分解快照（仅挂在该轮最终 assistant 行上）。
+   * UI 据此把分解卡片渲染在用户输入之后、本轮报告之前；重开会话/分页回放同样携带。
+   */
+  taskDecomposition?: TaskDecompositionDto;
+
   // 压缩元数据（已弃用，保留向后兼容）
   /** @deprecated 使用 metadata.isCompressed */
   isCompressed?: boolean;
@@ -324,7 +332,7 @@ export interface DocumentMetadata {
   basedOn?: string[];
 }
 
-/** Persisted state for the staged spec → design → tasks approval workflow. */
+/** Persisted state for the staged spec → design approval workflow (tasks stage kept for legacy states). */
 export interface DocumentWorkflowState {
   sessionId?: string;
   stage:
@@ -383,7 +391,7 @@ export interface AgentLoopOpts {
     report: TraceReport,
     index?: IndexClient,
   ) => Promise<string[]>;
-  /** Spec feature carried into the loop so save_spec/save_design/save_tasks can track it. */
+  /** Spec feature carried into the loop so save_spec/save_design can track it. */
   currentFeature?: string;
   /** Scoped guidance for a classified Spec review follow-up. */
   specReviewGuidance?: string;
@@ -597,7 +605,6 @@ export interface ReActLoopArgs {
   /** Loop termination thresholds (T6); defaults from react.ts module consts. */
   maxRepeatToolCalls?: number;
   maxTotalToolCalls?: number;
-  maxSameFileReads?: number;
   maxConsecutiveReadonlyIters?: number;
   maxEmptyResponses?: number;
   /** Max distinct pages (different offsets) per file before stuck detection fires. */

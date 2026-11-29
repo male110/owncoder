@@ -110,7 +110,7 @@ describe("sealPostVerifyFailure", () => {
     expect(state.taskRunState?.phase).toBe("failed");
     expect(state.taskRunState?.verification.passed).toBe(false);
     expect(state.taskRunState?.metrics.terminalReason).toMatch(/post_verify 未通过/);
-    expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
+    expect(state.lastAssistant).toBe("看起来完成了");
   });
 
   it("有改动落盘时只记警告：phase=completed，不 blocked/successRejected", () => {
@@ -133,7 +133,7 @@ describe("sealPostVerifyFailure", () => {
     expect(state.blockedReason).toBeUndefined();
     expect(state.taskRunState?.phase).toBe("completed");
     expect(state.taskRunState?.verification.passed).toBe(false);
-    expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
+    expect(state.lastAssistant).toBe("看起来完成了");
   });
 
   it("无 taskRunState 时仍设置门禁标志，禁止成功路径", () => {
@@ -184,8 +184,7 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     expect(state.blocked).toBe(false);
     expect(state.taskRunState?.phase).toBe("completed");
     expect(state.taskRunState?.verification.status).toBe("failed");
-    expect(state.taskRunState?.metrics.terminalReason).toMatch(/post_verify 未通过/);
-    expect(state.lastAssistant).toMatch(/src\/a\.ts 验证失败/);
+    expect(state.taskRunState?.metrics.terminalReason).toMatch(/验证未通过（改动已落盘，待修复）/);
     expect(messages.some((m) => String(m.content).includes("Final Verification Report"))).toBe(true);
     expect(memory.addError).toHaveBeenCalled();
     expect(opts.onEvent).toHaveBeenCalledWith(

@@ -310,6 +310,25 @@ describe("新会话输入到发送载荷", () => {
     expect(ipc.sendChat).not.toHaveBeenCalled();
     expect(useUiStore.getState().drafts).toEqual({});
   });
+
+  it("运行结束与最终报告后仍保留任务分解卡片", async () => {
+    await sync.onNewSession();
+    input().change("执行任务", "insertText");
+    const decomposition = {
+      intent: "整理任务",
+      userConstraints: [],
+      tasks: [{ id: "t1", executionGuidance: "完成整理" }],
+      relevantHistory: "",
+      fallback: false,
+    };
+    useChatStore.getState().pushDecompose(decomposition, "new");
+    await actions.onSend();
+    await vi.runAllTimersAsync();
+    expect(ipc.sendChat).toHaveBeenCalledWith("执行任务", "new", undefined);
+    const live = useChatStore.getState().bySession.new?.liveEvents ?? [];
+    expect(live).toHaveLength(1);
+    expect(live[0]).toMatchObject({ kind: "decompose", decomposition });
+  });
 });
 
 function deferred<T>() {
@@ -568,7 +587,7 @@ describe("spec task orchestration", () => {
     await actions.onExecuteSpecTasks(sid, latest!);
     resumeQueue(sid);
     expect(ipc.sendChat).toHaveBeenCalledExactlyOnceWith(expect.any(String), sid, undefined, ref("first"));
-    expect(useChatStore.getState().bySession[sid]?.queuedMessages).toEqual([{ text: "paused ordinary message" }]);
+    expect(useChatStore.getState().bySession[sid]?.queuedMessages).toMatchObject([{ text: "paused ordinary message" }]);
   });
 
   it.each(["first activation", "switched back to Spec"])("prepares the exact document on %s and refreshes progress before sending", async (reason) => {

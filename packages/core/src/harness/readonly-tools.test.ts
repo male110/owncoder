@@ -26,7 +26,6 @@ describe("READONLY_TOOLS 由工具定义派生", () => {
       "apply_patch",
       "save_spec",
       "save_design",
-      "save_tasks",
       "save_experience",
       "save_memory",
       "update_memory",

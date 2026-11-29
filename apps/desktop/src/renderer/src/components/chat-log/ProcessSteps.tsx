@@ -22,7 +22,8 @@ function ProcessStepsImpl({ items }: { items: ChatTurnDto[] }) {
           {items.map((it, idx) => {
             const key = it.id ?? `p-${idx}`;
             if (it.role === "tool") {
-              const failed = it.content.startsWith("Error:");
+              // 优先用持久化 ok 判定失败；旧数据缺 ok 时回落 Error: 前缀判断
+              const failed = it.ok === false || (it.ok === undefined && it.content.startsWith("Error:"));
               return (
                 <div key={key} className="process-step">
                   <LiveToolCard

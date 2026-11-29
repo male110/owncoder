@@ -16,8 +16,6 @@ export const DEFAULT_VERIFY_PROMPT =
   "Write your report in Markdown with this structure:\n" +
   "## Verdict\n" +
   "One of: **Verified**, **Partially verified**, or **Not verified**.\n" +
-  "## Evidence\n" +
-  "Bullets citing the concrete requirement evidence (files, symbols, commands, checks) that supports the verdict.\n" +
   "## Gaps\n" +
   "Bullets describing anything missing, unverified, or risky; write `None` when there are no gaps.";
 

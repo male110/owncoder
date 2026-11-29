@@ -20,7 +20,6 @@ import {
   toolRepoMap,
   toolSaveExperience,
   toolSaveSpec,
-  toolSaveTasks,
   toolListSpecs,
   toolSaveDesign,
   toolAnalyzeIssue,
@@ -86,15 +85,54 @@ export async function executeTool(ctx: ToolContext, call: ParsedToolCall): Promi
   if (ctx.signal?.aborted) return fail("操作已停止");
 
   const name = call.name;
-  const args = call.arguments;
-  const filePath = args?.file_path ?? args?.path;
+  const receivedKeys = Object.keys(call.arguments).join(", ") || "（无）";
+  const inputFailure = (reason: string): ToolResult => fail(`${name} 参数错误（收到的键：${receivedKeys}）：${reason}`);
+  const args = { ...call.arguments };
+  if (["glob", "grep", "read_file", "list_dir"].includes(name)) {
+    const pathKey = ["file_path", "path", "dir_path", "directory"].find((key) => args[key] !== undefined);
+    const path = pathKey === undefined ? undefined : args[pathKey];
+    if (path !== undefined && (typeof path !== "string" || !path.trim())) {
+      return inputFailure("path/file_path/dir_path/directory 必须是非空字符串。");
+    }
+    args.file_path = path ?? ".";
+    args.pattern = args.pattern ?? args.query ?? (name === "glob" ? args.glob : undefined);
+    if ((name === "glob" || name === "grep") && (typeof args.pattern !== "string" || !args.pattern.trim())) {
+      return inputFailure("缺少非空字符串 pattern（也接受 query；glob 工具还接受 glob）。");
+    }
+    args.limit = args.limit ?? args.max_results ?? args.maxResults ?? args.head_limit ?? args.headLimit;
+    args.max_results = args.head_limit ?? args.headLimit ?? args.max_results ?? args.maxResults ?? args.limit;
+    for (const key of ["offset", "limit", "max_results", "maxResults", "head_limit", "headLimit"] as const) {
+      const value = Object.prototype.hasOwnProperty.call(call.arguments, key) ? call.arguments[key] : args[key];
+      const minimum = key === "offset" && name === "read_file" ? 1 : 0;
+      if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum)) {
+        return inputFailure(`${key} 必须是大于等于 ${minimum} 的安全整数，收到 ${JSON.stringify(value)}。`);
+      }
+    }
+    for (const key of ["before_context", "after_context", "context"] as const) {
+      const value = args[key];
+      if (name === "grep" && value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
+        return inputFailure(`${key} 必须是非负安全整数，收到 ${JSON.stringify(value)}。`);
+      }
+    }
+    const booleanKeys = name === "grep" ? ["ignore_case", "multiline", "show_line_numbers", "only_matching"] : name === "list_dir" ? ["recursive"] : [];
+    for (const key of booleanKeys) {
+      if (args[key] !== undefined && typeof args[key] !== "boolean") return inputFailure(`${key} 必须是布尔值。`);
+    }
+    if (name === "grep") {
+      for (const key of ["glob", "type", "output_mode"] as const) {
+        if (args[key] !== undefined && typeof args[key] !== "string") return inputFailure(`${key} 必须是字符串。`);
+      }
+    }
+    call = { ...call, arguments: args };
+  }
+  const filePath = args?.file_path ?? args?.path ?? args?.dir_path ?? args?.directory;
   if (typeof filePath === "string") {
     const rel = relative(ctx.workspaceRoot, resolve(ctx.workspaceRoot, filePath)).replace(/\\/g, "/");
     if (/^\.owncoder\/(plans|specs)(\/|$)/i.test(rel)) {
       try {
         assertSessionArtifactPath(rel, ctx.sessionId!);
       } catch (error) {
-        return fail(error instanceof Error ? error.message : String(error));
+        return inputFailure(error instanceof Error ? error.message : String(error));
       }
     }
   }
@@ -102,12 +140,12 @@ export async function executeTool(ctx: ToolContext, call: ParsedToolCall): Promi
   // when building the model tool list. This closes nested run_script bypasses.
   const internalNestedTool = ctx.internalToolCall && name === "list_dir";
   if (ctx.availableTools && !ctx.availableTools.has(name) && !internalNestedTool) {
-    return fail(`Tool not allowed in this role: ${name}`);
+    return fail(`${name} 执行失败（收到的键：${receivedKeys}）：Tool not allowed in this role；可用工具：${[...ctx.availableTools].join(", ") || "（无）"}`);
   }
   const budget = ctx.budget;
   if (budget) {
     const charge = budget.chargeTool(name, ctx.nestedToolCall === true);
-    if (!charge.ok) return fail(`Tool budget exhausted before ${name}: ${charge.reason ?? "tool call limit"}`);
+    if (!charge.ok) return fail(`${name} 执行失败（收到的键：${receivedKeys}）：Tool budget exhausted: ${charge.reason ?? "tool call limit"}`);
   }
 
   // Emit a live status entry so the UI shows "reading/writing file" progress
@@ -139,7 +177,11 @@ export async function executeTool(ctx: ToolContext, call: ParsedToolCall): Promi
     }
     ctx.signal?.throwIfAborted();
     // 工具出口保留完整脱敏结果，供模型消息、事件和历史使用。
-    result = { ...rawResult, output: redactToolOutput(ctx, rawResult.output) };
+    const output = redactToolOutput(ctx, rawResult.output ?? "");
+    result = {
+      ...rawResult,
+      output: rawResult.ok ? output : `${name} 执行失败（收到的键：${receivedKeys}）：${output.trim() || "后端返回失败，但未提供错误原因。"}`,
+    };
   } catch (e) {
     if (ctx.signal?.aborted) {
       result = fail("操作已停止");
@@ -204,7 +246,6 @@ function truncatedPayloadMessage(name: string): string {
       return `${common} Keep each append under 50KB and split into multiple calls if needed.`;
     case "save_spec":
     case "save_design":
-    case "save_tasks":
       return (
         `${common}\n` +
         `Write the document in smaller pieces: save the first section, then extend it with append_file.`
@@ -234,8 +275,9 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         }
         for (const key of ["offset", "limit"] as const) {
           const value = args[key];
-          if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) {
-            return fail(`read_file 参数错误：${key} 必须是大于等于 1 的整数，不能使用字符串或 null。`);
+          const minimum = key === "offset" ? 1 : 0;
+          if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum)) {
+            return fail(`read_file 参数错误：${key} 必须是大于等于 ${minimum} 的整数，不能使用字符串或 null。`);
           }
         }
         return await toolRead(ctx, args.file_path, num(args.offset, 0), num(args.limit, 0));
@@ -258,21 +300,23 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         return await toolReadOutline(ctx, str(args.file_path));
       // list_dir remains an internal compatibility helper for run_script.
       case "list_dir":
-        return await toolList(ctx, str(args.file_path ?? "."), bool(args.recursive));
+        return await toolList(ctx, str(args.file_path ?? "."), bool(args.recursive), num(args.max_results, 0));
       case "glob":
         return await toolGlob(
           ctx,
           str(args.pattern),
           str(args.file_path).trim() || ".",
-          num(args.max_results ?? args.maxResults, 100),
+          num(args.max_results, 0),
+          { unrestricted: true, offset: num(args.offset, 0) },
         );
       case "grep":
         return await toolGrep(
           ctx,
           str(args.pattern),
           str(args.file_path).trim() || ".",
-          num(args.max_results ?? args.maxResults, 40),
+          num(args.max_results, 0),
           {
+            unrestricted: true,
             glob: args.glob === undefined ? undefined : str(args.glob),
             type: args.type === undefined ? undefined : str(args.type),
             outputMode: args.output_mode === undefined ? undefined : str(args.output_mode) as "content" | "files_with_matches" | "count",
@@ -365,13 +409,6 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
               "the JSON parser could not recover it. Please retry with the full design markdown in `content`.",
           );
         return await toolSaveDesign(ctx, str(args.feature), str(args.content));
-      case "save_tasks":
-        if (args.content == null)
-          return fail(
-            "save_tasks: `content` field is missing from the tool call arguments — " +
-              "the JSON parser could not recover it. Please retry with the full tasks markdown in `content`.",
-          );
-        return await toolSaveTasks(ctx, str(args.feature), str(args.content));
       case "list_sdd":
       case "list_specs":
         return await toolListSpecs(ctx, args.feature ? str(args.feature) : undefined);

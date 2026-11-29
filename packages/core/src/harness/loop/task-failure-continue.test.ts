@@ -52,7 +52,6 @@ function makeCtx(tasks: TaskItem[]): ReActLoopContext {
     correctionCount: 0,
     postToolTextNudgeCount: 0,
     consecutiveReadonlyIters: 0,
-    sameFileReads: new Map<string, number>(),
     prevIterHadToolCalls: false,
     documentWorkflowUpdate: undefined,
     stageId: "test",
@@ -84,7 +83,11 @@ describe("advanceTask — 单任务失败后继续执行剩余任务", () => {
     const outcome = await advanceTask(ctx, { status: "failed", report: "测试失败：3 个用例未通过。", failureKind: "verification" });
     expect(outcome.kind).toBe("continue");
     expect(ctx.currentTask?.id).toBe("t2");
-    expect(ctx.tasks[0]!.failureKind).toBe("verification");
+    // 验证失败先归因：无法确证与本任务改动相关（无落盘、报告未提及改动文件），
+    // 按无关失败处理——不判 failed，只保留归因证据。
+    expect(ctx.tasks[0]!.status).toBe("completed");
+    expect(ctx.tasks[0]!.failureKind).toBeUndefined();
+    expect(ctx.taskReports[0]!.failureAttribution).toBe("unknown");
   });
 
   it("依赖上游失败的下游任务拿到失败接力说明", async () => {
@@ -92,7 +95,8 @@ describe("advanceTask — 单任务失败后继续执行剩余任务", () => {
     ctx.currentTask!.status = "in_progress";
     await advanceTask(ctx, { status: "failed", report: "无法完成：入口文件不存在。", failureKind: "implementation" });
     const relay = ctx.upstreamRelays.get("t2");
-    expect(relay).toContain("Upstream task t1 (failed)");
+    expect(relay).toContain("Upstream task: 执行 t1 (failed)");
+    expect(relay).not.toContain("Upstream task t1");
     expect(relay).toContain("该上游任务失败但已放行");
     expect(relay).toContain("入口文件不存在");
   });
@@ -154,12 +158,13 @@ describe("advanceTask — 已执行且落盘的任务不标记 failed", () => {
       verificationWarning: "verification", report: "测试失败：3 个用例未通过。",
     });
     const summary = planWarningSummary(ctx);
-    expect(summary).toContain("已落盘待修复（不判失败）：t1");
+    expect(summary).toContain("待修复 1");
     expect(summary).not.toContain("任务清单未完成");
+    expect(summary).not.toContain("/6");
     const result = finalizeSuccess(ctx, { lastAssistant: "本轮报告", aborted: false, correctionCount: 0 });
     expect(result.blocked).toBeFalsy();
     expect(result.successRejected).toBeFalsy();
-    expect(result.lastAssistant).toContain("已落盘待修复");
+    expect(result.lastAssistant).toContain("待修复");
   });
 });
 
@@ -176,10 +181,10 @@ describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非�
     ctx.currentTask = null;
     const summary = planWarningSummary(ctx);
     expect(summary).toBeDefined();
-    expect(summary).toContain("完成 1/6");
-    expect(summary).toContain("失败（已继续执行后继）：t1");
-    expect(summary).toContain("验证未通过（已放行后继）：t3");
-    expect(summary).toContain("未执行：t4、t5、t6");
+    expect(summary).not.toContain("完成 1/6");
+    expect(summary).not.toContain("/6");
+    expect(summary).toContain("失败 2");
+    expect(summary).toContain("未执行 3");
     expect(summary).not.toContain("任务清单未完成");
     expect(summary).not.toContain("未满足的依赖");
   });
@@ -209,9 +214,11 @@ describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非�
     expect(result.aborted).toBe(false);
     expect(result.successRejected).toBeFalsy();
     expect(result.blockedReason).toBeUndefined();
-    expect(result.lastAssistant).toContain("（任务失败，已放行后继）");
-    expect(result.lastAssistant).toContain("失败（已继续执行后继）：t1");
-    expect(result.lastAssistant).not.toContain("任务清单未完成");
+  expect(result.lastAssistant).toContain("（任务失败）");
+  expect(result.lastAssistant).toContain("失败 1");
+  expect(result.lastAssistant).not.toContain("1/6");
+  expect(result.lastAssistant).not.toContain("任务清单未完成");
+    expect(result.lastAssistant).not.toContain("t2 完成");
   });
 
   it("finalizeSuccess 对失败清单不再返回 blocked/failed 终态", () => {
@@ -225,6 +232,6 @@ describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非�
     expect(result.blocked).toBeFalsy();
     expect(result.blockedReason).toBeUndefined();
     expect(result.lastAssistant).toContain("本轮报告");
-    expect(result.lastAssistant).toContain("⚠️ 任务清单执行完毕");
+    expect(result.lastAssistant).toContain("⚠️ 任务清单未全部完成");
   });
 });

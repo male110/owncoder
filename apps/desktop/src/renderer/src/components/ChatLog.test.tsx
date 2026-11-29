@@ -104,6 +104,39 @@ describe("ChatLog visible conversation", () => {
     expect(html.indexOf("process-block")).toBeLessThan(html.indexOf("最终答复"));
   });
 
+  it("历史回合的分解卡片位于用户输入之后、报告之前，且同一轮只出现一张", () => {
+    const decomposition = { intent: "修复登录", userConstraints: [], relevantHistory: "", tasks: [{ id: "t1", title: "修复登录流程", executionGuidance: "改 login.ts" }], fallback: false };
+    const html = renderToStaticMarkup(createElement(ChatLog, {
+      turns: [user, { id: "final", role: "assistant", content: "最终答复", taskDecomposition: decomposition }],
+      liveEvents: liveEvents.filter((e) => e.kind === "decompose"),
+      liveStatus: "",
+      sending: false,
+    }));
+    const userAt = html.indexOf("用户提问");
+    const decomposeAt = html.indexOf('class="chat-log-decomposition"');
+    const reportAt = html.indexOf("最终答复");
+    expect(userAt).toBeGreaterThan(-1);
+    expect(decomposeAt).toBeGreaterThan(userAt);
+    expect(reportAt).toBeGreaterThan(decomposeAt);
+    expect(html.split('class="chat-log-decomposition"')).toHaveLength(2);
+  });
+
+  it("执行中回合的历史分解卡片同样排在用户输入之后、实时输出之前", () => {
+    const decomposition = { intent: "修复登录", userConstraints: [], relevantHistory: "", tasks: [{ id: "t1", title: "修复登录流程", executionGuidance: "改 login.ts" }], fallback: false };
+    const html = renderToStaticMarkup(createElement(ChatLog, {
+      turns: [{ ...user, taskDecomposition: decomposition }],
+      liveEvents,
+      liveStatus: "执行进度",
+      sending: true,
+    }));
+    const userAt = html.indexOf("用户提问");
+    const decomposeAt = html.indexOf('class="chat-log-decomposition"');
+    const streamAt = html.indexOf('class="live-event-stream"');
+    expect(decomposeAt).toBeGreaterThan(userAt);
+    expect(streamAt).toBeGreaterThan(decomposeAt);
+    expect(html.split('class="chat-log-decomposition"')).toHaveLength(2);
+  });
+
   it("renders the completed answer and terminal error, not intermediate history", () => {
     const answer = render([user, { id: "interim", role: "assistant", content: "中间答复" }, { id: "final", role: "assistant", content: "最终答复" }], false);
     expect(answer).toContain("最终答复");

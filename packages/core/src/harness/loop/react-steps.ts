@@ -110,10 +110,5 @@ export const READONLY_TRANSITION_THRESHOLD = 3;
 // list_memories / list_session_changes）。
 
 /** File-modifying tool names (used to push user-visible action summaries to the conversation stream, solving the silent-execution problem). */
-export const USER_FACING_WRITE_TOOLS = new Set(["save_spec", "save_design", "save_tasks", "write_file", "apply_patch"]);
+export const USER_FACING_WRITE_TOOLS = new Set(["save_spec", "save_design", "write_file", "apply_patch"]);
 export const READ_INVALIDATING_TOOLS = new Set(["write_file", "apply_patch", "append_file", "replace_in_file"]);
-
-/** Source-content read tools whose per-file repeat count is capped by maxSameFileReads. */
-export const SOURCE_READ_TOOLS = new Set(["read_file", "read_symbol", "read_outline"]);
-/** Default cap on reads of the same file within one task (overridable via stuck_detect.maxReadCount). */
-export const MAX_SAME_FILE_READS = 3;

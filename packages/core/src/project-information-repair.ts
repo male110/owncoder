@@ -1,11 +1,12 @@
 import {
   childProjectInformationPath,
-  discoverProjectInformationDraftSources,
+  editProjectInformationIndex,
   probeIndexedChildProjectInformation,
   PROJECT_INFORMATION_FILE,
   PROJECT_INFORMATION_HEADINGS,
+  PROJECT_INFORMATION_SCOPE_NOTICE,
   readProjectInformationVersion,
-  validateProjectInformation,
+
   type ProjectInformationVersion,
 } from "./project-information.ts";
 import type { Stats } from "node:fs";
@@ -21,35 +22,12 @@ type RepairCandidate = Readonly<{
   | { kind: "create-child"; childScope: { directory: string; identity: Stats } }
 );
 
-function removeIndexEntry(source: string, id: string, date: string): string | undefined {
-  // 每行保留自己的行尾；只改日期并删除对应索引行及空索引节标题。
-  const lines = source.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
-  const heading = lines.findIndex((line) => line.replace(/\r?\n$/u, "") === "## 子项目索引");
-  if (heading < 0) return;
-  let found = -1;
-  let entries = 0;
-  for (let i = heading + 1; i < lines.length && !lines[i]!.startsWith("## "); i++) {
-    const line = lines[i]!;
-    if (!line.startsWith("- ")) continue;
-    entries++;
-    if (line.slice(2).split("|", 1)[0]?.trim() === id) found = i;
-  }
-  if (found < 0) return;
-  lines[1] = lines[1]!.replace(/\d{4}-\d{2}-\d{2}/u, date);
-  return lines.filter((_, index) => index !== found && (entries !== 1 || index !== heading)).join("");
-}
-
-const childLandmarks = [
-  "README.md", "src/", "lib/", "app/", "tests/", "test/", "docs/",
-  "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "CMakeLists.txt",
-];
-
-function draftChildSource(facts: readonly string[], date: string): string | undefined {
-  // 只保留经过目录探测核实的常见定位入口，不转述参考文件或推断用途；没有证据的章节直接省略，不写占位。
-  const landmarks = childLandmarks.filter((name) => facts.includes(name)).slice(0, 4);
-  if (!landmarks.length) return;
-  return ["# 项目架构文档 v2", `更新日期: ${date}`, "", `## ${PROJECT_INFORMATION_HEADINGS.child.directory}`,
-    ...landmarks.map((entry) => `- 仓库定位：${entry}`), ""].join("\n");
+function draftChildSource(directory: string, responsibility: string): string {
+  // 只复用总档已确认的职责，不按技术栈猜测子项目内部结构。
+  // 「完整目录 & 包说明」「分层职责（团队红线）」章节归属子档（位于概览与技术栈之后），此处无 list_dir 与分层证据，整节省略，不写占位内容。
+  const name = directory.split("/").at(-1) ?? directory;
+  return [`# ${name} 架构与代码生成约定`, "", PROJECT_INFORMATION_SCOPE_NOTICE, "",
+    `## ${PROJECT_INFORMATION_HEADINGS.child.overview}`, "", `- ${responsibility}`, ""].join("\n");
 }
 
 function sameIdentity(a: Stats, b: Stats): boolean {
@@ -60,38 +38,25 @@ function sameIdentity(a: Stats, b: Stats): boolean {
 export async function repairProjectInformation(workspaceRoot: string, signal?: AbortSignal): Promise<RepairCandidate | undefined> {
   if (signal?.aborted) return;
   const version = await readProjectInformationVersion(workspaceRoot);
-  if ("status" in version) return;
-  const date = new Date().toISOString().slice(0, 10);
-  for (const { id, directory } of version.snapshot.visibleIndex) {
+  // 不修改或迁移旧 v2 总档及其索引。
+  if ("status" in version || version.snapshot.legacy) return;
+  for (const { id, directory, responsibility } of version.snapshot.visibleIndex) {
     if (signal?.aborted) return;
     const probe = await probeIndexedChildProjectInformation(workspaceRoot, directory);
     if (signal?.aborted) return;
     if (probe.status !== "directory-missing" && probe.status !== "child-missing") continue;
     if (probe.root.target !== version.root.target || !sameIdentity(probe.root.info, version.root.info)) return;
     if (probe.status === "directory-missing") {
-      const source = removeIndexEntry(version.source, id, date);
+      const source = editProjectInformationIndex(version.source, id);
       if (!source) continue;
-      const snapshot = validateProjectInformation(source, "workspace");
-      if (snapshot.status !== "available" || snapshot.omitted || !snapshot.text) continue;
+
       return { kind: "remove-index", directory, targetPath: PROJECT_INFORMATION_FILE,
         reason: `已索引的子项目目录不存在：${directory}`, source, version };
     }
 
-    const evidence = await discoverProjectInformationDraftSources(workspaceRoot, [directory]);
-    if (signal?.aborted) return;
-    if ("status" in evidence || evidence.root.target !== version.root.target || !sameIdentity(evidence.root.info, version.root.info)) continue;
-    const child = evidence.children.find((item) => item.directory === directory);
-    if (!child || !sameIdentity(child.identity, probe.identity)) continue;
-    const source = draftChildSource(child.facts, date);
-    if (!source) continue;
-    const snapshot = validateProjectInformation(source, "child");
-    if (snapshot.status !== "available" || snapshot.omitted) continue;
-    const current = await probeIndexedChildProjectInformation(workspaceRoot, directory);
-    if (signal?.aborted) return;
-    if (current.status !== "child-missing" || current.root.target !== version.root.target
-      || !sameIdentity(current.root.info, version.root.info) || !sameIdentity(current.identity, child.identity)
-      || current.identity.mtimeMs !== child.identity.mtimeMs || current.identity.ctimeMs !== child.identity.ctimeMs) continue;
+    const source = draftChildSource(directory, responsibility);
+
     return { kind: "create-child", directory, targetPath: childProjectInformationPath(directory) ?? "",
-      reason: `已索引的子项目缺少子档：${directory}`, source, version, childScope: { directory, identity: child.identity } };
+      reason: `已索引的子项目缺少子档：${directory}`, source, version, childScope: { directory, identity: probe.identity } };
   }
 }

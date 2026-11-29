@@ -7,7 +7,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { IndexClient, SymbolSearchResult } from "@owncoder/index";
-import { runExploreSubagent } from "./run-subagent.ts";
+import { extractConfirmedAnchors, runExploreSubagent } from "./run-subagent.ts";
 import type { AgentLoopResult } from "../loop/types.ts";
 
 vi.mock("../loop.ts", () => ({
@@ -147,6 +147,44 @@ describe("runExploreSubagent — 索引导航引导块", () => {
     expect(prompt).not.toContain("Starting points from the index");
   });
 
+  it("brief 已点名文件锚点 → 跳过索引查询与引导块注入", async () => {
+    const index = fakeIndex([sym("src/billing.ts", "charge", 5)]);
+    await runExploreSubagent(
+      { agentType: "Explore", task: "读取 packages/core/src/harness/loop.ts:369-371 确认派发逻辑" },
+      baseDeps(index),
+    );
+    const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
+    expect(prompt).not.toContain("Starting points from the index");
+    expect(index.ftsSearch).not.toHaveBeenCalled();
+  });
+
+  it("无锚点且命中与 task 无词元重叠 → 不注入引导块", async () => {
+    const index = fakeIndex([sym("website/cn/pricing.ts", "renderPricingTable", 8)]);
+    await runExploreSubagent(
+      { agentType: "Explore", task: "排查 validateToken 登录失败" },
+      baseDeps(index),
+    );
+    const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
+    expect(prompt).not.toContain("Starting points from the index");
+  });
+
+  it("无锚点且高相关命中 → 仍注入，且最多保留 3 个文件", async () => {
+    const index = fakeIndex([
+      sym("src/auth/validate-token.ts", "validateToken", 10),
+      sym("src/auth/token-store.ts", "tokenStore", 20),
+      sym("src/auth/token-refresh.ts", "refreshToken", 30),
+      sym("src/auth/token-audit.ts", "auditToken", 40),
+    ]);
+    await runExploreSubagent(
+      { agentType: "Explore", task: "排查 validateToken 与 tokenStore 的登录失败" },
+      baseDeps(index),
+    );
+    const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
+    expect(prompt).toContain("Starting points from the index");
+    expect(prompt).toContain("validateToken");
+    expect(prompt).not.toContain("token-audit.ts");
+  });
+
   it("ftsSearch 抛错 → 降级不注入，子代理仍正常运行", async () => {
     const index = { ftsSearch: vi.fn(async () => { throw new Error("index corrupt"); }) } as unknown as IndexClient;
     const run = await runExploreSubagent(
@@ -156,5 +194,40 @@ describe("runExploreSubagent — 索引导航引导块", () => {
     expect(typeof run.report).toBe("string");
     const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
     expect(prompt).not.toContain("Starting points from the index");
+  });
+});
+
+describe("extractConfirmedAnchors — 分解锚点自动提取", () => {
+  it("提取 workspace 相对路径与行段后缀，并携带紧随符号名", () => {
+    const text = "先 read_file `packages/core/src/harness/loop.ts:369-371` 的 dispatchSubagent；再看 packages/core/src/harness/tools/fs-shared.ts#L28-L45。";
+    expect(extractConfirmedAnchors(text)).toEqual([
+      "packages/core/src/harness/loop.ts:369-371 (dispatchSubagent)",
+      "packages/core/src/harness/tools/fs-shared.ts#L28-L45",
+    ]);
+  });
+
+  it("与 brief 已出现的锚点去重，同文件多区间只保留首个", () => {
+    const text = "packages/core/src/harness/loop.ts:369 与 packages/core/src/harness/loop.ts:397 以及 apps/desktop/src/main.ts";
+    expect(extractConfirmedAnchors(text, "已知 apps/desktop/src/main.ts")).toEqual([
+      "packages/core/src/harness/loop.ts:369",
+    ]);
+  });
+
+  it("无路径文本返回空数组，且限量 12 条", () => {
+    expect(extractConfirmedAnchors("没有任何文件锚点的纯文字描述")).toEqual([]);
+    const many = Array.from({ length: 20 }, (_, i) => `packages/core/src/f${i}.ts`).join(" ");
+    expect(extractConfirmedAnchors(many)).toHaveLength(12);
+  });
+});
+
+describe("runExploreSubagent — 已确认锚点注入", () => {
+  it("confirmedAnchors 渲染进系统提示词独立小节", async () => {
+    await runExploreSubagent(
+      { agentType: "Explore", task: "确认派发逻辑", confirmedAnchors: ["packages/core/src/harness/loop.ts:369-371"] },
+      baseDeps(fakeIndex([])),
+    );
+    const prompt = mockedRunAgentLoop.mock.calls[0]![0].systemPromptOverride as string;
+    expect(prompt).toContain("=== 任务分解阶段已确认锚点 ===");
+    expect(prompt).toContain("packages/core/src/harness/loop.ts:369-371");
   });
 });

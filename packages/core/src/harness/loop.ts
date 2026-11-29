@@ -236,7 +236,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   } else if (opts.readOnly) {
     const WRITE_TOOLS = new Set([
       "apply_patch", "write_file", "append_file", "bash",
-      "save_spec", "save_design", "save_tasks", "save_experience",
+      "save_spec", "save_design", "save_experience",
       "save_memory", "update_memory", "forget_memory",
       "undo_session_change", "run_script",
       // 任务清单追加（活清单的新增）同样是会话状态写入，readOnly
@@ -279,7 +279,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         specReview.specDesignFollowup = true;
         const snapshot = await readSpecDesignSnapshot(opts.workspaceRoot, feature, sessionId);
         if (snapshot) specReview.specTaskGeneration = snapshot;
-        guidance = `For ${feature}, use the conversation context to decide the next step. To revise the design, read ${designPath} and use save_design. To draft tasks, read ${requirementsPath} and ${designPath} and use save_tasks. If the user wants revisions first, revise the design and pause. Do not implement the tasks.`;
+        guidance = `For ${feature}, use the conversation context to decide the next step. To revise the design, read ${designPath} and use save_design. If the user wants revisions first, revise the design and pause. Do not implement the design.`;
       }
       opts = { ...opts, currentFeature: feature, specReviewGuidance: guidance };
     }
@@ -365,10 +365,16 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     // 子智能体派发：按请求角色运行隔离子循环（Explore）。
     // 动态导入 run-subagent，避免 subagent ↔ loop 的静态导入环。
     dispatchSubagent: async (request) => {
-      const { runExploreSubagent, resolveContinuation } = await import("./subagent/run-subagent.ts");
+      const { runExploreSubagent, resolveContinuation, extractConfirmedAnchors } = await import("./subagent/run-subagent.ts");
       const relevantHistory = request.relevantHistory?.trim()
         ? request.relevantHistory
         : opts.activeTasks?.find((task) => task.relevantHistory?.trim())?.relevantHistory;
+      // 已确认锚点自动转发：从当前活动任务的 executionGuidance/title 提取
+      // 文件/行段锚点，与 brief 去重后并入子代理提示词，不依赖主模型手写。
+      const confirmedAnchors = opts.activeTasks
+        ?.flatMap((task) => extractConfirmedAnchors(task.executionGuidance ?? "", request.task))
+        .filter((anchor, i, all) => all.indexOf(anchor) === i)
+        .slice(0, 12);
       const subagentDeps = {
         workspaceRoot: opts.workspaceRoot,
         sessionId: opts.sessionId,
@@ -394,13 +400,13 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       if (continuation.kind === "refused") return continuation.message;
       if (continuation.kind === "continue") {
         const { report, transcript } = await runExploreSubagent(
-          { ...request, relevantHistory, initialMessages: continuation.initialMessages }, subagentDeps);
+          { ...request, relevantHistory, confirmedAnchors, initialMessages: continuation.initialMessages }, subagentDeps);
         if (transcript) subagentThreads.set(request.continueAgentId!, withClosingReport(transcript, report));
         return appendReadEvidence(report, transcript);
       }
       const agentId = `explore-${++subagentThreadSeq}`;
       const { report, transcript } = await runExploreSubagent(
-        { ...request, relevantHistory }, subagentDeps);
+        { ...request, relevantHistory, confirmedAnchors }, subagentDeps);
       if (transcript) subagentThreads.set(agentId, withClosingReport(transcript, report));
       // id 尾注是父智能体发现续接通道的唯一入口（工具结果为纯文本）。
       // 读取证据内联在报告之后、id 尾注之前；只拼接字符串，子代理 transcript
@@ -483,7 +489,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         });
       }
     } else if (state.postVerifyWarning) {
-      const warning = `⚠️ 验证未通过（改动已落盘，任务按完成处理，请修复后复核）：${state.postVerifyWarning}`;
+      const warning = `⚠️ 验证未通过（改动已落盘，待修复）。`;
       if (!state.lastAssistant.includes(warning)) {
         state.lastAssistant = state.lastAssistant?.trim() ? `${state.lastAssistant}\n\n${warning}` : warning;
         const last = history[history.length - 1];
@@ -739,7 +745,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
           state.blockedReason = sealed.reason;
         }
         const notice = formatVerificationFailureNotice(sealed.state);
-        const suffix = sealed.ok ? `\n\n⚠️ ${sealed.reason}\n${notice}` : `\n\n${notice}`;
+        const suffix = sealed.ok ? `\n\n⚠️ ${sealed.reason}` : `\n\n${notice}`;
         state.lastAssistant = `${state.lastAssistant}${suffix}`;
         const last = history[history.length - 1];
         if (last?.role === "assistant") last.content = state.lastAssistant;

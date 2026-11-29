@@ -445,3 +445,28 @@ test("grep redacts matched and context lines in sensitive files", async () => {
     },
   );
 });
+
+test("grep 默认遍历跳过 website/docs/release，显式指定搜索根时仍可命中", async () => {
+  await withWorkspace(
+    async (root) => {
+      await writeFile(join(root, "app.ts"), "export const needle = 1;\n");
+      for (const dir of ["website", "docs", "release"]) {
+        await mkdir(join(root, dir), { recursive: true });
+        await writeFile(join(root, dir, "inside.ts"), `export const needle = 2;\n`);
+      }
+      await mkdir(join(root, "dist"), { recursive: true });
+      await writeFile(join(root, "dist", "bundle.js"), "const needle = 3;\n");
+    },
+    async (root) => {
+      const fromRoot = await toolGrep(ctxFor(root), "needle", ".", 40);
+      assert.equal(fromRoot.ok, true);
+      assert.match(fromRoot.output, /app\.ts:1:/);
+      assert.doesNotMatch(fromRoot.output, /website|docs|release|dist/);
+      for (const dir of ["website", "docs", "release"]) {
+        const explicit = await toolGrep(ctxFor(root), "needle", dir, 40);
+        assert.equal(explicit.ok, true);
+        assert.match(explicit.output, new RegExp(`${dir}[/\\\\]inside\\.ts:1:`));
+      }
+    },
+  );
+});

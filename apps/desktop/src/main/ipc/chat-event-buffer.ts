@@ -8,15 +8,6 @@ const BUFFERED_EVENT_TYPES = new Set<ChatEventDto["type"]>([
   "minimum_context_read_follow_up",
 ]);
 
-const FORCE_FLUSH_EVENT_TYPES = new Set<ChatEventDto["type"]>([
-  "turn_complete",
-  "error",
-  "warning",
-  "task_run_state",
-  // 重试倒计时必须立即到达渲染端，否则等待期间界面仍是「思考中…」。
-  "llm_retry",
-]);
-
 interface BufferedSessionState {
   events: ChatEventDto[];
   pendingChars: number;
@@ -119,9 +110,12 @@ export function createChatEventBuffer(options: ChatEventBufferOptions) {
       enqueue(sid, stamped);
       return;
     }
-    if (FORCE_FLUSH_EVENT_TYPES.has(stamped.type)) {
-      flushSession(sid);
-    }
+    // 非缓冲事件（tool_start / tool_end / task_decomposition / stage_* /
+    // turn_complete / error / llm_retry 等）必须先把本会话已缓冲的 delta 冲出去，
+    // 再单发自身，否则批量 delta 会晚 3s 落地，导致渲染端收到的顺序与产生顺序
+    // 不一致（例如最终报告先出现、同轮工具卡片后追加）。
+    // 只 flush 当前 sessionId，不影响其它会话的缓冲。
+    flushSession(sid);
     sendSingle(sid, stamped);
   }
 

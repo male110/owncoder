@@ -257,7 +257,7 @@ export async function toolRunScript(
     };
     const execution = executeTool(nestedCtx, call);
     const tracked = ctx.onFileChange && [
-      "write_file", "append_file", "apply_patch", "undo_session_change", "save_experience", "save_spec", "save_design", "save_tasks",
+      "write_file", "append_file", "apply_patch", "undo_session_change", "save_experience", "save_spec", "save_design",
     ].includes(name);
     if (tracked) pendingFileOperations.add(execution);
     try {

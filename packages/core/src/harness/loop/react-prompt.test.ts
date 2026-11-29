@@ -26,7 +26,7 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(text).toMatch(/Execution discipline \(mandatory\)/);
     expect(text).toMatch(/exact file\/range/i);
     expect(text).toMatch(/fresh evidence/i);
-    expect(text).toMatch(/You have no search tools/i);
+    expect(text).toMatch(/You have no dedicated search tools of your own/i);
     expect(text).toMatch(/stop dispatching explorations/i);
   });
 
@@ -47,13 +47,23 @@ describe("任务上下文：短硬执行纪律", () => {
     const text = formatCurrentTaskContext(makeTask({ executionGuidance }));
     expect(text).not.toMatch(/report the result in one sentence/i);
     expect(text).toContain("stop calling tools");
-    expect(text).toContain("Markdown headings (## / ###)");
-    expect(text).toContain("short paragraphs separated by blank lines");
-    expect(text).toContain("bullet or numbered lists");
-    expect(text).toContain("fenced code blocks with a language tag when needed");
-    expect(text).toContain("Preserve the business conclusions, supporting evidence, and uncertainty");
+    // 报告契约要求简洁地说明结果，且不声称未经验证的通过结果。
+    expect(text).toContain("Reports are for people to read");
+    expect(text).toContain("concise, plain language");
+    expect(text).toContain("Format the reply as Markdown");
+    expect(text).toContain("Reply in the language specified by the system");
+    expect(text).toContain("Never claim that something passed unless it was verified");
+    expect(text).not.toContain("Do not list changed files or symbols");
+    expect(text).not.toContain("no pasting code or raw output");
     expect(text).toContain("unless the user explicitly requests a different format");
-    expect(text).toContain("Simple answers may stay brief without extra sections");
+    // 旧证据/细节要求零残留。
+    expect(text).not.toContain("natural handoff to a colleague");
+    expect(text).not.toContain("`file:line` or one key command line");
+    expect(text).not.toContain("verified (tests/typecheck/command) versus judgment");
+    expect(text).not.toContain("reference them instead of pasting code or raw output");
+    // 不再强制 Markdown 标题/空行分段等格式骨架。
+    expect(text).not.toContain("Markdown headings (## / ###)");
+    expect(text).not.toContain("short paragraphs separated by blank lines");
   });
 
   it("requires a detailed Explore brief and rejects broad delegation", () => {
@@ -75,6 +85,15 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(text).toContain("without guessing paths or method names");
     expect(text).toContain('Never send only broad requests such as "explore the relevant code"');
     expect(text).toContain("never ask Explore to relocate anchors already confirmed in history");
+  });
+
+  it("单一明确问题允许 3-5 行短 brief，复杂探索仍需完整 brief，锚点自动转发无需复述", () => {
+    const text = formatCurrentTaskContext(makeTask());
+    expect(text).toContain("a short 3-5 line brief is enough");
+    expect(text).toContain("goal (what to answer) + known anchors (path:line, if any) + the question/expected output");
+    expect(text).toContain("multi-file, cross-module or unclear-scope explorations still need the full brief");
+    expect(text).toContain("forwarded to the subagent automatically");
+    expect(text).toContain("need not restate all historical evidence");
   });
 
   it("先复用分解阶段历史，历史为空时不注入该引导", () => {
@@ -99,7 +118,8 @@ describe("任务上下文：短硬执行纪律", () => {
     });
     const text = formatCurrentTaskContext(task);
     expect(text).toMatch(/## \*\*Current Task/);
-    expect(text).toMatch(/ID: n1/);
+    expect(text).not.toContain("ID: n1");
+    expect(text).not.toContain("Depends on:");
     expect(text).toMatch(/Execution guidance \(how to carry out this task\): 修改示例文件/);
     expect(text.indexOf("## **Current Task")).toBeLessThan(
       text.indexOf("Execution guidance (how to carry out this task): 修改示例文件"),
@@ -110,7 +130,14 @@ describe("任务上下文：短硬执行纪律", () => {
     const text = formatCurrentTaskContext(makeTask());
     expect(text).toContain("verify the brief's anchors");
     expect(text).toContain("the task list is append-only");
-    expect(text).toContain("State the corrected anchors you actually used in the final report");
+    expect(text).not.toContain("State the corrected anchors you actually used in the final report");
+  });
+
+  it("窄事实豁免仅限运行时/环境状态：文件内容/符号定位必须派发 Explore", () => {
+    const text = formatCurrentTaskContext(makeTask());
+    expect(text).toContain("narrow-fact exemption covers runtime/environment state only");
+    expect(text).toContain("reading file contents or locating a symbol/definition/reference is never a narrow fact");
+    expect(text).not.toContain("a targeted shell command is fine for confirming a narrow fact");
   });
 
   it("注入上游接力包（Upstream results），无接力时不注入该段", () => {
@@ -173,10 +200,12 @@ describe("任务上下文：短硬执行纪律", () => {
     expect(wrapUp).toContain("仅剩 5 次迭代");
     expect(wrapUp).toContain("停止进一步调研");
     expect(wrapUp).toContain("立即调用 submit_report");
-    expect(wrapUp).toContain("未确认缺口");
-    // 收口提示与 Explore 系统提示的引用式报告契约对齐（path:Lx-Ly + 原文摘录）。
-    expect(wrapUp).toContain("path:Lx-Ly");
-    expect(wrapUp).toContain("原文摘录");
+    // 收口提示要求简洁总结（面向父级），不再强制四段顺序与原文摘录。
+    expect(wrapUp).toContain("简洁调研总结");
+    expect(wrapUp).not.toContain("file:line");
+    expect(wrapUp).not.toContain("path:Lx-Ly");
+    expect(wrapUp).not.toContain("原文摘录");
+    expect(wrapUp).not.toContain("未确认缺口");
 
     // 最后一轮与 executor 共用强制收尾指令。
     expect(formatIterationBudgetHint(40, 40, "explore")).toContain("不得再调用任何工具");
