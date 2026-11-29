@@ -43,7 +43,7 @@ function ruleBasedRelay(reports: readonly TaskReport[]): string {
   return reports
     .map(
       (report) =>
-        `### Upstream task ${report.taskId} (${report.status})\n${failureCaution(report)}${report.report.slice(0, RAW_RELAY_PER_TASK)}`,
+        `### Upstream task: ${report.executionGuidance} (${report.status})\n${failureCaution(report)}${report.report.slice(0, RAW_RELAY_PER_TASK)}`,
     )
     .join("\n\n");
 }
@@ -77,14 +77,14 @@ export async function buildUpstreamRelay(
   }
 
   const userContent = [
-    `# Pending task brief (id: ${next.id})`,
+    `# Pending task brief`,
     next.progressStatus ? `Title: ${next.progressStatus}` : "",
     `Execution guidance:\n${next.executionGuidance}`,
     "",
     `# Upstream task reports (${upstream.length})`,
     ...upstream.map(
       (report) =>
-        `## Upstream task ${report.taskId} (status: ${report.status})\n${failureCaution(report)}${report.report}`,
+        `## Upstream task: ${report.executionGuidance} (status: ${report.status})\n${failureCaution(report)}${report.report}`,
     ),
   ]
     .filter(Boolean)

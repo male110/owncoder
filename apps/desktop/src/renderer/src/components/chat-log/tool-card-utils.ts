@@ -62,6 +62,22 @@ export function summarizeArgs(name: string, args: Record<string, unknown>): stri
   return first ? String(first) : "";
 }
 
+/**
+ * 失败时优先保留后端原文；没有详情时附上工具名和参数，便于定位调用。
+ * 其余状态原样返回 output。
+ */
+export function toolResultText(
+  status: string,
+  output: string | undefined,
+  fallback: string,
+  tool?: { name: string; args: Record<string, unknown> },
+): string | undefined {
+  if (status === "error" && !output?.trim()) {
+    return tool ? `${fallback}\n${tool.name} ${JSON.stringify(tool.args)}` : fallback;
+  }
+  return output;
+}
+
 /** Read params for read_file: Limit and Offset */
 export function readFileParams(args: Record<string, unknown>): string {
   const limit  = args.limit  != null ? `Limit:${args.limit}`  : null;

@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { mkdir, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import type { TaskDecompositionDto } from "@owncoder/shared";
 import type { ChatTurn } from "./harness/loop/types.ts";
 import type { TurnRoundRecord } from "./turn-rounds.ts";
 
@@ -57,6 +58,7 @@ function slimChatTurn(turn: unknown): ChatTurn | null {
   if (row.toolArgs && typeof row.toolArgs === "object" && !Array.isArray(row.toolArgs)) {
     slim.toolArgs = row.toolArgs;
   }
+  if (typeof row.ok === "boolean") slim.ok = row.ok;
   if (Array.isArray(row.attachments) && row.attachments.length) {
     const attachments = row.attachments.filter((item): item is NonNullable<ChatTurn["attachments"]>[number] =>
       !!item &&
@@ -433,6 +435,20 @@ export async function deleteTurn(root: string, sessionId: string, turnId: string
  * tool rows so session switch / history-page restore still shows the full
  * execution process (not only the final assistant text).
  */
+/** 把落盘的 task_decomposition 事件 payload 规整为 DTO；旧数据缺字段时兜底。 */
+function toTaskDecomposition(value: unknown): TaskDecompositionDto | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as Partial<TaskDecompositionDto>;
+  if (typeof row.intent !== "string" || !Array.isArray(row.tasks)) return undefined;
+  return {
+    intent: row.intent,
+    userConstraints: Array.isArray(row.userConstraints) ? row.userConstraints : [],
+    tasks: row.tasks,
+    relevantHistory: typeof row.relevantHistory === "string" ? row.relevantHistory : "",
+    fallback: row.fallback === true,
+  };
+}
+
 export function projectConversationTurns(turns: ConversationTurn[]): ChatTurn[] {
   const projected: ChatTurn[] = [];
   for (const turn of turns) {
@@ -509,20 +525,16 @@ export function projectConversationTurns(turns: ConversationTurn[]): ChatTurn[] 
           "unknown";
         // New writes omit tool bodies (`outputOmitted`). Legacy rows may still
         // carry `output`; keep that for older sessions.
-        const omitted = (payload as { outputOmitted?: unknown }).outputOmitted === true;
-        const output = omitted
-          ? ""
-          : typeof payload.output === "string"
-            ? payload.output
-            : payload.ok === false
-              ? "Error: tool failed"
-              : "";
+        const rawOutput = typeof payload.output === "string" ? payload.output : "";
+        // 失败工具即使 outputOmitted 也保留占位原因，避免回放只剩「失败」徽标而无结果区。
+        const output = rawOutput || (payload.ok === false ? "Error: tool failed" : "");
         pushUnique({
           role: "tool",
           id: payload.id,
           toolName,
           toolArgs: start?.args,
           content: output,
+          ...(typeof payload.ok === "boolean" ? { ok: payload.ok } : {}),
         });
         pendingTools.delete(payload.id);
         continue;
@@ -604,6 +616,17 @@ export function projectConversationTurns(turns: ConversationTurn[]): ChatTurn[] 
         });
       }
     }
+    // 分解快照挂到本轮最后一条 assistant 行：UI 据此把分解卡片渲染在
+    // 用户输入之后、本轮报告之前（与 runtime history 的挂载位置一致）。
+    const decomposition = toTaskDecomposition(turn.taskDecomposition);
+    if (decomposition) {
+      for (let i = local.length - 1; i >= 0; i--) {
+        if (local[i]!.role === "assistant") {
+          local[i] = { ...local[i]!, taskDecomposition: decomposition };
+          break;
+        }
+      }
+    }
     projected.push(...local);
   }
   return projected;
@@ -627,7 +650,15 @@ export function projectRecentRoundTurns(turns: ConversationTurn[], round?: TurnR
     ? [{ role: "user", content: round.userInput, turnId: round.turnId }]
     : projectConversationTurns([turns[match]!]).filter((item) => item.role !== "assistant");
   if (round.assistantReport?.trim()) {
-    current.push({ role: "assistant", content: round.assistantReport, turnId: round.turnId });
+    const decomposition =
+      toTaskDecomposition(match >= 0 ? turns[match]!.taskDecomposition : undefined) ??
+      (round.taskDecompose ? toTaskDecomposition({ ...round.taskDecompose, fallback: false }) : undefined);
+    current.push({
+      role: "assistant",
+      content: round.assistantReport,
+      turnId: round.turnId,
+      ...(decomposition ? { taskDecomposition: decomposition } : {}),
+    });
   }
   return [...before, ...current];
 }

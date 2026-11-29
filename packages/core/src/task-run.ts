@@ -503,9 +503,7 @@ export function sealTaskRunSuccess(
 
   // 已执行且有改动落盘：测试/验证失败只是警告，任务仍算完成（不置 failed）。
   if (opts?.hasDiskChanges === true) {
-    const warning =
-      `验证未通过（改动已落盘，任务按完成处理，请修复后再复核）：verification=${state.verification.status}, ` +
-      `checks=${state.verification.checks.length}, repairAttempts=${state.repairAttempts}/${state.maxRepairAttempts}`;
+    const warning = "验证未通过（改动已落盘，待修复）。";
     const completed = applyTaskEvent(state, {
       type: "phase_changed",
       taskId: state.taskId,

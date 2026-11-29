@@ -4,7 +4,7 @@ import type { TaskFailureKind } from "../../plans.ts";
 /** One completed/failed task's report, kept across task switches. */
 export interface TaskReport {
   taskId: string;
-  /** 该任务的执行指引（仅用于标识，报告合成不依赖它）。 */
+  /** 该任务的执行指引（接力包中用于标识上游任务，不向模型暴露任务编号）。 */
   executionGuidance: string;
   status: "completed" | "failed";
   /** status 为 failed 时的失败类别（仅用于汇总标注；任何失败都不阻断后继任务）。 */
@@ -14,9 +14,18 @@ export interface TaskReport {
    * 供最终汇报标注为「需修复」的警告，而不是失败。
    */
   verificationWarning?: TaskFailureKind;
+  /**
+   * 验证/测试失败先归因再定状态：regression=失败涉及本任务改动文件（任务内
+   * 继续修复的信号）；unrelated=既有/基线失败；unknown=无法确证（按无关处理
+   * 并标注不确定性）。unrelated/unknown 只作为证据记录，不判任务失败。
+   */
+  failureAttribution?: FailureAttribution;
   /** Full assistant report text for this task (not truncated). */
   report: string;
 }
+
+/** 失败归因：与本轮（本任务）改动的相关性，仅用于证据记录与汇总标注。 */
+export type FailureAttribution = "regression" | "unrelated" | "unknown";
 
 /**
  * Truncate `messages` back to the stable prefix captured at ReAct loop start
@@ -31,31 +40,56 @@ export function isolateMessagesForNextTask(
   messages.splice(keep);
 }
 
-/** Compose one final report per task, ignoring duplicate events and repeated paragraphs. */
+/** 去掉报告内重复段落后的正文。 */
+function dedupeParagraphs(report: string): string {
+  const paragraphs = report
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  return [...new Set(paragraphs)].join("\n\n");
+}
+
+/**
+ * Compose the final user-visible report.
+ * 全部成功时只保留最后一条结论（不逐任务铺开）；存在失败/待修复任务时
+ * 逐任务保留并附一行简短标注，避免把失败静默吞掉。
+ */
 export function formatFinalTaskReports(reports: readonly TaskReport[]): string {
   const latestByTask = new Map<string, TaskReport>();
   for (const report of reports) latestByTask.set(report.taskId, report);
+  const retained = [...latestByTask.values()];
+
+  const hasIssues = retained.some((report) => report.status === "failed" || report.verificationWarning);
+  if (!hasIssues) {
+    const last = retained[retained.length - 1];
+    return last ? dedupeParagraphs(last.report) : "";
+  }
 
   const seenReports = new Set<string>();
   const finalReports: string[] = [];
-  for (const report of latestByTask.values()) {
-    const paragraphs = report.report
-      .split(/\n\s*\n/)
-      .map((paragraph) => paragraph.trim())
-      .filter(Boolean);
-    const uniqueParagraphs = [...new Set(paragraphs)];
-    const text = uniqueParagraphs.join("\n\n") || "(无报告内容)";
+  for (const report of retained) {
+    // 存在失败/待修复任务时，成功任务的报告不再逐条铺开（完成进度由警告汇总给出）。
+    const isIssue = report.status === "failed" || Boolean(report.verificationWarning);
+    if (!isIssue) continue;
+    const text = dedupeParagraphs(report.report);
     const key = text.replace(/\s+/g, " ").trim();
-    if (seenReports.has(key)) continue;
-    seenReports.add(key);
     // 失败但已放行后继：如实标注，避免最终汇报把它读成成功。
     // 已落盘但验证未通过：任务算完成，只标注需要修复的警告。
     const failureNote = report.status === "failed"
-      ? (report.failureKind === "verification" ? "（验证未通过，已放行后继）" : "（任务失败，已放行后继）")
+      ? (report.failureKind === "verification" ? "（验证未通过）" : "（任务失败）")
       : report.verificationWarning
-        ? "（改动已落盘；验证/测试未通过，待修复）"
+        ? "（验证未通过，待修复）"
         : "";
-    finalReports.push(failureNote ? `${failureNote}\n\n${text}` : text);
+    if (!key) {
+      if (failureNote && !seenReports.has(failureNote)) {
+        seenReports.add(failureNote);
+        finalReports.push(failureNote);
+      }
+      continue;
+    }
+    if (seenReports.has(key)) continue;
+    seenReports.add(key);
+    finalReports.push(failureNote ? `${failureNote} ${text}` : text);
   }
   return finalReports.join("\n\n");
 }
@@ -133,6 +167,33 @@ export function classifyFailureReport(content: string): TaskFailureKind | undefi
   if (!FAILURE_SIGNAL.test(verdict)) return undefined;
   if (IMPLEMENTATION_FAILURE_SIGNAL.test(verdict)) return "implementation";
   return VERIFICATION_FAILURE_SIGNAL.test(verdict) ? "verification" : "implementation";
+}
+
+/**
+ * 对验证/测试失败做归因：失败用例所属文件是否与本任务改动文件集合相交。
+ *
+ * - 报告文本明确说明失败与基线一致/既有失败 → 'unrelated'（PREEXISTING_
+ *   FAILURE_MENTION 命中即视为报告自证既有失败）；
+ * - 失败用例文件路径与本任务改动文件（touchedPaths）相交 → 'regression'；
+ * - 其余无法确证 → 'unknown'（按无关处理，显式标注不确定性，不判失败）。
+ *
+ * 归因只决定证据记录与汇总标注：unrelated/unknown 不判任务失败，也不因
+ * dependsOn 级联阻塞下游；regression 是同一实施任务内部继续修复的信号。
+ */
+export function attributeVerificationFailure(
+  report: string,
+  touchedPaths: readonly string[],
+): FailureAttribution {
+  // /g 正则的 lastIndex 有状态，先复位再测试，避免跨调用误判。
+  PREEXISTING_FAILURE_MENTION.lastIndex = 0;
+  const preexisting = PREEXISTING_FAILURE_MENTION.test(report);
+  PREEXISTING_FAILURE_MENTION.lastIndex = 0;
+  if (preexisting) return "unrelated";
+  if (touchedPaths.length === 0) return "unknown";
+  const touched = new Set(touchedPaths.map((p) => p.replace(/\\/g, "/")));
+  const mentionsTouched = [...touched].some((p) => report.includes(p));
+  if (mentionsTouched) return "regression";
+  return "unknown";
 }
 
 /** 从失败报告中摘录首个含失败信号的片段，作为汇总文案里的简短失败原因。 */

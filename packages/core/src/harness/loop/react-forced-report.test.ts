@@ -39,7 +39,7 @@ describe("forcedFinalReport", () => {
     vi.mocked(chatCompletionStream).mockReset();
   });
 
-  it("提示词要求 Markdown 报告，Markdown 回答原样返回", async () => {
+  it("提示词要求停止搜索、基于已有证据写报告，报告原样返回", async () => {
     const report = [
       "## Searched",
       "- `src/` glob",
@@ -52,12 +52,22 @@ describe("forcedFinalReport", () => {
     const out = await forcedFinalReport(makeCtx(), "iteration cap");
     expect(out).toBe(report);
     const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
-    expect(instruction.content).toMatch(/Markdown/);
-    // 统一四段契约：结论 → 发现+证据 → 已验证/仅判断 → 未覆盖。
-    expect(instruction.content).toContain("fixed order, four parts");
-    expect(instruction.content).toContain("the conclusion");
-    expect(instruction.content).toContain("what this run did not cover");
+    // 行为约束：停止搜索、不调用工具、仅基于已有证据、partial 标注。
+    expect(instruction.content).toContain("Stop searching now");
+    expect(instruction.content).toContain("Do not call any tools");
+    expect(instruction.content).toContain("ONLY on the evidence already gathered");
     expect(instruction.content).toContain("label them as partial");
+    // 强制报告同样遵循简洁、格式与验证要求。
+    expect(instruction.content).toContain("Reports are for people to read");
+    expect(instruction.content).toContain("concise, plain language");
+    expect(instruction.content).toContain("Format the reply as Markdown");
+    expect(instruction.content).toContain("Never claim that something passed unless it was verified");
+    expect(instruction.content).not.toContain("Do not list changed files or symbols");
+    expect(instruction.content).not.toContain("`file:line` or one key command line");
+    expect(instruction.content).not.toContain("verified (tests/typecheck/command) versus judgment");
+    // 不再强制固定四段顺序与 Markdown 标题。
+    expect(instruction.content).not.toContain("fixed order, four parts");
+    expect(instruction.content).not.toContain("Markdown headings");
   });
 
   it("空回答时回退到历史中已有的 assistant 文本", async () => {

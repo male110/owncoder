@@ -212,7 +212,7 @@ export function assertSpecMutationAllowed(ctx: ToolContext, relPath: string): To
   if (!ctx.workflow.modes.spec.allowSpecFiles) {
     return fail("Spec mode: file writes disabled in settings");
   }
-  // save_spec/save_design/save_tasks 通过各自的安全写入与审批闸门受控落盘。
+  // save_spec/save_design 通过各自的安全写入与审批闸门受控落盘。
   // 普通 write_file/apply_patch 不能绕过 docs 中的 Spec 公共文档 owner 约束。
   if (isControlledSpecDocPath(relPath)) {
     return fail("Spec requirement/design documents must be written with save_spec/save_design");
@@ -224,7 +224,7 @@ export function assertSpecMutationAllowed(ctx: ToolContext, relPath: string): To
   if (relPath.toLowerCase().endsWith(".md")) return null;
   // 源代码等其他文件保持只读，守住 Spec 模式不改源码的契约
   return fail(
-    `Spec mode is read-only for source files. Writable: project \`docs/<feature>-requirement.md\` / \`docs/<feature>-design.md\` via save_spec/save_design, session-private \`.owncoder/specs/.../\` via save_tasks, and generic \`.md\` deliverables via write_file. Got ${relPath}.`,
+    `Spec mode is read-only for source files. Writable: project \`docs/<feature>-requirement.md\` / \`docs/<feature>-design.md\` via save_spec/save_design, and generic \`.md\` deliverables via write_file. Got ${relPath}.`,
   );
 }
 

@@ -8,6 +8,7 @@
  * （会话运行时、全局配置与宿主桥接）。
  */
 import type { ChatAttachment } from "@owncoder/llm";
+import type { TaskDecompositionDto } from "@owncoder/shared";
 import type { SystemWorkflowConfig } from "@owncoder/settings";
 import type { CodemapImpact, CodemapSearchHit, IndexClient } from "@owncoder/index";
 import { runAgentLoop, type AgentLoopResult, type TurnEvent } from "./harness/loop.ts";
@@ -211,10 +212,22 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     ? new ProjectInformationChanges(workspaceRoot) : undefined;
   let startMaintenance: ((retained?: ReadonlySet<string>) => void) | undefined;
   let reviewCheckpointId: string | undefined;
+  // 本轮任务分解快照：收尾时挂到最终 assistant 行，UI 历史区据此把分解卡片
+  // 渲染在用户输入之后、本轮报告之前（与落盘的 task_decomposition 事件同源）。
+  let taskDecomposition: TaskDecompositionDto | undefined;
   // 本轮统一事件出口：补 sessionId、持久化、进 projector 并转发宿主；代理循环与项目信息起草器共用。
   const loopEventSink = (ev: TurnEventInput) => {
     const stamped = stampTurnEvent(ev, sessionId);
     persistEvent(stamped);
+    if (stamped.type === "task_decomposition") {
+      taskDecomposition = {
+        intent: stamped.intent,
+        userConstraints: stamped.userConstraints,
+        tasks: stamped.tasks,
+        relevantHistory: stamped.relevantHistory,
+        fallback: stamped.fallback,
+      };
+    }
     // 将事件传递给 projector
     projector.handleEvent(stamped);
 
@@ -352,6 +365,18 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
         metadata,
       });
     }
+    // 失败/中止轮同样保留本轮分解快照：挂到本轮最后一条 assistant 行，
+    // 让界面在报告（或错误占位）之前仍能回看任务分解。
+    if (taskDecomposition) {
+      for (let i = r.history.length - 1; i >= 0; i--) {
+        const row = r.history[i];
+        if (row?.role === "assistant") {
+          row.taskDecomposition = taskDecomposition;
+          break;
+        }
+        if (row?.role === "user") break;
+      }
+    }
     // 用户手动中断：紧跟一条合成 user 消息，把「未完成 + 用户中断」写进
     // 送给 LLM 的历史（下一轮的历史注入块最新位置），界面隐藏。
     if (isAborted) {
@@ -456,6 +481,7 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     const lastMsg = r.history[r.history.length - 1];
     if (lastMsg && lastMsg.role === "assistant") {
       lastMsg.metadata = metadata;
+      if (taskDecomposition) lastMsg.taskDecomposition = taskDecomposition;
       if (taskRef && specTaskStarted && result.specTaskOutcome?.status === "completed" && !ctx.abortController.signal.aborted) {
         const link = `[tasks.md](${taskRef.path})`;
         const report = (lastMsg.content?.trim() ? lastMsg.content : result.assistantText).trimEnd();

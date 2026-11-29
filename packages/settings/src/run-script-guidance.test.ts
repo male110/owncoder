@@ -29,14 +29,19 @@ describe("Agent evidence-first discipline", () => {
   });
 
   it("delegates exploration to Explore subagents instead of inline search tools", () => {
-    // 探索外包契约：executor 没有搜索工具，调研全部走 dispatch_agent。
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/No inline exploration/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/no search tools/i);
+    // 探索路由契约：executor 没有专用搜索工具，调研默认走 dispatch_agent，bash 用于执行与验证。
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Exploration routing/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/no dedicated search tools of your own/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/dispatch_agent/);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/bash is for execution and verification/i);
+    // 窄事实豁免仅限运行时/环境状态；文件内容/符号定位必须派发 Explore，旧的无限制豁免不得回潮。
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/narrow-fact exemption covers \*\*runtime\/environment state only\*\*/i);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/Reading file contents or locating a symbol\/definition\/reference is \*\*never\*\* a narrow fact/i);
+    expect(BUILTIN_AGENT_PROMPT).not.toContain("legitimate way to confirm a narrow fact when it is faster than a dispatch");
     // 单一交付的调研/审查只发一个综合 Explore 简报，不得为并行而拆分。
     expect(BUILTIN_AGENT_PROMPT).toMatch(/One assignment, one dispatch/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/do not split a single assignment merely for parallel execution/i);
-    expect(BUILTIN_AGENT_PROMPT).toMatch(/must be submitted as a self-contained brief via `dispatch_agent`/);
+    expect(BUILTIN_AGENT_PROMPT).toMatch(/as the default, submitted as a self-contained brief/);
     // 报告即证据：Explore 报告确认的路径/符号/行号足以直接动手，不重读、不二次派发复核。
     expect(BUILTIN_AGENT_PROMPT).toMatch(/Explore reports serve as authoritative evidence/i);
     expect(BUILTIN_AGENT_PROMPT).toMatch(/sufficient to proceed; there is no need to re-read files/i);

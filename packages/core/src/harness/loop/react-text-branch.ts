@@ -12,7 +12,7 @@ import { selectNextPendingTask, type TaskFailureKind } from "../../plans.ts";
 import { resetOutputTrackingForNewTask, updateStateAfterResponse } from "./termination.ts";
 import { shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
 import { isExplorationComplete } from "./react-steps.ts";
-import { classifyFailureReport, isolateMessagesForNextTask } from "./task-reports.ts";
+import { attributeVerificationFailure, classifyFailureReport, isolateMessagesForNextTask } from "./task-reports.ts";
 import { buildUpstreamRelay } from "./upstream-relay.ts";
 import { lastAssistantSummaryFromHistory } from "./react-prompt.ts";
 import {
@@ -242,11 +242,18 @@ export async function advanceTask(
   outcome: { status: "completed" | "failed"; report: string; failureKind?: TaskFailureKind },
 ): Promise<TextBranchOutcome> {
   const task = ctx.currentTask!;
-  // 已执行且有改动落盘：测试/验证失败不判 failed，降级为完成 + 警告明细。
+  // 验证/测试失败先归因：与本任务改动无关（或无法确证）的失败只是证据，
+  // 不判任务失败，也不因 dependsOn 级联阻塞下游（失败本就不阻断后继）。
+  const taskTouched = (ctx.toolCtx?.touchedPaths ?? []).slice(ctx.taskTouchedBaseline);
+  const attribution = outcome.status === "failed" && outcome.failureKind === "verification"
+    ? attributeVerificationFailure(outcome.report, taskTouched)
+    : undefined;
+  const evidenceOnly = attribution === "unrelated" || attribution === "unknown";
+  // 已执行且有改动落盘：测试/验证失败不判 failed，降级为完成 + 一句警告。
   const landed = outcome.status === "failed" && taskHasDiskChanges(ctx);
-  const status = landed ? "completed" : outcome.status;
-  const report = landed
-    ? `${outcome.report}\n\n⚠️ 本任务改动已落盘，但验证/测试未通过：不标记为失败，请按上述明细修复后复核。`
+  const status = landed || evidenceOnly ? "completed" : outcome.status;
+  const report = landed || evidenceOnly
+    ? `${outcome.report}\n\n⚠️ 验证未通过（改动已落盘，待修复）。`
     : outcome.report;
   task.status = status;
   task.result = report;
@@ -254,6 +261,7 @@ export async function advanceTask(
   task.failureKind = failureKind;
   ctx.taskReports.push({
     taskId: task.id, executionGuidance: task.executionGuidance, status, failureKind, report,
+    ...(attribution && { failureAttribution: attribution }),
     ...(landed && { verificationWarning: outcome.failureKind ?? "verification" }),
   });
   logReasoningStep(ctx.reasoningTrace, {
@@ -270,7 +278,6 @@ export async function advanceTask(
   isolateMessagesForNextTask(ctx.messages, ctx.messagePrefixLen);
   ctx.postToolTextNudgeCount = 0;
   ctx.consecutiveReadonlyIters = 0;
-  ctx.sameFileReads.clear();
   ctx.prevIterHadToolCalls = false;
   // 下一任务的落盘基线：从此刻起新增的 touchedPaths 才算它的产出。
   ctx.taskTouchedBaseline = ctx.toolCtx?.touchedPaths?.length ?? 0;

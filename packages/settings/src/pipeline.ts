@@ -164,11 +164,10 @@ export const REACT_STEP_METAS: ReactStepMeta[] = [
     id: "stuck_detect",
     label: "Stuck Detection",
     labelZh: "卡顿检测",
-    description: "Detect repeated tool fingerprints, consecutive read-only, or same-file re-reads.",
-    descriptionZh: "检测重复工具指纹、连续只读、同文件重复读取。",
+    description: "Detect repeated tool fingerprints or consecutive read-only iterations.",
+    descriptionZh: "检测重复工具指纹、连续只读迭代。",
     paramFields: [
       { key: "maxRepeat", label: "重复工具上限", type: "number", min: 1, max: 50 },
-      { key: "maxReadCount", label: "同文件读取上限", type: "number", min: 1, max: 10 },
       { key: "maxReadonlyIters", label: "连续只读上限", type: "number", min: 1, max: 200 },
       { key: "maxPagesPerFile", label: "单文件分页上限", type: "number", min: 1, max: 100 },
     ],
@@ -246,9 +245,9 @@ export function defaultReactSteps(): ReactStepConfig[] {
     { id: "budget_check", enabled: true, params: { startIter: 6, interval: 3, maxChars: 24000 } },
     { id: "llm_call", enabled: true, params: { maxRetries: 2 } },
     { id: "parse_response", enabled: true, params: {} },
-    // maxReadonlyIters / maxReadCount 默认 0 = 不限制读取。
+    // maxReadonlyIters 默认 0 = 不限制读取。
     // 读取是收集证据的手段，不应在任务中途掐断；失控保护交给 maxRepeat（相同指纹）。
-    { id: "stuck_detect", enabled: true, params: { maxRepeat: 2, maxReadCount: 0, maxReadonlyIters: 0 } },
+    { id: "stuck_detect", enabled: true, params: { maxRepeat: 2, maxReadonlyIters: 0 } },
     { id: "tool_cap", enabled: true, params: { maxTotal: 200 } },
     { id: "git_snapshot", enabled: true, params: {} },
     { id: "tool_exec", enabled: true, params: { parallel: true } },
@@ -275,7 +274,6 @@ export const PipelineNodeParamsSchema = z
     /** Loop termination thresholds (consumed in T6/T7); defaults applied at consumption site. */
     maxRepeatToolCalls: z.number().int().min(1).optional(),
     maxTotalToolCalls: z.number().int().min(1).optional(),
-    maxSameFileReads: z.number().int().min(1).optional(),
     maxConsecutiveReadonlyIters: z.number().int().min(1).optional(),
     maxEmptyResponses: z.number().int().min(1).optional(),
     /** Max distinct pages (different offsets) per file before stuck detection fires. */

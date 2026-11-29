@@ -4,10 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { assertSessionArtifactPath, readActiveMeta, readPlanFile, sessionArtifactDir } from "./plans.ts";
-import { featureDirRel, getSpecStatus, listSpecs, phaseFileName, publicPhaseRel, readFeatureState, readSpecPhase, saveSpec, writeFeatureState } from "./specs.ts";
+import { featureDirRel, getSpecStatus, listSpecs, phaseFileName, publicPhaseRel, readFeatureState, readSpecPhase, saveSpec, saveTasks, stageForPhase, writeFeatureState } from "./specs.ts";
 import { toolSaveDesign } from "./harness/tools/save-design.ts";
 import { toolSaveSpec } from "./harness/tools/save-spec.ts";
-import { toolSaveTasks } from "./harness/tools/save-tasks.ts";
 import { executeTool } from "./harness/execute.ts";
 import { buildSpecWorkflowUpdate } from "./harness/loop/document-workflow.ts";
 import { prepareSpecTaskExecution } from "./session-specs.ts";
@@ -23,9 +22,8 @@ const taskList = (label: string) => `# ${label} 任务\n\n- [ ] 实施登录\n  
 
 describe("会话产物隔离", () => {
   it("同名文档分属不同会话目录，读取严格隔离", async () => {
-    const a = context("a"); const b = context("b");
-    expect((await toolSaveTasks(a, "login", taskList("A"))).ok).toBe(true);
-    expect((await toolSaveTasks(b, "login", taskList("B"))).ok).toBe(true);
+    await saveTasks(root, "login", taskList("A"), "a");
+    await saveTasks(root, "login", taskList("B"), "b");
     const aPath = `${featureDirRel("login", "a")}/tasks.md`;
     const bPath = `${featureDirRel("login", "b")}/tasks.md`;
     expect(aPath).not.toBe(bPath);
@@ -70,7 +68,8 @@ describe("会话产物隔离", () => {
     expect((await toolSaveDesign(a, "login", design)).ok).toBe(true);
     expect(await readSpecPhase(root, "login", "design", "a")).toContain(design);
     await expect(prepareSpecTaskExecution(ownerHost, taskPath, "unused", "a")).rejects.toThrow();
-    expect((await toolSaveTasks(a, "login", taskList("A"))).ok).toBe(true);
+    await saveTasks(root, "login", taskList("A"), "a");
+    await writeFeatureState(root, "login", stageForPhase("tasks"), "a");
     expect(owner.mode).toBe("spec");
     expect(owner.activeTaskPath).toBeNull();
     expect((await listSpecs(root, "a"))[0]?.phases).toEqual(["spec", "design", "tasks"]);
@@ -99,7 +98,6 @@ describe("会话产物隔离", () => {
     expect((await toolSaveDesign({ ...context("a"), specDesignGeneration }, feature, "# A 设计\n\nR1: 登录流程")).ok).toBe(true);
     const snapshot = await readSpecDesignSnapshot(root, feature, "a");
     expect(snapshot).not.toBeNull();
-    const ctx = { ...context("a"), specDesignFollowup: true, specTaskGeneration: snapshot };
     const path = `${featureDirRel(feature, "a")}/tasks.md`;
     const content = taskList("A");
     const bypass = await executeTool(context("a"), {
@@ -109,22 +107,23 @@ describe("会话产物隔离", () => {
     await expect(readSpecPhase(root, feature, "tasks", "a")).rejects.toThrow();
 
     await fs.appendFile(join(root, publicPhaseRel(feature, "design")), "\nUpdate design.\n");
-    expect((await toolSaveTasks(ctx, feature, taskList("A"))).ok).toBe(true);
+    await saveTasks(root, feature, taskList("A"), "a");
+    await writeFeatureState(root, feature, stageForPhase("tasks"), "a");
     expect((await readFeatureState(root, feature, "a"))?.stage).toBe("awaiting_tasks_approval");
-    expect((await toolSaveTasks({ ...ctx, specRequirementsFollowup: true }, "other", taskList("Other"))).ok).toBe(true);
+    await saveTasks(root, "other", taskList("Other"), "a");
     await expect(readSpecPhase(root, feature, "tasks", "b")).rejects.toThrow();
-    expect((await toolSaveTasks({ ...ctx, sessionId: "b" }, feature, taskList("B"))).ok).toBe(true);
+    await saveTasks(root, feature, taskList("B"), "b");
     expect(await readSpecPhase(root, feature, "tasks", "a")).toContain("# A 任务");
     expect(await readSpecPhase(root, feature, "tasks", "b")).toContain("# B 任务");
   });
 
-  it("三个保存工具在写开关关闭时仍接受空正文", async () => {
+  it("两个保存工具在写开关关闭时仍接受空正文", async () => {
     const ctx = context("a");
     ctx.workflow = {
       ...BUILTIN_WORKFLOW,
       modes: { ...BUILTIN_WORKFLOW.modes, spec: { ...BUILTIN_WORKFLOW.modes.spec, allowSpecFiles: false } },
     };
-    for (const save of [toolSaveTasks, toolSaveDesign, toolSaveSpec]) {
+    for (const save of [toolSaveDesign, toolSaveSpec]) {
       expect((await save(ctx, "draft", "")).ok).toBe(true);
     }
   });
@@ -142,7 +141,7 @@ describe("会话产物隔离", () => {
   });
 
   it("通用工具读取和嵌套工具不能绕过外国文档路径", async () => {
-    expect((await toolSaveTasks(context("a"), "foreign-doc", taskList("A"))).ok).toBe(true);
+    await saveTasks(root, "foreign-doc", taskList("A"), "a");
     const aPath = `${featureDirRel("foreign-doc", "a")}/tasks.md`;
     for (const name of ["read_file", "write_file", "read_outline"]) {
       const result = await executeTool(context("b"), { id: name, name, arguments: { file_path: aPath, content: "伪造" }, rawArguments: "{}" });

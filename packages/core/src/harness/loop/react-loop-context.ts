@@ -76,8 +76,6 @@ export interface ReActLoopContext {
   // ── 由 reactSteps 派生的配置 ──
   llmMaxRetries: number;
   maxConsecutiveReadonlyIters: number;
-  /** 同文件重复读上限（stuck_detect.maxReadCount）：超过即拦截同文件读取。 */
-  maxSameFileReads: number;
   toolExecParallel: boolean;
   docDeliverableEnabled: boolean;
   gitSnapshotEnabled: boolean;
@@ -132,11 +130,6 @@ export interface ReActLoopContext {
   // ── 工具计数 ──
   totalToolCalls: number;
   consecutiveReadonlyIters: number;
-  /**
-   * 同文件读取计数（归一化路径 → 成功读取次数）。超过 maxSameFileReads 的
-   * 读取被拦截；写操作与任务切换时清空对应条目/整表。
-   */
-  sameFileReads: Map<string, number>;
   // ── 文档交付物 / 交还用户停止状态 ──
   documentDelivered: boolean;
   deliveredDocName: string;

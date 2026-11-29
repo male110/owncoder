@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { summarizeArgs } from "./tool-card-utils";
+import { summarizeArgs, toolResultText } from "./tool-card-utils";
 
 describe("summarizeArgs: search", () => {
   it("grep shows the pattern, effective path, and supplied filters", () => {
@@ -46,5 +46,39 @@ describe("summarizeArgs: search", () => {
     const out = summarizeArgs("search_code", { query: "x", glob });
     expect(out).toHaveLength("x in ".length + 60 + 1);
     expect(out.endsWith("…")).toBe(true);
+  });
+});
+
+describe("toolResultText: 失败卡片兜底原因", () => {
+  const fallback = "工具执行失败（无详细信息）";
+
+  it("status=error 且 output 为空/undefined/纯空白时返回兜底文案", () => {
+    expect(toolResultText("error", undefined, fallback)).toBe(fallback);
+    expect(toolResultText("error", "", fallback)).toBe(fallback);
+    expect(toolResultText("error", "  \n\t", fallback)).toBe(fallback);
+  });
+
+  it("缺少详情时附带工具名及完整调用参数", () => {
+    const tool = {
+      name: "glob",
+      args: { file_path: "maku-framework", pattern: "**/BaseEntity.java" },
+    };
+    for (const output of [undefined, "", "  \n\t"]) {
+      expect(toolResultText("error", output, fallback, tool)).toBe(
+        `${fallback}\nglob {"file_path":"maku-framework","pattern":"**/BaseEntity.java"}`,
+      );
+    }
+  });
+
+  it("status=error 且有真实错误文本时原样返回，不追加兜底或参数", () => {
+    const err = "Error: ENOENT: maku-framework 不存在\n底层详细信息";
+    expect(toolResultText("error", err, fallback, { name: "glob", args: {} })).toBe(err);
+  });
+
+  it("成功/跳过/运行中状态保持原行为：空 output 不产生结果区文本", () => {
+    expect(toolResultText("done", undefined, fallback)).toBeUndefined();
+    expect(toolResultText("done", "", fallback)).toBe("");
+    expect(toolResultText("skipped", undefined, fallback)).toBeUndefined();
+    expect(toolResultText("running", "部分输出", fallback)).toBe("部分输出");
   });
 });

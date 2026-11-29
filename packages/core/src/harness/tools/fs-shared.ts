@@ -1,7 +1,7 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
-import { extname, isAbsolute } from "node:path";
+import { extname, isAbsolute, relative, resolve } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { ToolContext, ToolResult } from "./types.ts";
 import { normalizeInputPath, normalizeRel, toAbs } from "./shared.ts";
@@ -11,6 +11,26 @@ import { normalizeInputPath, normalizeRel, toAbs } from "./shared.ts";
  * 目录扫描跳过判断、行读取器关闭、变更结果构造、编辑路径解析、特性名推断。
  * 各工具实现见同目录 read-file.ts / grep.ts / apply-patch.ts 等独立文件。
  */
+
+/** 搜索工具的词法边界与真实路径边界；允许工作区内部链接，拒绝越界目标。 */
+export async function assertSearchPathInside(workspaceRoot: string, target: string): Promise<void> {
+  const inside = (root: string, path: string) => {
+    const rel = relative(root, path);
+    if (isAbsolute(rel) || rel.split(/[/\\]/u).includes("..")) {
+      throw new Error(`路径超出工作区：${target}（工作区：${workspaceRoot}）`);
+    }
+  };
+  inside(resolve(workspaceRoot), resolve(target));
+  inside(await fs.realpath(workspaceRoot), await fs.realpath(target));
+}
+
+export function searchErrorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code && !error.message.includes(code) ? `${code}: ${error.message}` : error.message;
+  }
+  return String(error) || "未知错误";
+}
 
 /** Whole-file reads (no offset/limit) are rejected at or above this size; call read_outline first. */
 export const WHOLE_FILE_READ_BYTES = 10_000;
@@ -42,6 +62,19 @@ export function isSkipDirName(name: string): boolean {
   if (name.startsWith(".")) return true;
   if (SKIP_SCAN_DIRS.has(name)) return true;
   return process.platform === "win32" && SKIP_SCAN_DIRS.has(name.toLowerCase());
+}
+
+/**
+ * 默认搜索遍历额外跳过的目录（文档/站点/发布产物）：grep/glob 从工作区
+ * 根遍历时跳过，减少无关命中；但用户显式指定这些目录（或其子路径）为
+ * 搜索根时放行——显式路径优先于软忽略。与 SKIP_SCAN_DIRS 的硬过滤
+ * （node_modules/dist 等，显式根也跳过）区分。
+ */
+export const SOFT_SKIP_SCAN_DIRS = new Set(["website", "docs", "release"]);
+
+export function isSoftSkipDirName(name: string): boolean {
+  if (SOFT_SKIP_SCAN_DIRS.has(name)) return true;
+  return process.platform === "win32" && SOFT_SKIP_SCAN_DIRS.has(name.toLowerCase());
 }
 
 export function closeLineReader(

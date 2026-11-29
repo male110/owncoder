@@ -50,7 +50,7 @@ test("formatFinalTaskReports composes every retained task report", () => {
 
   const text = formatFinalTaskReports(reports);
 
-  assert.equal(text, "Changed file A.\n\n（任务失败，已放行后继）\n\nBlocked on missing credential.");
+  assert.equal(text, "（任务失败） Blocked on missing credential.");
   assert.doesNotMatch(text, /本次对话最终报告/);
   assert.doesNotMatch(text, /进度/);
 });
@@ -59,7 +59,7 @@ test("formatFinalTaskReports annotates verification failures as released", () =>
   const text = formatFinalTaskReports([
     { taskId: "task_1", executionGuidance: "Verify", status: "failed", failureKind: "verification", report: "测试失败：2 个用例未通过。" },
   ]);
-  assert.equal(text, "（验证未通过，已放行后继）\n\n测试失败：2 个用例未通过。");
+  assert.equal(text, "（验证未通过） 测试失败：2 个用例未通过。");
 });
 
 test("formatFinalTaskReports keeps one final report for a single task and removes repeated paragraphs", () => {
@@ -81,7 +81,7 @@ test("formatFinalTaskReports removes identical report text but preserves distinc
     { taskId: "task_1", executionGuidance: "A", status: "completed", report: "相同结论" },
     { taskId: "task_2", executionGuidance: "B", status: "completed", report: " 相同结论 " },
     { taskId: "task_3", executionGuidance: "C", status: "failed", report: "不同的失败报告" },
-  ]), "相同结论\n\n（任务失败，已放行后继）\n\n不同的失败报告");
+  ]), "（任务失败） 不同的失败报告");
 });
 
 test("formatFinalTaskReports returns an empty body when no reports were retained", () => {

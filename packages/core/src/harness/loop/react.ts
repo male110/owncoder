@@ -28,7 +28,6 @@ import { modelNeedsLoopNudge } from "./continuation-intent.ts";
 import {
   MAX_CONSECUTIVE_READONLY_ITERS,
   MAX_REPEAT_TOOL_CALLS,
-  MAX_SAME_FILE_READS,
   MAX_TOTAL_TOOL_CALLS,
   findClosestToolName,
   stepBool,
@@ -71,7 +70,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     maxRepeatToolCalls: _mrt,
     maxTotalToolCalls: _mttc,
     maxConsecutiveReadonlyIters: _mcri,
-    maxSameFileReads: _msfr,
     // Legacy stuck-detect knobs kept on ReActLoopArgs for API compatibility.
     maxPagesPerFile: _mpf,
     maxRedundantRangesPerFile: _mrr,
@@ -101,10 +99,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     _mttc ?? stepNum(reactSteps, "tool_cap", "maxTotal", MAX_TOTAL_TOOL_CALLS);
   const maxConsecutiveReadonlyIters =
     _mcri ?? stepNum(reactSteps, "stuck_detect", "maxReadonlyIters", MAX_CONSECUTIVE_READONLY_ITERS);
-  // 同文件重复读上限（stuck_detect.maxReadCount，UI 暴露的"同文件读取上限"）：
-  // 超过该次数的同文件读取被拦截——内容已在上下文，重读只是浪费迭代。
-  const maxSameFileReads =
-    _msfr ?? stepNum(reactSteps, "stuck_detect", "maxReadCount", MAX_SAME_FILE_READS);
   const llmMaxRetries = stepNum(reactSteps, "llm_call", "maxRetries", 2);
   const stuckDetectEnabled = stepEnabled(reactSteps, "stuck_detect");
   const gitSnapshotEnabled = stepEnabled(reactSteps, "git_snapshot");
@@ -182,7 +176,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     turnInformationTask,
     llmMaxRetries,
     maxConsecutiveReadonlyIters,
-    maxSameFileReads,
     toolExecParallel,
     docDeliverableEnabled,
     gitSnapshotEnabled,
@@ -213,9 +206,6 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     turnSnapshot: null,
     totalToolCalls: 0,
     consecutiveReadonlyIters: 0,
-    // 同文件读取计数（按归一化路径）：超过 maxSameFileReads 即拦截；
-    // 写操作与任务切换时清空。
-    sameFileReads: new Map<string, number>(),
     // 写入 PRD/TDD 等文档交付物后置 true，停止后续自动生成，等待用户确认
     documentDelivered: false,
     deliveredDocName: "",
@@ -636,9 +626,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // 已收集到的发现，而不是空占位语。未启用（主循环）时沿用历史摘要兜底。
   let finalText: string;
   if (isExploreLoop && opts.forcedFinalReportOnLimit) {
-    // Explore 子代理调研循环：过渡性文本（"现在读取X…"）不算报告，一律按
-    // Searched-Findings-Gaps 报告契约强制收口，维持 blocked，让父级看到
-    // partial 标注（发现可能不完整是事实）。
+    // Explore 子代理调研循环：过渡性文本（"现在读取X…"）不算报告，一律
+    // 按最终报告契约强制收口，维持 blocked，让父级看到 partial 标注
+    // （发现可能不完整是事实）。
     const forced = await forcedFinalReportWithStatus(ctx, blockedReason);
     finalText = forced.text;
   } else if (opts.forcedFinalReportOnLimit && !ctx.lastAssistant.trim()) {

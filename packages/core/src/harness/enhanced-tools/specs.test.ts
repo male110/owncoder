@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SAVE_DESIGN_TOOL_DEF, SAVE_TASKS_TOOL_DEF } from "./specs.ts";
+import { SAVE_DESIGN_TOOL_DEF } from "./specs.ts";
 
 function contentDescription(tool: typeof SAVE_DESIGN_TOOL_DEF): string {
   const parameters = tool.function.parameters as { properties: { content: { description: string } } };
@@ -19,9 +19,4 @@ describe("Spec save tool guidance", () => {
     expect(guidance).toContain("If the requirements define R/FR identifiers, trace each in the design");
   });
 
-  it("bases tasks on the recommendation without assuming unresolved decisions are approved", () => {
-    const guidance = contentDescription(SAVE_TASKS_TOOL_DEF);
-    expect(guidance).toContain("Use the recommended design as the baseline");
-    expect(guidance).toContain("list a clarification task rather than scheduling the dependent implementation");
-  });
 });

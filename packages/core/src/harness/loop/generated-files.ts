@@ -11,7 +11,6 @@ const FILE_WRITE_TOOLS = new Set([
   "apply_patch",
   "save_spec",
   "save_design",
-  "save_tasks",
   "save_experience",
 ]);
 

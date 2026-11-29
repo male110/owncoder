@@ -15,7 +15,6 @@ import { emitStage } from "../stages.ts";
 import type { AgentLoopOpts } from "../types.ts";
 import {
   applyTaskEvent,
-  formatVerificationFailureNotice,
   normalizeVerificationResult,
   type TaskRunState,
   type VerificationResult,
@@ -51,9 +50,7 @@ export function sealPostVerifyFailure(
     schedulerState.blocked = true;
     schedulerState.blockedReason = detail;
   }
-  const terminalReason = hasDiskChanges
-    ? `验证未通过（改动已落盘，任务按完成处理，请修复后复核）：${detail}`
-    : detail;
+  const terminalReason = hasDiskChanges ? "验证未通过（改动已落盘，待修复）。" : detail;
 
   if (schedulerState.taskRunState) {
     let next: TaskRunState = applyTaskEvent(schedulerState.taskRunState, {
@@ -68,11 +65,6 @@ export function sealPostVerifyFailure(
       reason: terminalReason,
     });
     schedulerState.taskRunState = next;
-    const notice = formatVerificationFailureNotice(next);
-    if (notice && schedulerState.lastAssistant !== undefined) {
-      const current = schedulerState.lastAssistant?.trim() ?? "";
-      schedulerState.lastAssistant = current ? `${current}\n\n${notice}` : notice;
-    }
   }
 }
 

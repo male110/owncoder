@@ -296,11 +296,8 @@ export async function runTaskDecompose(
 
     // Push the decomposition result into messages if provided
     if (messages) {
-      const taskBlocks = answer.tasks.map((task, taskIndex) => {
-        const deps = task.dependsOn && task.dependsOn.length > 0
-          ? `, dependsOn: ${task.dependsOn.join(", ")}`
-          : "";
-        const heading = `Task ${taskIndex + 1} (${task.id}${deps}): ${task.title || task.executionGuidance || "(no execution guidance)"}`;
+      const taskBlocks = answer.tasks.map((task) => {
+        const heading = `Task: ${task.title || task.executionGuidance || "(no execution guidance)"}`;
         const taskContext = [
           task.executionGuidance ? `  Execution guidance (how to carry out this task): ${task.executionGuidance}` : "",
         ].filter(Boolean).join("\n");

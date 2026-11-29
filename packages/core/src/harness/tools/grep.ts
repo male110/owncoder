@@ -3,8 +3,8 @@ import { createInterface } from "node:readline";
 import { extname, join } from "node:path";
 import { redactSecrets, isRedactionEnabled } from "../redact.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
-import { assertInside, escapeRegExp, fail, normalizeRel, ok, toAbs } from "./shared.ts";
-import { closeLineReader, createGlobMatcher, GREP_MAX_FILE_BYTES, isSkipDirName, matchesFileType } from "./fs-shared.ts";
+import { escapeRegExp, fail, normalizeRel, ok, toAbs } from "./shared.ts";
+import { assertSearchPathInside, closeLineReader, createGlobMatcher, GREP_MAX_FILE_BYTES, isSkipDirName, isSoftSkipDirName, matchesFileType, searchErrorDetail } from "./fs-shared.ts";
 
 const GREP_BINARY_PROBE_BYTES = 8000;
 
@@ -181,6 +181,8 @@ export type GrepOutputMode = "content" | "files_with_matches" | "count";
  * 所有字段可选；不传时保持原有默认行为（content、忽略大小写、命中即停）。
  */
 export interface GrepOptions {
+  /** 探索层不应用默认忽略规则、文件大小与文件名过滤。 */
+  unrestricted?: boolean;
   // Glob include-filter，相对搜索目录解析，例如 `**` 下任意 .ts 或多后缀花括号写法。
   glob?: string;
   /** 文件类型过滤（rg --type），如 "ts"、"py"、"rust"。 */
@@ -223,8 +225,8 @@ function firstLine(value: string): string {
 export async function toolGrep(
   ctx: ToolContext,
   pattern: string,
-  path: string,
-  maxResults: number,
+  path: string = ".",
+  maxResults: number = 0,
   options?: GrepOptions,
 ): Promise<ToolResult> {
   if (!pattern || !pattern.trim()) {
@@ -237,6 +239,7 @@ export async function toolGrep(
     );
   }
   for (const [value, label] of [
+    [maxResults, "maxResults"],
     [options?.headLimit, "head_limit"],
     [options?.offset, "offset"],
   ] as const) {
@@ -264,15 +267,20 @@ export async function toolGrep(
   const typeFilter = options?.type && options.type.trim() ? options.type.trim() : undefined;
 
   const root = toAbs(ctx.workspaceRoot, path);
-  assertInside(ctx.workspaceRoot, root);
-  // 用户显式指定的搜索起点：即使它本身（或其后代）命中 .gitignore/extraIgnore
-  // 也不跳过——显式路径优先于忽略规则。node_modules/.git 等硬过滤仍生效。
+  try {
+    await assertSearchPathInside(ctx.workspaceRoot, root);
+    const info = await fs.stat(root);
+    if (!info.isDirectory() && !info.isFile()) return fail(`grep 路径不是目录或普通文件：${path}`);
+  } catch (error) {
+    return fail(`grep 无法访问 "${path}"：${searchErrorDetail(error)}`);
+  }
+  // 显式路径及后代优先于所有忽略规则。
   const explicitRootRel = normalizeRel(ctx.workspaceRoot, root);
   const isExplicitRoot = (rel: string): boolean =>
     rel === explicitRootRel || (explicitRootRel !== "" && rel.startsWith(`${explicitRootRel}/`));
   // limit bounds the returned entries; scans stop as soon as the cap is hit (0 = unlimited).
   const rawLimit = options?.headLimit ?? maxResults;
-  const limit = rawLimit === 0 ? Number.POSITIVE_INFINITY : rawLimit > 0 ? Math.floor(rawLimit) : 40;
+  const limit = rawLimit === 0 ? Number.POSITIVE_INFINITY : rawLimit;
   const offset = options?.offset ?? 0;
   const showLineNumbers = options?.showLineNumbers ?? true;
   const onlyMatching = mode === "content" && (options?.onlyMatching ?? false);
@@ -286,7 +294,12 @@ export async function toolGrep(
   let done = false;
   const redactEnabled = isRedactionEnabled(ctx.workflow);
   const redactedGrepFiles = new Set<string>();
-  const ignoreRules = await loadWorkspaceIgnoreRules(
+  const diagnostics: string[] = [];
+  const visited = new Set<string>();
+  const finish = (output: string): ToolResult => diagnostics.length
+    ? fail(`${output}\n[grep 未完整扫描]\n${diagnostics.join("\n")}`)
+    : ok(output);
+  const ignoreRules = options?.unrestricted ? [] : await loadWorkspaceIgnoreRules(
     ctx.workspaceRoot,
     ctx.workflow.index?.extraIgnore ?? [],
   );
@@ -316,11 +329,13 @@ export async function toolGrep(
   async function scanFile(file: string, rel: string): Promise<void> {
     if (reachedCap()) return;
     try {
+      ctx.signal?.throwIfAborted();
+      await assertSearchPathInside(ctx.workspaceRoot, file);
       const st = await fs.stat(file);
-      if (!st.isFile() || st.size > GREP_MAX_FILE_BYTES) return;
+      if (!st.isFile()) return;
       const name = file.split(/[/\\]/).pop() ?? "";
-      if (shouldSkipGrepFilename(name)) return;
-      if (await fileLooksBinary(file)) return;
+      if (!options?.unrestricted && (st.size > GREP_MAX_FILE_BYTES || shouldSkipGrepFilename(name))) return;
+      if (!options?.unrestricted && await fileLooksBinary(file)) return;
 
       let fileHadRedaction = false;
       let fileMatchCount = 0;
@@ -428,21 +443,28 @@ export async function toolGrep(
         redactedGrepFiles.add(rel);
         console.log(`[redact grep] ${rel}: grep 结果已脱敏`);
       }
-    } catch {
-      /* skip unreadable files */
+    } catch (error) {
+      if (ctx.signal?.aborted) throw error;
+      diagnostics.push(`${file}: ${searchErrorDetail(error)}`);
     }
   }
 
   async function walk(dir: string): Promise<void> {
+    ctx.signal?.throwIfAborted();
     if (reachedCap()) return;
     let st;
     try {
+      await assertSearchPathInside(ctx.workspaceRoot, dir);
       st = await fs.stat(dir);
-    } catch {
+      const canonical = await fs.realpath(dir);
+      if (visited.has(canonical)) return;
+      visited.add(canonical);
+    } catch (error) {
+      diagnostics.push(`${dir}: ${searchErrorDetail(error)}`);
       return;
     }
     const rel = normalizeRel(ctx.workspaceRoot, dir);
-    const exempt = isExplicitRoot(rel);
+    const exempt = options?.unrestricted || isExplicitRoot(rel);
     if (st.isFile()) {
       if (!exempt && pathIgnored(rel, false, ignoreRules)) return;
       const name = dir.split(/[/\\]/).pop() ?? "";
@@ -456,16 +478,24 @@ export async function toolGrep(
     let items;
     try {
       items = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      diagnostics.push(`${dir}: ${searchErrorDetail(error)}`);
       return;
     }
     for (const it of items) {
+      ctx.signal?.throwIfAborted();
       if (reachedCap()) return;
-      if (isSkipDirName(it.name)) continue;
       const full = join(dir, it.name);
       const childRel = normalizeRel(ctx.workspaceRoot, full);
-      const childExempt = isExplicitRoot(childRel);
+      const childExempt = options?.unrestricted || isExplicitRoot(childRel);
+      if (it.isDirectory() && !childExempt && isSkipDirName(it.name)) continue;
+      if (it.isSymbolicLink()) {
+        await walk(full);
+        continue;
+      }
       if (it.isDirectory()) {
+        // 软忽略（website/docs/release）：默认遍历跳过，显式搜索根放行。
+        if (!childExempt && isSoftSkipDirName(it.name)) continue;
         if (!childExempt && pathIgnored(childRel, true, ignoreRules)) continue;
         await walk(full);
       } else if (it.isFile()) {
@@ -480,28 +510,28 @@ export async function toolGrep(
 
   if (mode === "files_with_matches") {
     const files = matchedFiles.slice(offset, offset + limit);
-    if (files.length === 0) return ok("No files found");
+    if (files.length === 0) return finish("No files found");
     const truncated = matchedFiles.length - offset > files.length;
     const notice = truncated
       ? `\n[${files.length} files shown, result truncated — narrow file_path or raise maxResults/head_limit to see more]`
       : "";
-    return ok(files.join("\n") + notice);
+    return finish(files.join("\n") + notice);
   }
 
   if (mode === "count") {
     const lines = countLines.slice(offset, offset + limit);
-    if (lines.length === 0) return ok("No matches");
+    if (lines.length === 0) return finish("No matches");
     const truncated = countLines.length - offset > lines.length;
     const notice = truncated
       ? `\n[${lines.length} files shown, result truncated — narrow file_path or raise maxResults/head_limit to see more]`
       : "";
-    return ok(lines.join("\n") + notice);
+    return finish(lines.join("\n") + notice);
   }
 
-  if (hits.length === 0) return ok("No matches");
+  if (hits.length === 0) return finish("No matches");
   const truncated = Number.isFinite(limit) && hits.length >= limit;
   const notice = truncated
     ? `\n[${hits.length} matches shown, result truncated — narrow file_path or raise maxResults to see more]`
     : "";
-  return ok(hits.join("\n") + notice);
+  return finish(hits.join("\n") + notice);
 }

@@ -26,9 +26,15 @@ describe("分析报告的请求与响应格式链路", () => {
     vi.mocked(chatCompletionStream).mockImplementation(async (_model, messages, options) => {
       const systemText = messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
       expect(systemText).not.toMatch(/report the result in one sentence/i);
-      expect(systemText).toContain("Markdown headings (## / ###)");
-      expect(systemText).toContain("bullet or numbered lists");
-      expect(systemText).toContain("fenced code blocks");
+      // 系统消息应包含简洁、格式与验证要求。
+      expect(systemText).toContain("Reports are for people to read");
+      expect(systemText).toContain("concise, plain language");
+      expect(systemText).toContain("Format the reply as Markdown");
+      expect(systemText).toContain("Never claim that something passed unless it was verified");
+      expect(systemText).not.toContain("Do not list changed files or symbols");
+      expect(systemText).not.toContain("natural handoff to a colleague");
+      expect(systemText).not.toContain("`file:line` or one key command line");
+      expect(systemText).not.toContain("Markdown headings (## / ###)");
       for (let end = 1; end <= report.length; end++) options?.onDelta?.(report.slice(0, end));
       return {
         choices: [{ message: { role: "assistant", content: report }, finish_reason: "stop" }],

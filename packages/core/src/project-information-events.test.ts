@@ -7,6 +7,7 @@ import type { ModelRef } from "@owncoder/settings";
 import { prepareTurnProjectInformation } from "./harness/loop/project-information-preflight.ts";
 import type { AgentLoopOpts, TurnEventInput } from "./harness/loop/types.ts";
 import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
+import { readWorkspaceProjectInformation } from "./project-information.ts";
 
 vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletion: vi.fn() }));
 
@@ -35,12 +36,19 @@ it("起草期间通过既有回合通道透出阶段、思考与只读工具事�
   const opts = {
     workspaceRoot: root, sessionId: "s", turnId: "t", userMessage: "介绍这个项目",
     onEvent: (ev: TurnEventInput) => events.push(ev),
+    loadProjectInformationSnapshot: () => readWorkspaceProjectInformation(root),
     draftProjectInformation: createProjectInformationDraftCoordinator({
       workspaceRoot: root, sessionId: "s", turnId: "t",
       onEvent: (ev: TurnEventInput) => events.push(ev),
     }),
   } as unknown as AgentLoopOpts;
-  await prepareTurnProjectInformation(opts, {} as ModelRef, true);
+  expect(await prepareTurnProjectInformation(opts, {} as ModelRef, true)).toEqual({ status: "drafted", pending: [] });
+  const snapshot = opts.projectInformationSnapshot;
+  expect(snapshot?.status).toBe("available");
+  if (snapshot?.status === "available") {
+    expect(snapshot.text).toMatch(/^# .+ 架构与代码生成约定$/mu);
+    expect(snapshot.text).toContain("- 仓库定位：src/");
+  }
 
   const types = events.map(({ type }) => type);
   expect(types[0]).toBe("stage_start");

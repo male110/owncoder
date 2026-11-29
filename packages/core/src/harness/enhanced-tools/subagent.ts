@@ -19,16 +19,16 @@ export const DISPATCH_AGENT_TOOL_DEF: ToolDef = {
   function: {
     name: "dispatch_agent",
     description:
-      "Dispatch a read-only research task to a subagent that runs in an isolated context. " +
-      "The subagent runs in an isolated context: its search hits and full-file reads stay there, and only its final report returns to this context. " +
-      "The subagent's report is not shown to the user — relay the essentials in your own final report (conclusion; findings with evidence; verified vs judged; not covered), never paste it wholesale. " +
+      "Dispatch a read-only research task to a subagent that runs in an isolated context: " +
+      "its search hits and full-file reads stay there, and only its final report returns to this context. " +
+      "The subagent's report is not shown to the user — relay the essentials in your own final report, never paste it wholesale. " +
       "This is your only exploration path: you have no search tools of your own (no grep/glob/symbol search, no web search). " +
       "Dispatch \"Explore\" whenever a fact you need is not already established in context — locating files, finding symbols, tracing call chains, or looking up external errors/docs. " +
       "It reads excerpts rather than whole files, so it locates code and evidence; it does not review or audit code. " +
       "The subagent's deliverable is a research report (read-only tool whitelist); implementation work — edits, builds, tests — stays with you. " +
       "Use read_file only for paths already established (edit targets, plan references, Explore report citations); for an edit whose site is already known, go straight to read_file and skip the pre-flight dispatch. " +
       "Designing the brief — the subagent's scope comes entirely from how you word the `task`, so narrow the ask to the concrete output you need next: " +
-      "name the anchors you already know (exact symbols, file paths, identifiers) so it goes straight there instead of searching; " +
+      "name the anchors you already know (exact symbols, file paths, identifiers) so it goes straight there instead of searching — confirmed anchors from the active task's executionGuidance are also forwarded to the subagent automatically, but still name the scope in the brief; " +
       "declare the in-scope files or modules when the question touches a broad area, since anything you leave unnamed may be treated as out of scope; " +
       "make the brief concrete and self-contained and state what the answer must establish. " +
       "Do not duplicate work: when a returned Explore report already establishes a fact with path:line citations, act on those citations instead of dispatching the same question again. " +
@@ -46,7 +46,8 @@ export const DISPATCH_AGENT_TOOL_DEF: ToolDef = {
           type: "string",
           description:
             "The concrete research question or search request for the subagent. Include exact symbols, file paths, or identifiers when known, and what the answer must establish. " +
-            "Name the in-scope files or modules when the question touches a broad area — the subagent goes there directly and treats the rest of the repository as out of scope.",
+            "Name the in-scope files or modules when the question touches a broad area — the subagent goes there directly and treats the rest of the repository as out of scope. " +
+            "For a single, well-defined question a short 3-5 line brief is enough: goal (what to answer) + known anchors (path:line, if any) + the question/expected output; multi-file, cross-module or unclear-scope explorations still need the full brief.",
         },
         relevantHistory: {
           type: "string",

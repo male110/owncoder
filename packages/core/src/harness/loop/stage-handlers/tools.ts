@@ -114,7 +114,6 @@ async function runToolLoop(ctx: StageHandlerContext): Promise<void> {
     correctionCount: state.correctionCount,
     maxRepeatToolCalls: loopParams.maxRepeatToolCalls,
     maxTotalToolCalls: loopParams.maxTotalToolCalls,
-    maxSameFileReads: loopParams.maxSameFileReads,
     maxConsecutiveReadonlyIters: loopParams.maxConsecutiveReadonlyIters,
     maxEmptyResponses: loopParams.maxEmptyResponses,
     maxPagesPerFile: loopParams.maxPagesPerFile,

@@ -194,4 +194,14 @@ describe("dispatch_agent — 简报范围引导（对齐 Codex well-scoped deleg
     expect(desc).toMatch(/Name the in-scope files or modules when the question touches a broad area/);
     expect(desc).toMatch(/treats the rest of the repository as out of scope/);
   });
+
+  it("task 参数描述允许单一明确问题用 3-5 行短 brief，复杂探索仍需完整 brief", () => {
+    const params = DISPATCH_AGENT_TOOL_DEF.function.parameters as {
+      properties: { task: { description: string } };
+    };
+    const desc = params.properties.task.description;
+    expect(desc).toMatch(/a short 3-5 line brief is enough/);
+    expect(desc).toMatch(/goal \(what to answer\) \+ known anchors \(path:line, if any\) \+ the question\/expected output/);
+    expect(desc).toMatch(/multi-file, cross-module or unclear-scope explorations still need the full brief/);
+  });
 });

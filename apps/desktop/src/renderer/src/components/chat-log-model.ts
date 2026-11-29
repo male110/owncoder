@@ -11,7 +11,8 @@ export type LogBlock =
   | { kind: "user"; turn: ChatTurnDto }
   | { kind: "assistant"; turn: ChatTurnDto }
   | { kind: "tools"; items: ChatTurnDto[] }
-  | { kind: "process"; items: ChatTurnDto[] };
+  | { kind: "process"; items: ChatTurnDto[] }
+  | { kind: "decompose"; turn: ChatTurnDto };
 
 export type ChatItem =
   | { kind: "block"; block: LogBlock; key: string };
@@ -49,7 +50,6 @@ const TOOL_LABELS: Record<string, MsgId> = {
   save_experience: "保存经验",
   save_spec: "保存需求规格",
   save_design: "保存技术设计",
-  save_tasks: "保存任务清单",
   list_specs: "列出 Spec",
   analyze_issue: "分析问题",
   report_blocker: "报告阻塞",
@@ -98,7 +98,6 @@ export function toolStatusLabel(
     search_code: "搜索代码",
     search_symbols: "搜索符号",
     bash: "运行命令",
-    save_tasks: "保存任务清单",
     list_specs: "列出 Spec",
     repo_map: "生成仓库地图",
     git_status: "查看 Git 状态",
@@ -156,9 +155,19 @@ export function buildLogBlocks(
       }
     }
 
+    // 本轮分解快照挂在最终 assistant 行上；分解块固定排在用户输入之后、
+    // 执行过程/报告之前（执行中与结束后位置一致）。
+    const decomposeTurn = round.find((t) => t.taskDecomposition);
+    const pushDecompose = () => {
+      if (decomposeTurn) out.push({ kind: "decompose", turn: withOwner(decomposeTurn) });
+    };
+
     if (active || finalIdx < 0) {
       for (const t of round) {
-        if (t.role === "user") out.push({ kind: "user", turn: withOwner(t) });
+        if (t.role === "user") {
+          out.push({ kind: "user", turn: withOwner(t) });
+          pushDecompose();
+        }
         if (t.role === "tool") {
           const last = out[out.length - 1];
           if (last?.kind === "tools") last.items.push(t);
@@ -200,7 +209,10 @@ export function buildLogBlocks(
       process.push(t);
     }
 
-    if (userTurn) out.push({ kind: "user", turn: userTurn });
+    if (userTurn) {
+      out.push({ kind: "user", turn: userTurn });
+      pushDecompose();
+    }
     if (process.length > 0) out.push({ kind: "process", items: process });
     if (finalTurn) out.push({ kind: "assistant", turn: withOwner(finalTurn) });
   });
@@ -246,7 +258,7 @@ export function buildChatItems(blocks: LogBlock[]): ChatItem[] {
       items.push({ kind: "block", block: b, key: firstId ? `process-${firstId}` : `process-${i}` });
       continue;
     }
-    if (b.kind !== "user" && b.kind !== "assistant") continue;
+    if (b.kind !== "user" && b.kind !== "assistant" && b.kind !== "decompose") continue;
     const key = b.turn.id ?? `b-${b.kind}-${i}-${b.turn.content.slice(0, 24)}`;
     items.push({ kind: "block", block: b, key });
   }

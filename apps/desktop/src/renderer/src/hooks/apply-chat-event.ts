@@ -54,6 +54,17 @@ function isDecomposing(chat: ChatStore, sid: string | undefined): boolean {
   return runtime?.currentStage === "decompose" || runtime?.liveStatus === t("正在分解任务…");
 }
 
+/**
+ * 轮次收口后保留的实时事件集合：只留任务分解卡片。
+ *
+ * 工具 / subagent 过程在轮次结束后由已提交 history 经 buildLogBlocks 出块，
+ * 继续留在 liveEvents 会让 chat-log-live-footer 在最终报告下方重复渲染工具
+ * 记录；语义与 chat-store 的 resetTurnState 保持一致。
+ */
+export function sealLiveEventsAfterTurn<T extends { kind: string }>(events: T[]): T[] {
+  return events.filter((event) => event.kind === "decompose");
+}
+
 function notifyDecomposeFailure(chat: ChatStore, sid: string | undefined): void {
   chat.patchLiveState((rt) => {
     if (rt.stopping || rt.decomposeFailureNotified) return {};
@@ -329,13 +340,11 @@ export function applyChatEvent(
     if (ev.metadata?.aborted === true) return;
     // 正文由 sendChat 的已提交 history 渲染；structured 只在实时结果先于 history 时暂存。
     chat.pushStructuredMessage(ev.parts, ev.metadata, sid);
-    // 清除流式正文、旧过程快照和结构化临时副本。完成的工具过程从 history 构造折叠块。
+    // 清除流式正文、旧过程快照、结构化临时副本以及工具 / subagent 过程卡片。
+    // 完成的工具过程统一由已提交 history 构造折叠块，避免在最终报告下方重复出现。
     // 保留 decompose 事件：任务分解折叠条在回合结束后仍常驻，
     // 下一次分解会经 pushDecompose 替换旧的。
-    chat.setLiveEvents(
-      (events) => events.filter((event) => event.kind !== "structured" && event.kind !== "text" && event.kind !== "thinking"),
-      sid,
-    );
+    chat.setLiveEvents(sealLiveEventsAfterTurn, sid);
     chat.markSessionCompleted(sid);
   }
 }

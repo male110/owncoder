@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, memo } from "react";
 import type { PendingTool } from "../../store/chat-store";
 import { useI18n } from "../../i18n";
-import { parseDiffStat, formatToolArgs, summarizeArgs, readFileParams } from "./tool-card-utils";
+import { parseDiffStat, formatToolArgs, summarizeArgs, readFileParams, toolResultText } from "./tool-card-utils";
 
 // ── LiveToolCard (current turn) ───────────────────────────────────────────────
 
@@ -33,6 +33,8 @@ function LiveToolCardImpl({ tool }: { tool: PendingTool }) {
   const diff    = isWrite && tool.output ? parseDiffStat(tool.output) : null;
   const argSummary = summarizeArgs(tool.name, tool.args);
   const readParams = isRead ? readFileParams(tool.args) : "";
+  // 失败时恒显示结果区：output 为空/纯空白则展示兜底失败原因，避免只剩参数区
+  const resultText = toolResultText(tool.status, tool.output, t("工具执行失败（无详细信息）"), tool);
 
   return (
     <div className={`tool-card live ${running ? "running" : tool.status}`}>
@@ -71,7 +73,7 @@ function LiveToolCardImpl({ tool }: { tool: PendingTool }) {
         <span className="activity-chev">{open ? "▾" : "▸"}</span>
       </button>
 
-      {open && (tool.output || running || Object.keys(tool.args).length > 0) ? (
+      {open && (resultText || running || Object.keys(tool.args).length > 0) ? (
         <div className="tool-card-body" ref={bodyRef}>
           {Object.keys(tool.args).length > 0 ? (
             <div className="tool-card-content-wrap">
@@ -79,15 +81,15 @@ function LiveToolCardImpl({ tool }: { tool: PendingTool }) {
               <pre>{formatToolArgs(tool.args)}</pre>
             </div>
           ) : null}
-          {tool.output ? (
+          {resultText ? (
             <div className="tool-card-content-wrap">
               <div className="tool-card-result-label">{t("结果")}</div>
-              <pre>{tool.output}</pre>
+              <pre>{resultText}</pre>
               <button
                 type="button"
                 className="tool-card-copy-btn"
                 onClick={() => {
-                  navigator.clipboard.writeText(tool.output || "");
+                  navigator.clipboard.writeText(resultText || "");
                 }}
                 title={t("复制内容")}
               >

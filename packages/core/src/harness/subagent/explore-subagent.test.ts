@@ -89,17 +89,30 @@ test("Explore prompt 不再要求 Final Report 标题（runner 统一包装）",
   assert.ok(prompt.includes("clear conclusion"));
 });
 
-test("Explore prompt 引用式报告契约：每条结论附路径+行范围+预算内原文摘录", () => {
+test("Explore prompt 报告契约：路径+行号引用，不再强制摘录格式", () => {
   const prompt = buildExploreSubagentPrompt();
-  // 引用式结构：结论 → path:Lx-Ly → ≤3 行带行号前缀的 verbatim 摘录。
-  assert.ok(prompt.includes("workspace-relative file paths and line numbers in the form `path:Lx-Ly`"));
-  assert.ok(prompt.includes("verbatim excerpt of up to 3 source lines"));
-  assert.ok(prompt.includes("prefixed with its original line number"));
-  // 硬预算：全部摘录合计约 ≤1500 字符。
-  assert.ok(/1500 characters/.test(prompt));
-  // 摘录可能过期：patch 前必须重新 read_file。
+  // 实质要求保留：路径+行号引用、明确结论。
+  assert.ok(prompt.includes("workspace-relative file paths and line numbers"));
+  assert.ok(prompt.includes("clear conclusion"));
+  // 摘录可能过期：patch 前必须重新 read_file（实质提醒保留）。
   assert.ok(prompt.includes("Excerpts may go stale"));
   assert.ok(/read_file a file again before patching it/.test(prompt));
+  // 报告面向父级代理：保留路径行号，复用唯一英文契约。
+  assert.ok(prompt.includes("This report is for the parent agent, not the user"));
+  assert.ok(prompt.includes("Format the reply as Markdown"));
+  assert.ok(prompt.includes("Reports are for people to read"));
+  assert.ok(prompt.includes("concise, plain language"));
+  assert.ok(prompt.includes("Never claim that something passed unless it was verified"));
+  assert.ok(!prompt.includes("Do not list changed files or symbols"));
+  const reportTool = allEnhancedTools({ mode: "agent", exploreLoop: true })
+    .find(t => t.function.name === "submit_report");
+  assert.ok(reportTool?.function.description.includes("Reports are for people to read"));
+  assert.ok(reportTool?.function.description.includes("Format the reply as Markdown"));
+  assert.ok(reportTool?.function.description.includes("Never claim that something passed unless it was verified"));
+  // 已删：path:Lx-Ly 强制形式、≤3 行 verbatim 摘录、1500 字符预算等格式骨架。
+  assert.ok(!prompt.includes("path:Lx-Ly"));
+  assert.ok(!prompt.includes("verbatim excerpt of up to 3 source lines"));
+  assert.ok(!/1500 characters/.test(prompt));
   // 旧策略（不复述读过的内容）已反转。
   assert.ok(!prompt.includes("Include code snippets only when the exact text is load-bearing"));
   assert.ok(!prompt.includes("do not recap code you merely read"));
@@ -146,4 +159,22 @@ test("Explore prompt 任务 intake：收到上游 brief 先细化，锚点修正
   }
   // 报告契约要求锚点修正显式可见，父级据此修正计划。
   assert.ok(/a silent correction is wasted work/.test(prompt));
+});
+
+test("Explore prompt 已确认锚点小节：有锚点渲染独立段，空锚点整节省略", () => {
+  const withAnchors = buildExploreSubagentPrompt({}, undefined, [
+    "packages/core/src/harness/loop.ts:369-371 (dispatchSubagent)",
+    "packages/core/src/harness/tools/fs-shared.ts",
+  ]);
+  assert.ok(withAnchors.includes("=== 任务分解阶段已确认锚点 ==="));
+  assert.ok(withAnchors.includes("不要重新定位或重复探索"));
+  assert.ok(withAnchors.includes("- packages/core/src/harness/loop.ts:369-371 (dispatchSubagent)"));
+  assert.ok(withAnchors.includes("- packages/core/src/harness/tools/fs-shared.ts"));
+  // 既有纪律措辞不受影响。
+  assert.ok(withAnchors.includes("Search breadth: focused"));
+  assert.ok(withAnchors.includes("One principle: read less"));
+  for (const empty of [undefined, [], ["", "   "]]) {
+    const prompt = buildExploreSubagentPrompt({}, undefined, empty);
+    assert.ok(!prompt.includes("任务分解阶段已确认锚点"));
+  }
 });

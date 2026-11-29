@@ -113,6 +113,22 @@ describe("runTaskDecompose — relevantHistory 本地兜底", () => {
     expect(result.fallback).toBe(false);
   });
 
+  it("分解注入块不含任务编号（内部 id 与位置序号均不注入）", async () => {
+    mockedStream.mockResolvedValue({ choices: [{ message: { content: decomposeJson() } }] } as never);
+    const messages: { role: string; content: string }[] = [];
+    await runTaskDecompose(
+      makeOpts([], tmpDir), {} as never, new Tracer(), new MemoryManager(), createReasoningTrace(), contextBudgets(BUILTIN_WORKFLOW),
+      undefined, messages as never,
+    );
+    const block = messages.map((m) => m.content).join("\n");
+    expect(block).toContain("Task decomposition");
+    expect(block).toContain("定位");
+    expect(block).not.toContain("t1");
+    expect(block).not.toMatch(/Task \d/);
+    expect(block).not.toContain("dependsOn");
+    expect(block).not.toContain("ID:");
+  });
+
   it("fallback evidence is bounded even when one read is huge", async () => {
     const hugeHistory: ChatTurn[] = [
       { role: "tool", toolName: "read_file", content: `Read src/auth.ts (lines 1-900 of 900)\\n${"validateToken ".repeat(5000)}` },

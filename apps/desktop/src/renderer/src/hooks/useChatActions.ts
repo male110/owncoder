@@ -14,6 +14,7 @@ import { getFocusSessionId } from "../store/focus-session";
 import { resolveComposerDraftText, useUiStore } from "../store/ui-store";
 import { isVerificationGateError, toAppError } from "../components/ErrorBanner";
 import { isDefaultSessionTitle } from "../utils/sessionTitle";
+import { sealLiveEventsAfterTurn } from "./apply-chat-event";
 import {
   dequeueMessage,
   enqueueMessage,
@@ -226,7 +227,11 @@ export function useChatActions(deps: {
     // The durable history returned by sendChat is authoritative. Clear the
     // streamed turn before applying it; otherwise a late turn_complete event
     // can leave the old assistant text beside the committed reply.
-    chat.setLiveEvents(() => [], sid);
+    // 保留 decompose 事件：任务分解折叠条在回合结束、最终报告之后仍常驻
+    // （与 apply-chat-event 的 turn_complete 分支保持一致），下一次分解会经
+    // pushDecompose 替换旧卡片。工具 / subagent 过程由已提交 history 出块，
+    // 不留在 liveEvents，否则会在最终报告下方重复渲染。
+    chat.setLiveEvents(sealLiveEventsAfterTurn, sid);
     // History-protection: never let `applyChatResult` wipe a non-empty
     // conversation. The backend is expected to return the full session
     // history in `res.history`, but if it returns a shorter list (backend

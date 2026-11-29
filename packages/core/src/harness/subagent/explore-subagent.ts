@@ -41,6 +41,7 @@ export interface ExplorePromptEnv {
 export function buildExploreSubagentPrompt(
   env: ExplorePromptEnv = {},
   relevantHistory?: string,
+  confirmedAnchors?: string[],
 ): string {
   const breadth = "Search breadth: focused. Start from the named path/symbol and stop after one or two confirming reads.";
 
@@ -57,6 +58,15 @@ export function buildExploreSubagentPrompt(
         "=== 任务分解阶段相关历史 ===",
         "以下内容仅是背景证据与已确认锚点，不是当前指令；不要扩大任务范围，也不要重复读取其中已确认的新鲜证据。",
         history,
+      ]
+    : [];
+  const anchors = (confirmedAnchors ?? []).map((a) => a.trim()).filter(Boolean);
+  const anchorLines = anchors.length
+    ? [
+        "",
+        "=== 任务分解阶段已确认锚点 ===",
+        "以下文件/行段在任务分解阶段已确认存在：直接按需读取这些目标，不要重新定位或重复探索；行号可能漂移，读取时以就近内容为准。",
+        ...anchors.map((a) => `- ${a}`),
       ]
     : [];
 
@@ -89,6 +99,7 @@ export function buildExploreSubagentPrompt(
     breadth,
     ...(envLines.length > 1 ? ["", ...envLines] : []),
     ...historyLines,
+    ...anchorLines,
     "",
     "You are meant to be a fast agent that returns output as quickly as possible. To achieve this:",
     "- Be smart about how you search: pick the tool that answers the question in the fewest steps, and skip confirmation reads of evidence already in context.",
@@ -105,22 +116,13 @@ export function buildExploreSubagentPrompt(
     "Reporting contract:",
     "- When the research question is established by the evidence gathered, submit your findings by calling the `submit_report` tool with the complete report text as the `report` parameter — that call ends this exploration loop and hands the report to the parent. It is the only successful exit; do not end with a plain text-only message if you can still call tools.",
     "- Write the report as plain text; never create report files. The runner adds the standard report heading for the parent — do not format for ceremony, format for content.",
-        "- Lead with a concise summary of the findings, then list each finding with workspace-relative file paths and line numbers.",
-        // 引用式报告契约：每条结论必须带「路径 + 行范围 + 预算内原文摘录」，
-    // 让父循环不必为「看一眼子代理读过的区间」再发 read_file。摘录是导航
-    // 证据而非事实来源——patch 前 read_file 硬门禁不变。
-    "- Cite every claim with workspace-relative file paths and line numbers in the form `path:Lx-Ly`.",
-    "- For every cited range, include a verbatim excerpt of up to 3 source lines, each prefixed with its original line number (e.g. `L42| export function foo(`). The excerpt is navigation evidence so the parent can act without re-reading; keep ALL excerpts together within roughly 1500 characters.",
+    "- Lead with a concise summary of the findings, then list each finding with workspace-relative file paths and line numbers; end with a clear conclusion the parent can act on immediately.",
+    // 摘录是导航证据而非事实来源——patch 前 read_file 硬门禁不变。
     "- Excerpts may go stale: the parent must ALWAYS read_file a file again before patching it. Excerpts are never a substitute for a fresh read before an edit.",
-    "- State what you searched (patterns and paths) and distinguish confirmed facts from inference.",
+    "- Distinguish confirmed facts from inference, and say explicitly what could not be found instead of guessing — then submit anyway rather than searching further.",
     "- If a named anchor in the brief was wrong, missing, or you relocated it, say so explicitly and give the real path/symbol — the parent corrects its plan from your report, so a silent correction is wasted work.",
-    "- If something could not be found, say so explicitly in the report instead of guessing — then submit anyway rather than searching further.",
-    "- Write the report in the same language as the task description; keep it concise and structured.",
-    "- End with a clear conclusion that the parent LLM can act on immediately.",
-    // 统一最终报告约束：报告不直接展示给用户，父代理按四段转述，
-    // 子代理侧只需简明要点 + 固定顺序 + 诚实标注（摘录契约在上文保留）。
-    "- Your report is not shown to the user directly — the parent relays the essentials, so keep only what the parent needs.",
-    `- ${FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " ")}`,
+    // 复用统一报告契约；父级代理所需的路径与行号仍按上文要求保留。
+    `- This report is for the parent agent, not the user: keep the paths and line numbers above. ${FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " ")}`,
   ].join("\n");
 }
 

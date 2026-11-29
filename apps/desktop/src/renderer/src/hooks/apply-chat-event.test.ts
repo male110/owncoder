@@ -306,6 +306,39 @@ describe("applyChatEvent streaming / turn_complete", () => {
  * simulate agent file edit -> verification failure -> UI taskRun/liveStatus
  * (failed / repairing) via the same applyChatEvent entry the hook uses.
  */
+describe("applyChatEvent 工具失败详情", () => {
+  beforeEach(() => resetChat());
+
+  it.each([false, true])("完整保留失败输出，包括头部原因；子代理=%s", (grouped) => {
+    const subagent = grouped ? { id: "sub-1", agentType: "Explore", task: "find" } : undefined;
+    const output = "Error: ENOENT: maku-framework 不存在\n" + "诊断详情\n".repeat(10_000);
+    apply({ type: "tool_start", sessionId: "s1", id: "t-1", name: "glob", args: { file_path: "maku-framework", pattern: "**/BaseEntity.java" }, subagent });
+    apply({ type: "tool_end", sessionId: "s1", id: "t-1", name: "glob", ok: false, output, subagent });
+
+    const event = useChatStore.getState().liveEvents[0];
+    const tool = event?.kind === "tool" ? event.tool : event?.kind === "subagent" ? event.group.tools[0] : undefined;
+    expect(tool).toMatchObject({ status: "error", output });
+  });
+
+  it.each([false, true])("后到空失败事件不会覆盖已有原因，新的真实原因仍会更新；子代理=%s", (grouped) => {
+    const subagent = grouped ? { id: "sub-1", agentType: "Explore", task: "find" } : undefined;
+    const output = "Error: glob 路径不存在：maku-framework (ENOENT)";
+    const result = { type: "tool_end" as const, sessionId: "s1", id: "t-1", name: "glob", ok: false, subagent };
+    const currentTool = () => {
+      const event = useChatStore.getState().liveEvents[0];
+      return event?.kind === "tool" ? event.tool : event?.kind === "subagent" ? event.group.tools[0] : undefined;
+    };
+    apply({ type: "tool_start", sessionId: "s1", id: "t-1", name: "glob", args: {}, subagent });
+    apply({ ...result, output });
+    for (const empty of ["", " \n\t"]) {
+      apply({ ...result, output: empty });
+      expect(currentTool()).toMatchObject({ status: "error", output });
+    }
+    apply({ ...result, output: "Error: 新的真实原因" });
+    expect(currentTool()?.output).toBe("Error: 新的真实原因");
+  });
+});
+
 describe("applyChatEvent subagent grouping", () => {
   beforeEach(() => resetChat());
 
@@ -318,7 +351,9 @@ describe("applyChatEvent subagent grouping", () => {
       apply({ type: "stage_done", sessionId: "s1", id: "planner-1", nodeType: "subagent", label: "Planner finished", ok });
       expect(useChatStore.getState().liveEvents[0]).toMatchObject({ kind: "subagent", group: { input, status: ok ? "done" : "error" } });
       apply({ type: "turn_complete", sessionId: "s1", parts: [], metadata: {} } as ChatEventDto);
-      expect(useChatStore.getState().liveEvents[0]).toMatchObject({ kind: "subagent", group: { input } });
+      // 轮次收口只保留 decompose：subagent / 工具过程改由已提交 history 出块，
+      // 否则会在最终报告下方重复渲染探索卡片。
+      expect(useChatStore.getState().liveEvents).toEqual([]);
     },
   );
 

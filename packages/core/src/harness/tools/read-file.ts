@@ -2,7 +2,8 @@ import { promises as fs, createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { redactSecrets, isRedactionEnabled } from "../redact.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
-import { assertInside, fail, formatWithLines, normalizeRel, toAbs } from "./shared.ts";
+import { fail, formatWithLines, normalizeRel, toAbs } from "./shared.ts";
+import { assertSearchPathInside, searchErrorDetail } from "./fs-shared.ts";
 
 function readRangeHeader(startLine: number, endLine: number, totalLines: number): string {
   const parts = [`[lines ${startLine}-${endLine} of ${totalLines}]`];
@@ -15,25 +16,26 @@ function readRangeHeader(startLine: number, endLine: number, totalLines: number)
 
 export async function toolRead(
   ctx: ToolContext,
-  path: string,
+  path: string = ".",
   offset = 0,
   limit = 0,
 ): Promise<ToolResult> {
   const abs = toAbs(ctx.workspaceRoot, path);
-  assertInside(ctx.workspaceRoot, abs);
   let stat: Awaited<ReturnType<typeof fs.stat>>;
   try {
+    await assertSearchPathInside(ctx.workspaceRoot, abs);
     stat = await fs.stat(abs);
+    if (!stat.isFile()) return fail(`read_file 路径不是普通文件："${path}"（${stat.isDirectory() ? "EISDIR" : "文件类型不支持"}）。`);
   } catch (e: any) {
     if (e.code === "ENOENT") {
       return fail(
         `⚠️ DO NOT retry read_file("${path}") — this path does not exist.\n\n` +
-        `File not found: "${path}"\n\n` +
+        `File not found: "${path}"（ENOENT）\n\n` +
         `Locate it first with the glob tool (e.g. glob with pattern "**/*<filename fragment>*") or the grep tool (output_mode "files_with_matches"), then read the confirmed path.\n\n` +
         `⚠️ Retrying the same non-existent path will fail again.`,
       );
     }
-    return fail(`Cannot read file "${path}": ${e.message}`);
+    return fail(`read_file 无法读取 "${path}"：${searchErrorDetail(e)}`);
   }
   const rel = normalizeRel(ctx.workspaceRoot, abs);
   ctx.readSet.add(rel);
@@ -89,7 +91,7 @@ export async function toolRead(
     if (e.code === "EISDIR") {
       return fail(`"${path}" is a directory, not a file.`);
     }
-    return fail(`Cannot read file "${path}": ${e.message}`);
+    return fail(`read_file 无法读取 "${path}"：${searchErrorDetail(e)}`);
   }
   const allLines = text.split(/\r?\n/);
   const totalLines = rangedTotalLines ?? allLines.length;
@@ -130,9 +132,7 @@ export async function toolRead(
     }
   }
 
-  // The whole requested range is rendered directly — reads are bounded by
-  // lines, never split by a character budget. The egress cap (execute.ts)
-  // truncates only truly oversized outputs, with a visible marker.
+  // 完整输出所请求的行，不按字符或字节预算截断；默认读取全文。
   const endLine = requestedEndIdx;
   const hasMore = endLine < totalLines;
 

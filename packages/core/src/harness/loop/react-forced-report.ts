@@ -15,7 +15,7 @@ const FORCED_REPORT_INSTRUCTION = [
   "Your search budget is exhausted. Stop searching now.",
   "Write your final report immediately in Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
   FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " "),
-  "Use short Markdown headings for the four parts; fold what you searched (paths and patterns) into the evidence and the not-covered part instead of a separate dump. Partial findings are acceptable — label them as partial; returning no report is not.",
+  "Partial findings are acceptable — label them as partial; returning no report is not.",
 ].join(" ");
 
 /** 收集历史中已有的 assistant 文本（去重、限量），作为无文本时的兜底。 */

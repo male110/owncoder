@@ -115,3 +115,28 @@ test("glob matches paths case-insensitively by default", async () => {
 test("glob is parallel-safe", () => {
   assert.equal(PARALLEL_SAFE_TOOLS.has("glob"), true);
 });
+
+test("glob 默认遍历跳过 website/docs/release，显式指定搜索根时放行", async () => {
+  await withWorkspace(async root => {
+    await writeFile(join(root, "keep.ts"), "");
+    for (const dir of ["website", "docs", "release"]) {
+      await mkdir(join(root, dir), { recursive: true });
+      await writeFile(join(root, dir, "inside.ts"), "");
+    }
+    await mkdir(join(root, "node_modules"), { recursive: true });
+    await writeFile(join(root, "node_modules", "dep.ts"), "");
+  }, async root => {
+    const fromRoot = await toolGlob(ctxFor(root), "**/*.ts", ".", 100);
+    assert.equal(fromRoot.ok, true);
+    assert.match(fromRoot.output, /keep\.ts/);
+    assert.doesNotMatch(fromRoot.output, /website|docs|release|node_modules/);
+    for (const dir of ["website", "docs", "release"]) {
+      const explicit = await toolGlob(ctxFor(root), "**/*.ts", dir, 100);
+      assert.equal(explicit.ok, true);
+      assert.match(explicit.output, new RegExp(`${dir}/inside\\.ts`));
+    }
+    // 既有行为不变：硬过滤只作用于遍历中的子目录，显式根仍放行。
+    const hard = await toolGlob(ctxFor(root), "**/*.ts", "node_modules", 100);
+    assert.match(hard.output, /node_modules\/dep\.ts/);
+  });
+});

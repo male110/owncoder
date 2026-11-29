@@ -21,17 +21,15 @@ describe("collectGeneratedFiles", () => {
     ]);
   });
 
-  it("提取 save_spec / save_design / save_tasks / save_experience 的文档路径", () => {
+  it("提取 save_spec / save_design / save_experience 的文档路径", () => {
     const turns = [
       tool("save_spec", "Spec saved to docs/login-requirement.md.\nThis phase now PAUSES for the user's review"),
       tool("save_design", "Design saved to docs/login-design.md."),
-      tool("save_tasks", "Tasks saved to .owncoder/specs/sessions/hash/login/tasks.md."),
       tool("save_experience", "Experience saved to .owncoder/experiences/e1.md."),
     ];
     expect(collectGeneratedFiles(turns)).toEqual([
       "docs/login-requirement.md",
       "docs/login-design.md",
-      ".owncoder/specs/sessions/hash/login/tasks.md",
       ".owncoder/experiences/e1.md",
     ]);
   });

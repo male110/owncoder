@@ -11,7 +11,7 @@ export const SPEC_TASK_OUTCOME_TOOL_DEF: ToolDef = {
       type: "object",
       properties: {
         status: { type: "string", enum: ["completed", "partial", "failed"] },
-        result: { type: "string", description: "Summarize the result, evidence, and checks or failure reason." },
+        result: { type: "string", description: "State the outcome in at most one or two sentences in Markdown (inline code for paths, commands and identifiers); answer for questions, done/not-done for changes; no changed-file or symbol lists, test counts, commands, command output, or execution process." },
       },
       required: ["status", "result"],
       additionalProperties: false,

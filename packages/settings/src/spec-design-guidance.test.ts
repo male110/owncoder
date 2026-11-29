@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { BUILTIN_SPEC_PROMPT } from "./builtin-prompts.js";
 
-const design = BUILTIN_SPEC_PROMPT.split("### design.md")[1]!.split("### tasks.md")[0]!;
+const design = BUILTIN_SPEC_PROMPT.split("### design.md")[1]!.split("## Context References")[0]!;
 
 describe("Spec design deliverable guidance", () => {
   it("reuses the verified stack or recommends one for a new project", () => {
@@ -17,6 +17,5 @@ describe("Spec design deliverable guidance", () => {
     expect(design).toMatch(/its impact, the proposed default if one exists, and when it must be confirmed/);
     expect(design).toMatch(/Use `ask_user` only when .* the user alone can provide and there is no reasonable default/);
     expect(design).toMatch(/silence is not agreement/);
-    expect(BUILTIN_SPEC_PROMPT).toMatch(/Do not schedule implementation that depends on an unresolved decision with no reasonable default/);
   });
 });

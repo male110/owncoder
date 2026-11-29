@@ -161,7 +161,7 @@ export const AGENT_BASH_TOOL_DEF: ToolDef = {
   type: "function",
   function: {
     name: "bash",
-    description: "Run a shell command in the workspace using the current terminal; on Windows this is the system-provided PowerShell (`powershell.exe`).",
+    description: "Run a shell command in the workspace using the current terminal; on Windows this is the system-provided PowerShell (`powershell.exe`). Avoid using bash to explore the current project (ls/cat/head/tail/find/grep/rg/tree/wc); prefer dispatching the Explore subagent instead. Fall back to bash for exploration only when the target lies outside the current project root or is not reachable by Explore. bash remains the right tool for build/test/git/install/run commands.",
     parameters: bashParams(),
   },
 };

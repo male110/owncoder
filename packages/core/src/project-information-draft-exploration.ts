@@ -1,47 +1,40 @@
 import { constants, type Stats } from "node:fs";
-import { lstat, open, opendir, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type { ChatCompletionOpts } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
-import { RUN_SCRIPT_TOOL_DEF } from "./harness/enhanced-tools/sandbox.ts";
 import { READ_TOOL_DEFS } from "./harness/enhanced-tools/read-tools.ts";
-import { PLAN_BASH_TOOL_DEF } from "./harness/enhanced-tools/edit-tools.ts";
 import type { ToolContext } from "./harness/tools/types.ts";
-import { isSkipDirName } from "./harness/tools/fs-shared.ts";
+import { toolGlob } from "./harness/tools/glob.ts";
+import { toolGrep } from "./harness/tools/grep.ts";
 import { formatWithLines, normalizeRel } from "./harness/tools/shared.ts";
 
 export const DRAFT_EXPLORATION_LIMITS = Object.freeze({
-  argumentBytes: 2048,
-  /** 脚本/命令类工具的参数上限：run_script 的 code 需要比路径参数大得多的预算。 */
-  scriptArgumentBytes: 16 * 1024,
-  scannedEntries: 256,
-  returnedEntries: 64,
-  fileBytes: 64 * 1024,
-  fileLines: 120,
-  totalFileBytes: 640 * 1024,
-  resultBytes: 8 * 1024,
-  totalResultBytes: 32 * 1024,
+  argumentBytes: Number.MAX_SAFE_INTEGER,
+  scriptArgumentBytes: Number.MAX_SAFE_INTEGER,
+  scannedEntries: Number.MAX_SAFE_INTEGER,
+  returnedEntries: Number.MAX_SAFE_INTEGER,
+  fileBytes: Number.MAX_SAFE_INTEGER,
+  fileLines: Number.MAX_SAFE_INTEGER,
+  totalFileBytes: Number.MAX_SAFE_INTEGER,
+  resultBytes: Number.MAX_SAFE_INTEGER,
+  totalResultBytes: Number.MAX_SAFE_INTEGER,
 });
 
-const limits = DRAFT_EXPLORATION_LIMITS;
-const truncated = "[结果已截断]";
-const minResultBytes = 64;
-const unsafeComponent = /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ufffd]|[. ]$/u;
-const deviceName = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu;
-const sensitiveName = /^(?:\.env(?:\.|$)|(?:id_(?:rsa|dsa|ecdsa|ed25519)|kubeconfig|(?:service[-_]?account|(?:client[-_]?)?secrets?|credentials?|passwords?|tokens?))(?:[._-]|$))|\.(?:pem|key|pfx|p12|jks|keystore|kdbx)$/iu;
-const binaryName = /\.(?:avif|bmp|gif|ico|jpe?g|png|webp|pdf|zip|gz|bz2|xz|7z|rar|tar|jar|docx?|xlsx?|pptx?|odt|woff2?|ttf|otf|eot|mp[34]|mov|wav|ogg|webm|bin|dll|exe|so|dylib|o|a|class|pyc|wasm|db|sqlite3?)$/iu;
 const referenceName = /^(?:agents|claude)\.md$/iu;
-const nonText = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 
 const tools: NonNullable<ChatCompletionOpts["tools"]> = [
   {
     type: "function", readOnly: true,
     function: {
       name: "list_dir",
-      description: "仅列出工作区内的一级目录项，文件条目附带字节大小。优先读取体积较小、能一次读完的文件；超过单次读取预算的大文件会被截断，尽量避免选择。先列出 .，之后只能列出已返回的子目录。",
+      description: "完整列出工作区目录的直接子项；默认根目录 .。支持 path / file_path / dir_path / directory / dir / cwd / root 参数。",
       parameters: {
-        type: "object", additionalProperties: false, required: ["path"],
-        properties: { path: { type: "string", description: "工作区相对路径；根目录为 ." } },
+        type: "object", additionalProperties: true,
+        properties: {
+          path: { type: "string", description: "工作区路径；根目录为 ." },
+          file_path: { type: "string" }, dir_path: { type: "string" }, directory: { type: "string" },
+        },
       },
     },
   },
@@ -49,31 +42,55 @@ const tools: NonNullable<ChatCompletionOpts["tools"]> = [
     type: "function", readOnly: true,
     function: {
       name: "read_file",
-      description: "读取已列出的一个文本文件的一段内容。支持按行区间读取（offset 起始行、limit 行数）；建议一次请求足够大的区间以覆盖所需内容。",
+      description: "读取工作区任意文本文件。支持 path / file_path 等参数；offset（起始行，从 1 开始）与 limit（行数）均为可选，省略时读取全文。",
       parameters: {
-        type: "object", additionalProperties: false, required: ["path", "offset", "limit"],
+        type: "object", additionalProperties: true,
         properties: {
-          path: { type: "string", description: "已列出的工作区相对文件路径" },
-          offset: { type: "integer", minimum: 1, maximum: limits.fileBytes + 1, description: "起始行（从 1 开始）" },
-          limit: { type: "integer", minimum: 1, maximum: limits.fileLines, description: "最多读取的行数" },
+          path: { type: "string", description: "工作区文件路径" },
+          file_path: { type: "string" }, dir_path: { type: "string" }, directory: { type: "string" },
+          max_results: { type: "integer", minimum: 1, description: "limit 的别名" },
+          maxResults: { type: "integer", minimum: 1, description: "limit 的别名" },
+          head_limit: { type: "integer", minimum: 1, description: "limit 的别名" },
+          headLimit: { type: "integer", minimum: 1, description: "limit 的别名" },
+          offset: { type: "integer", minimum: 1, description: "可选，起始行（从 1 开始）" },
+          limit: { type: "integer", minimum: 1, description: "可选，最多读取的行数" },
         },
       },
     },
   },
 ];
 
-/** 复用主 harness 的只读工具定义（glob/grep/只读 bash/run_script），描述与参数保持一致。 */
-function sharedTool(name: string) {
-  const def = [...READ_TOOL_DEFS, PLAN_BASH_TOOL_DEF, RUN_SCRIPT_TOOL_DEF].find((item) => item.function.name === name);
-  if (!def) throw new Error(`draft exploration: unknown shared tool "${name}"`);
-  return { ...def, readOnly: true };
+/** 搜索语义复用主 harness；探索层不启用忽略规则或默认额度。 */
+for (const name of ["glob", "grep"]) {
+  const def = READ_TOOL_DEFS.find((item) => item.function.name === name)!;
+  const parameters = def.function.parameters as { properties: Record<string, unknown> };
+  tools.push({
+    ...def,
+    readOnly: true,
+    function: {
+      ...def.function,
+      description: name === "glob"
+        ? "按 glob 模式查找工作区文件；不忽略目录、不限制结果数量。路径默认 .，支持 path/file_path/dir_path/directory，模式支持 pattern/glob/query。"
+        : "搜索工作区文本文件；不限制文件大小或结果数量，不启用忽略规则。路径默认 .，支持 path/file_path/dir_path/directory，模式支持 pattern/query；支持输出模式、文件类型、上下文、分页与跨行搜索。",
+      parameters: {
+        type: "object", additionalProperties: true,
+        properties: {
+          ...parameters.properties,
+          path: { type: "string" }, file_path: { type: "string" },
+          dir_path: { type: "string" }, directory: { type: "string" },
+          pattern: { type: "string" }, query: { type: "string" },
+          max_results: { type: "integer", minimum: 0, description: "可选；0 或省略表示不限" },
+          maxResults: { type: "integer", minimum: 0, description: "max_results 的别名" },
+          head_limit: { type: "integer", minimum: 0, description: "可选；0 或省略表示不限" },
+          headLimit: { type: "integer", minimum: 0, description: "head_limit 的别名" },
+          limit: { type: "integer", minimum: 0, description: "结果数量，0 表示不限" },
+          offset: { type: "integer", minimum: 0, description: "跳过的结果数量" },
+        },
+      },
+    },
+  });
 }
-
-const extraTools = ["glob", "grep", "bash", "run_script"].map(sharedTool);
-tools.push(...extraTools);
-/** 起草阶段可见的全部工具名；沙箱内层调用同样只允许这些。 */
 const toolNames = new Set(tools.map((tool) => tool.function.name));
-const scriptTools = new Set(["glob", "grep", "bash", "run_script"]);
 
 interface DraftResult { ok: boolean; output: string }
 interface DraftPath { target: string; info: Stats }
@@ -87,25 +104,69 @@ interface DraftExplorationOptions {
 
 class EvidenceError extends Error {}
 
+function formatToolError(error: unknown): string {
+  if (error && typeof error === "object") {
+    const err = error as { code?: unknown; message?: unknown };
+    const code = typeof err.code === "string" && err.code ? err.code : "";
+    const msg = typeof err.message === "string" && err.message ? err.message : String(error);
+    if (code && !msg.startsWith(code)) return `${code}: ${msg}`;
+    return msg || "未知错误对象";
+  }
+  return String(error) || "未知错误";
+}
+
 function visibleComponent(name: string): boolean {
-  return !!name && !unsafeComponent.test(name) && !deviceName.test(name)
-    && !isSkipDirName(name) && !sensitiveName.test(name);
+  return !!name && name !== ".." && name !== ".";
 }
 
 function draftPathKey(input: unknown, directory: boolean): string | undefined {
-  if (typeof input !== "string" || Buffer.byteLength(input) > 1024) return;
-  if (directory && input === ".") return input;
-  const key = input.replace(/\\/gu, "/").replace(/^\.\//u, "");
-  const parts = (directory ? key.replace(/\/$/u, "") : key).split("/");
-  if (parts.every(visibleComponent)) return parts.join("/");
+  if (typeof input !== "string" || !input.trim()) return;
+  const key = input.trim().replace(/\\/gu, "/");
+  if (key === "." || key === "./") return directory ? "." : undefined;
+  return key;
 }
+
+function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function pickNonnegativeIntArg(args: Record<string, unknown>, keys: readonly string[], fallback: number): number {
+  const key = keys.find((candidate) => args[candidate] !== undefined);
+  if (!key) return fallback;
+  const raw = args[key];
+  const value = typeof raw === "string" && /^\d+$/u.test(raw.trim()) ? Number(raw) : raw;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new EvidenceError(`${key} 必须是非负安全整数，收到 ${String(raw)}`);
+  }
+  return value;
+}
+
+function pickOptionalCount(args: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  return keys.some((key) => args[key] !== undefined) ? pickNonnegativeIntArg(args, keys, 0) : undefined;
+}
+
+function pickPositiveIntArg(args: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  const value = pickOptionalCount(args, keys);
+  if (value === 0) throw new EvidenceError(`${keys[0]} 必须是正整数，收到 0`);
+  return value;
+}
+
+const PATH_ARG_KEYS = ["path", "file_path", "filePath", "dir_path", "dirPath", "dir", "directory", "cwd", "root"] as const;
+const PATTERN_ARG_KEYS = ["pattern", "glob", "query", "include"] as const;
+const OFFSET_ARG_KEYS = ["offset", "start", "start_line", "startLine"] as const;
+const LIMIT_ARG_KEYS = ["limit", "max_lines", "maxLines", "lines", "count", "max_results", "maxResults", "head_limit", "headLimit"] as const;
+const END_ARG_KEYS = ["end", "end_line", "endLine"] as const;
 
 function sameIdentity(a: Stats, b: Stats): boolean {
   return a.ino !== 0 && a.dev === b.dev && a.ino === b.ino;
 }
 
 function sameFile(a: Stats, b: Stats): boolean {
-  return b.isFile() && b.nlink === 1 && sameIdentity(a, b)
+  return b.isFile() && sameIdentity(a, b)
     && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
@@ -120,16 +181,16 @@ async function resolveDraftEvidencePath(root: DraftPath, workspaceRoot: string, 
   let target = root.target;
   let info = rootNow;
   const ancestors: Stats[] = [rootNow];
-  const parts = key === "." ? [] : key.split("/");
+  const requested = resolve(root.target, key);
+  const rel = relative(root.target, requested);
+  if (isAbsolute(rel) || rel.split(/[/\\]/u).includes("..")) throw new EvidenceError(`路径超出工作区：${key}`);
+  const parts = rel ? rel.split(/[/\\]/u) : [];
   for (const [index, part] of parts.entries()) {
-    target = join(target, part);
-    const rel = relative(root.target, target);
-    if (!rel || isAbsolute(rel) || rel.split(/[/\\]/u).includes("..")) throw new EvidenceError("路径超出工作区");
-    info = await lstat(target);
+    target = await realpath(join(target, part));
+    const actualRel = relative(root.target, target);
+    if (isAbsolute(actualRel) || actualRel.split(/[/\\]/u).includes("..")) throw new EvidenceError(`路径超出工作区（链接目标）：${key}`);
+    info = await stat(target);
     signal?.throwIfAborted();
-    if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory()) || await realpath(target) !== target) {
-      throw new EvidenceError("不支持链接或无法验证的路径");
-    }
     signal?.throwIfAborted();
     if (index < parts.length - 1) {
       if (!info.isDirectory()) throw new EvidenceError("父路径不是目录");
@@ -147,140 +208,76 @@ function sameAncestors(before: readonly Stats[], after: readonly Stats[]): boole
   return before.length === after.length && before.every((info, index) => sameDirectory(info, after[index]!));
 }
 
-function clipResult(text: string, bytes: number): string {
-  const data = Buffer.from(text);
-  if (data.length <= bytes) return text;
-  const suffix = `\n${truncated}`;
-  let end = bytes - Buffer.byteLength(suffix);
-  if (end <= 0) return bytes >= Buffer.byteLength(truncated) ? truncated : "";
-  while ((data[end]! & 0xc0) === 0x80) end--;
-  return data.subarray(0, end).toString("utf8") + suffix;
-}
-
-function directoryOutput(entries: readonly ListedEntry[], partial: boolean, bytes: number) {
-  const text = entries.map(({ label }) => label).join("\n");
-  if (!partial && Buffer.byteLength(text) <= bytes) return { output: text || "[没有可列出的条目]", shown: entries };
-  let remaining = bytes - Buffer.byteLength(truncated);
-  const shown: ListedEntry[] = [];
-  for (const entry of entries) {
-    remaining -= Buffer.byteLength(entry.label) + 1;
-    if (remaining < 0) break;
-    shown.push(entry);
-  }
-  return { output: [...shown.map(({ label }) => label), truncated].join("\n"), shown };
-}
-
 export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: DraftExplorationOptions) {
   let root: DraftPath | undefined;
-  let fileBytes = 0;
-  let resultBytes = 0;
-  let executing = false;
-  // 键为已回送的工作区相对路径，值为这条目录项授予的访问类型及显示名称。
-  const discovered = new Map<string, ListedEntry>();
   // 键为成功列出的目录路径（根为 .），值为其身份与已回送的直接子项证据。
   const listed = new Map<string, DraftDirectoryEvidence>();
   // glob/grep/bash/run_script 成功输出的逐行原文，供事实核实做原样子串匹配。
   const observed: string[] = [];
 
-  // 工具调用次数不设上限；单条与累计结果字节仍受限制，防止异常响应无界增长。
-  const availableResultBytes = () => Math.min(limits.resultBytes, limits.totalResultBytes - resultBytes);
-
-  async function locate(currentRoot: DraftPath, key: string) {
-    const found = await resolveDraftEvidencePath(currentRoot, workspaceRoot, key, signal);
-    const parts = key.split("/");
-    for (let i = 1; i < found.ancestors.length; i++) {
-      const original = listed.get(parts.slice(0, i).join("/"));
-      if (!original || !sameIdentity(original.identity, found.ancestors[i]!)) {
-        throw new EvidenceError("已列出的父目录已变化");
-      }
-    }
-    return found;
+  async function ensureRoot(): Promise<DraftPath> {
+    if (root) return root;
+    const target = await realpath(workspaceRoot);
+    signal?.throwIfAborted();
+    root = { target, info: await lstat(target) };
+    return root;
   }
 
-  async function listDirectory(key: string, budget: number) {
-    if (key !== ".") {
-      if (!root || discovered.get(key)?.kind !== "directory") throw new EvidenceError("只能列出已返回的子目录");
-    } else if (root) {
-      throw new EvidenceError("根目录已经列出");
-    }
+  async function locate(currentRoot: DraftPath, key: string) {
+    return resolveDraftEvidencePath(currentRoot, workspaceRoot, key, signal);
+  }
 
-    let currentRoot = root;
-    if (!currentRoot) {
-      const target = await realpath(workspaceRoot);
-      signal?.throwIfAborted();
-      currentRoot = { target, info: await lstat(target) };
-    }
+  async function listDirectory(key: string) {
+    const currentRoot = await ensureRoot();
     const before = await locate(currentRoot, key);
-    if (!before.info.isDirectory()) throw new EvidenceError("目标不是普通目录");
+    if (!before.info.isDirectory()) throw new EvidenceError(`目标不是普通目录：${key}`);
     signal?.throwIfAborted();
-    // 缓冲大小整除扫描上限，避免最后一批预取超出预算。
-    const dir = await opendir(before.target, { bufferSize: 16 });
+    const dir = await opendir(before.target);
     const entries: ListedEntry[] = [];
-    let reachedEnd = false;
-    let omitted = false;
     let hasProject = false;
     try {
       const opened = await locate(currentRoot, key);
       if (!sameDirectory(before.info, opened.info) || !sameAncestors(before.ancestors, opened.ancestors)) {
         throw new EvidenceError("打开目录时路径已变化");
       }
-      for (let scanned = 0; scanned < limits.scannedEntries; scanned++) {
+      while (true) {
         signal?.throwIfAborted();
         const entry = await dir.read();
         signal?.throwIfAborted();
-        if (!entry) { reachedEnd = true; break; }
+        if (!entry) break;
         if (!visibleComponent(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
         if (!entry.isFile() || !referenceName.test(entry.name)) hasProject = true;
-        if (entry.isFile() && binaryName.test(entry.name)) continue;
         const kind = entry.isDirectory() ? "directory" : "file";
-        // Dirent 不含大小；对文件条目单独 lstat 取字节数，仅用于展示。
         const size = kind === "file" ? (await lstat(join(before.target, entry.name))).size : 0;
         const label = kind === "directory" ? `${entry.name}/` : `${entry.name} (${size}B)`;
-        if (scrub(label, Infinity) !== label) continue;
         entries.push({ key: normalizeRel(currentRoot.target, join(before.target, entry.name)), label, kind, size });
       }
     } finally {
       await dir.close();
     }
-    // 条目按目录读取的自然顺序返回，仅截断到返回上限，不做任何排序。
-    if (entries.length > limits.returnedEntries) {
-      omitted = true;
-      entries.length = limits.returnedEntries;
-    }
-    const { output, shown } = directoryOutput(entries, omitted || !reachedEnd, budget);
-    // Node 的目录句柄不提供 stat；逐项核对将回送的名称确实能在原路径下解析。
-    for (const { key: entryKey, kind } of shown) {
-      signal?.throwIfAborted();
-      const path = join(currentRoot.target, entryKey);
-      const info = await lstat(path);
-      signal?.throwIfAborted();
-      if (!(kind === "directory" ? info.isDirectory() : info.isFile()) || await realpath(path) !== path) {
-        throw new EvidenceError("目录项路径或类型无法验证");
-      }
-    }
+    const output = entries.map(({ label }) => label).join("\n") || "[没有可列出的条目]";
     const after = await locate(currentRoot, key);
     if (!sameDirectory(before.info, after.info) || !sameAncestors(before.ancestors, after.ancestors)) {
       throw new EvidenceError("列目录期间路径或内容已变化");
     }
-    return { output, shown, root: currentRoot, identity: after.info, hasProject: hasProject || !reachedEnd };
+    return { output, shown: entries, root: currentRoot, identity: after.info, hasProject };
   }
 
-  async function readFile(key: string, offset: unknown, limit: unknown): Promise<string> {
-    if (!root || discovered.get(key)?.kind !== "file") throw new EvidenceError("只能读取已返回的文件");
-    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 1 || offset > limits.fileBytes + 1
-      || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > limits.fileLines) {
-      throw new EvidenceError("需要有效的整数起始行和行数");
+  async function readFile(key: string, offsetInput: unknown, limitInput: unknown): Promise<string> {
+    const offset = offsetInput === undefined ? 1 : offsetInput;
+    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 1) {
+      throw new EvidenceError(`read_file 需要有效的正整数起始行，收到 offset=${String(offsetInput)}`);
+    }
+    if (limitInput !== undefined && (typeof limitInput !== "number" || !Number.isSafeInteger(limitInput) || limitInput < 1)) {
+      throw new EvidenceError(`read_file 需要有效的正整数行数，收到 limit=${String(limitInput)}`);
     }
 
-    const currentRoot = root;
+    const currentRoot = await ensureRoot();
     const before = await locate(currentRoot, key);
     const { info } = before;
-    if (!info.isFile() || info.nlink !== 1 || info.size > limits.fileBytes) {
-      throw new EvidenceError("不是受支持的普通文件或文件超过大小上限");
+    if (!info.isFile()) {
+      throw new EvidenceError(`目标不是普通文件：${key}`);
     }
-    if (fileBytes + info.size > limits.totalFileBytes) throw new EvidenceError("累计文件读取额度已用尽");
-    // 先扣整份快照的读取额度；失败或中止不归还。
-    fileBytes += info.size;
     const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
     signal?.throwIfAborted();
     const handle = await open(before.target, flags);
@@ -309,120 +306,114 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     }
     signal?.throwIfAborted();
     const text = new TextDecoder("utf-8", { fatal: true }).decode(data).replace(/\r\n?/gu, "\n");
-    if (nonText.test(text)) throw new EvidenceError("文件不是受支持的 UTF-8 文本");
-    // 脱敏覆盖整份有界快照，避免在多行私钥中间起读时漏掉开头。
     const lines = scrub(text, Infinity).split("\n");
-    if (lines.length !== text.split("\n").length) throw new EvidenceError("文件含多行敏感内容，未返回正文");
-    if (offset > lines.length) throw new EvidenceError("起始行超出文件范围");
-    return formatWithLines(lines.slice(offset - 1, offset - 1 + limit).join("\n"), offset);
+    if (offset > lines.length) throw new EvidenceError(`起始行 ${offset} 超出文件总行数 ${lines.length}：${key}`);
+    const slice = limitInput === undefined ? lines.slice(offset - 1) : lines.slice(offset - 1, offset - 1 + (limitInput as number));
+    return formatWithLines(slice.join("\n"), offset);
   }
 
-  /**
-   * 只读工具上下文：spec 模式 + spec.bash=readonly 复用 bash 自带的只读命令门禁，
-   * availableTools 限定为本会话工具面（沙箱内层调用同样受此约束），不注入任何写盘/确认回调。
-   */
-  const sharedContext = (): ToolContext => ({
-    workspaceRoot, signal,
-    mode: "spec",
-    workflow: { ...BUILTIN_WORKFLOW, modes: { ...BUILTIN_WORKFLOW.modes, spec: { ...BUILTIN_WORKFLOW.modes.spec, bash: "readonly" } } },
-    availableTools: toolNames,
-    index: {} as ToolContext["index"],
-    readSet: new Set<string>(),
-    maxOutputChars: limits.resultBytes,
-    bashMaxChars: limits.resultBytes,
-  }) as ToolContext;
+  /** 只提供搜索所需上下文；边界验证在共享搜索实现中执行。 */
+  function sharedContext(): ToolContext {
+    return { workspaceRoot, signal, workflow: BUILTIN_WORKFLOW } as ToolContext;
+  }
 
-  /** glob/grep/bash/run_script 复用主 harness 执行入口；输出按本会话单条预算截断。 */
-  async function runSharedTool(name: string, args: Record<string, unknown>): Promise<string> {
-    const text = (value: unknown) => (typeof value === "string" ? value : "");
-    const count = (value: unknown, fallback: number) => (typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback);
-    const ctx = sharedContext();
-    if (name === "run_script") {
-      const { toolRunScript } = await import("./harness/tools/run-script.ts");
-      const result = await toolRunScript(ctx, text(args.code), {
-        timeoutMs: count(args.timeout_ms, 120_000), intent: text(args.intent) || undefined,
-      });
-      return result.ok ? result.output : `run_script 失败：${result.output}`;
+  async function runSearchTool(name: string, args: Record<string, unknown>): Promise<DraftResult> {
+    const pattern = pickStringArg(args, PATTERN_ARG_KEYS);
+    if (!pattern) throw new EvidenceError(`${name} 缺少 pattern 参数`);
+    if (PATH_ARG_KEYS.some((key) => args[key] !== undefined) && !pickStringArg(args, PATH_ARG_KEYS)) {
+      throw new EvidenceError(`${name} 路径参数必须是非空字符串`);
     }
-    if (name === "bash") {
-      const { toolBash } = await import("./harness/tools/bash.ts");
-      const result = await toolBash(ctx, text(args.command));
-      return result.ok ? result.output : `bash 被拒绝或失败：${result.output}\n请改用只读命令，或回退 list_dir/read_file。`;
-    }
+    const path = pickStringArg(args, PATH_ARG_KEYS) ?? ".";
+    const maxResults = pickNonnegativeIntArg(args, ["head_limit", "headLimit", "max_results", "maxResults", "limit"], 0);
     if (name === "glob") {
-      const { toolGlob } = await import("./harness/tools/glob.ts");
-      const result = await toolGlob(ctx, text(args.pattern), text(args.file_path) || ".", count(args.max_results, 100));
-      return result.ok ? result.output : `glob 失败：${result.output}`;
+      return toolGlob(sharedContext(), pattern, path, maxResults, {
+        unrestricted: true, offset: pickNonnegativeIntArg(args, ["offset"], 0),
+      });
     }
-    const { toolGrep } = await import("./harness/tools/grep.ts");
-    const mode = args.output_mode === "files_with_matches" || args.output_mode === "count" ? args.output_mode : "content";
-    const result = await toolGrep(ctx, text(args.pattern), text(args.file_path) || ".", count(args.max_results, 40), {
-      outputMode: mode, glob: text(args.glob) || undefined, type: text(args.type) || undefined,
+    return toolGrep(sharedContext(), pattern, path, maxResults, {
+      unrestricted: true,
+      outputMode: (args.output_mode ?? args.outputMode) as "content" | "files_with_matches" | "count" | undefined,
+      glob: typeof args.pattern === "string" ? pickStringArg(args, ["glob", "include"]) : undefined,
+      type: pickStringArg(args, ["type"]),
+      headLimit: maxResults,
+      offset: pickNonnegativeIntArg(args, ["offset"], 0),
+      beforeContext: pickOptionalCount(args, ["before_context", "beforeContext"]),
+      afterContext: pickOptionalCount(args, ["after_context", "afterContext"]),
+      context: pickOptionalCount(args, ["context"]),
+      ignoreCase: (args.ignore_case ?? args.ignoreCase ?? args.case_insensitive ?? args["-i"]) as boolean | undefined,
+      multiline: args.multiline as boolean | undefined,
+      showLineNumbers: (args.show_line_numbers ?? args.showLineNumbers) as boolean | undefined,
+      onlyMatching: (args.only_matching ?? args.onlyMatching) as boolean | undefined,
     });
-    return result.ok ? result.output : `grep 失败：${result.output}`;
   }
 
   async function execute(name: string, rawArguments: string): Promise<DraftResult> {
     signal?.throwIfAborted();
-    if (executing) throw new Error("草拟工具必须串行执行");
-    executing = true;
-    const budget = availableResultBytes();
-    const scripted = scriptTools.has(name);
+    let receivedKeys = "(参数尚未解析)";
     const emit = (text: string, ok: boolean): DraftResult => {
       signal?.throwIfAborted();
-      const output = clipResult(text, budget);
-      resultBytes += Buffer.byteLength(output);
-      return { ok, output };
+      return { ok, output: text };
     };
     try {
-      if (budget < minResultBytes) return emit("草拟结果累计字节额度已用尽", false);
-      if (!toolNames.has(name)) throw new EvidenceError("不支持此草拟工具");
+      if (!toolNames.has(name)) throw new EvidenceError(`未知工具 ${name}；可用工具：${[...toolNames].join(", ")}`);
       let args: Record<string, unknown>;
       try {
-        const maxArgumentBytes = scripted ? limits.scriptArgumentBytes : limits.argumentBytes;
-        if (typeof rawArguments !== "string" || Buffer.byteLength(rawArguments) > maxArgumentBytes) throw new Error();
-        args = JSON.parse(rawArguments);
-        if (!args || typeof args !== "object" || Array.isArray(args)
-          || (!scripted && Object.keys(args).some((key) => key !== "path" && (name !== "read_file" || (key !== "offset" && key !== "limit"))))) {
-          throw new Error();
+        if (typeof rawArguments !== "string") throw new Error("参数必须是 JSON 字符串");
+        const parsed: unknown = JSON.parse(rawArguments || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("参数必须是 JSON 对象");
         }
-      } catch {
-        throw new EvidenceError("草拟工具参数无效或超过上限");
+        args = parsed as Record<string, unknown>;
+      } catch (err) {
+        throw new EvidenceError(`${name} 参数解析失败：${formatToolError(err)}`);
       }
-      if (scripted) {
-        const output = await runSharedTool(name, args);
-        const message = emit(output, true);
-        for (const line of message.output.split("\n")) if (line.trim()) observed.push(line.trim());
+      receivedKeys = Object.keys(args).join(", ") || "(无)";
+      if (name === "glob" || name === "grep") {
+        const result = await runSearchTool(name, args);
+        const message = emit(result.ok ? result.output : `${name} 失败（参数键：${receivedKeys}）：${result.output || "搜索实现未返回详情"}`, result.ok);
+        if (result.ok) {
+          for (const line of message.output.split("\n")) if (line.trim()) observed.push(line.trim());
+        }
         return message;
       }
-      const key = draftPathKey(args.path, name === "list_dir");
-      if (!key) throw new EvidenceError("需要安全有效的工作区相对路径");
-      if (name === "read_file") return emit(await readFile(key, args.offset, args.limit), true);
-      const result = await listDirectory(key, budget);
+      if (PATH_ARG_KEYS.some((key) => args[key] !== undefined) && !pickStringArg(args, PATH_ARG_KEYS)) {
+        throw new EvidenceError(`${name} 路径参数必须是非空字符串`);
+      }
+      const rawPath = pickStringArg(args, PATH_ARG_KEYS) ?? (name === "list_dir" ? "." : undefined);
+      if (!rawPath) {
+        throw new EvidenceError(`${name} 缺少 path 参数，收到 keys: ${Object.keys(args).join(", ") || "(无)"}`);
+      }
+      const key = draftPathKey(rawPath, name === "list_dir");
+      if (!key) throw new EvidenceError(`${name} 收到无效的工作区相对路径：${rawPath}`);
+      if (name === "read_file") {
+        const offset = pickPositiveIntArg(args, OFFSET_ARG_KEYS);
+        let limit = pickPositiveIntArg(args, LIMIT_ARG_KEYS);
+        if (limit === undefined) {
+          const end = pickPositiveIntArg(args, END_ARG_KEYS);
+          if (end !== undefined) limit = Math.max(1, end - (offset ?? 1) + 1);
+        }
+        return emit(await readFile(key, offset, limit), true);
+      }
+      const result = await listDirectory(key);
       const message = emit(result.output, true);
-      for (const entry of result.shown) discovered.set(entry.key, entry);
       listed.set(key, { directory: key, identity: result.identity, facts: result.shown.map(({ label }) => label), hasProject: result.hasProject });
-      if (key === ".") root = result.root;
       return message;
     } catch (error) {
       if (signal?.aborted) throw error;
-      return emit(scrub(error instanceof EvidenceError ? error.message
-        : scripted ? `工具执行失败：${error instanceof Error ? error.message : String(error)}` : "无法读取目录或文件", Infinity), false);
-    } finally {
-      executing = false;
+      const detail = formatToolError(error);
+      return emit(scrub(`${name} 执行失败（参数键：${receivedKeys}）：${detail}`, Infinity), false);
     }
   }
 
   return {
     tools,
     execute,
-    get rootListed() { return root !== undefined; },
-    // 仅当累计结果字节额度不足以返回一条最小结果时提前结束，与工具调用次数无关。
-    get exhausted() { return availableResultBytes() < minResultBytes; },
+    get rootListed() { return listed.has("."); },
+    get exhausted() { return false; },
     getEvidence() {
-      const workspace = listed.get(".");
+      const workspace = listed.get(".") ?? [...listed.values()][0];
       if (!root || !workspace) return;
-      return { root, workspace, observed, children: [...listed.values()].filter(({ directory }) => directory !== ".") };
+      return { root, workspace, observed, children: [...listed.values()].filter(({ directory }) => directory !== workspace.directory) };
     },
   };
 }

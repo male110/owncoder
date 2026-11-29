@@ -21,7 +21,6 @@ import { logReasoningStep } from "../agent-reasoning.ts";
 import {
   READ_INVALIDATING_TOOLS,
   READONLY_TRANSITION_THRESHOLD,
-  SOURCE_READ_TOOLS,
   isExplorationComplete,
 } from "./react-steps.ts";
 import {
@@ -47,29 +46,6 @@ function boardPathKey(ctx: ReActLoopContext, rawPath: string): string {
   const trimmed = String(rawPath ?? "").trim();
   if (!trimmed || !ctx.toolCtx.evidenceStore) return "";
   return normalizeRel(ctx.toolCtx.workspaceRoot, toAbs(ctx.toolCtx.workspaceRoot, trimmed));
-}
-
-/**
- * 同文件读取计数的路径键：与板键同一归一（toAbs + normalizeRel），
- * 但不依赖证据板是否存在——单 react 循环（无任务图）也需要计数。
- */
-function readPathKey(ctx: ReActLoopContext, rawPath: string): string {
-  const trimmed = String(rawPath ?? "").trim();
-  if (!trimmed) return "";
-  return normalizeRel(ctx.toolCtx.workspaceRoot, toAbs(ctx.toolCtx.workspaceRoot, trimmed));
-}
-
-/**
- * 同文件读取预算耗尽时，拦截对该文件的再次读取。计数只记成功读取；
- * 写操作使该文件计数归零（写后重读是合法需求）。
- */
-function recordSameFileCapSkippedCall(ctx: ReActLoopContext, call: ParsedToolCall, id: string, pathKey: string): void {
-  const output = `Skipped: ${pathKey} has already been read ${ctx.maxSameFileReads} times in this task. ` +
-    "Use the portions already read to apply the edit, or explain which unobserved range is still needed; this read cap prevents further reads of this file.";
-  ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
-  ctx.messages.push({ role: "tool", tool_call_id: id, name: call.name, content: output });
-  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments });
-  ctx.opts.onEvent?.({ type: "tool_end", id, name: call.name, ok: true, skipped: true, output });
 }
 
 const STOPPED_TOOL_RESULT = { ok: false, output: "操作已停止" };
@@ -230,9 +206,6 @@ function recordResult(
     // 证据板同步失效：写后重读必须走磁盘（与 ContextControlState 失效语义一致）。
     const boardKey = boardPathKey(ctx, String(r.call.arguments?.file_path ?? r.call.arguments?.path ?? ""));
     if (boardKey) ctx.toolCtx.evidenceStore?.invalidatePath(boardKey);
-    // 同文件读取计数归零：写后重读是合法需求，不应被预算拦截。
-    const writtenKey = readPathKey(ctx, String(r.call.arguments?.file_path ?? r.call.arguments?.path ?? ""));
-    if (writtenKey) ctx.sameFileReads.delete(writtenKey);
   }
 
   if (
@@ -263,44 +236,12 @@ function recordResult(
       // 证据板同步失效（metadata 路径已是相对形式，归一幂等）。
       const boardKey = boardPathKey(ctx, modifiedPath);
       if (boardKey) ctx.toolCtx.evidenceStore?.invalidatePath(boardKey);
-      // 同文件读取计数归零（写后重读合法）。
-      const writtenKey = readPathKey(ctx, modifiedPath);
-      if (writtenKey) ctx.sameFileReads.delete(writtenKey);
     }
   }
 
   if (r.result.ok && (resultMetadata?.kind === "read_file" || resultMetadata?.kind === "read_outline")) {
     if (resultMetadata.kind === "read_file") {
       emitFreshnessFollowUp(ctx, ctx.contextControl?.recordFreshRead(resultMetadata) ?? null);
-    }
-    // All successful source reads consume the same per-file budget. In
-    // particular, read_outline must not bypass the cap merely because it has
-    // navigation metadata instead of read_file metadata.
-    const readKey = readPathKey(ctx, String(
-      r.call.arguments?.file_path ?? r.call.arguments?.path ?? resultMetadata.path ?? "",
-    ));
-    if (readKey) {
-      const readCount = (ctx.sameFileReads.get(readKey) ?? 0) + 1;
-      ctx.sameFileReads.set(readKey, readCount);
-      const limit = r.call.arguments?.limit;
-      if (
-        ctx.maxSameFileReads <= 0 &&
-        readCount === 4 &&
-        resultMetadata.kind === "read_file" &&
-        resultMetadata.hasMore &&
-        typeof limit === "number" &&
-        Number.isInteger(limit) && limit > 0 && limit <= 20 &&
-        typeof resultMetadata.nextOffset === "number" &&
-        typeof resultMetadata.totalLines === "number"
-      ) {
-        const remaining = resultMetadata.totalLines - resultMetadata.nextOffset + 1;
-        if (remaining > 0) {
-          ctx.messages.push({
-            role: "system",
-            content: `You have read ${readKey} in ${readCount} separate calls. Unread lines ${resultMetadata.nextOffset}-${resultMetadata.totalLines} remain. If you need them, read the remaining range in ONE read_file call with offset=${resultMetadata.nextOffset} and limit=${remaining}; otherwise stop reading this file and proceed with the task.`,
-          });
-        }
-      }
     }
   }
 
@@ -544,16 +485,6 @@ export async function executeIterationTools(
       skippedReadonlyCap = true;
       ti++;
       continue;
-    }
-    // 同文件重复读上限：maxSameFileReads <= 0 表示「不限制」（默认）。
-    // 开启后，内容已在上下文、第 N+1 次读取才拦截。
-    if (SOURCE_READ_TOOLS.has(calls[ti]!.name) && ctx.maxSameFileReads > 0) {
-      const pathKey = readPathKey(ctx, String(calls[ti]!.arguments?.file_path ?? calls[ti]!.arguments?.path ?? ""));
-      if (pathKey && (ctx.sameFileReads.get(pathKey) ?? 0) >= ctx.maxSameFileReads) {
-        recordSameFileCapSkippedCall(ctx, calls[ti]!, openaiCalls[ti]!.id, pathKey);
-        ti++;
-        continue;
-      }
     }
     const informationTask = activeInformationTask(ctx);
     if (

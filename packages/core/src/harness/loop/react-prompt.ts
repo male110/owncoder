@@ -15,7 +15,6 @@ import { FINAL_REPORT_CONTRACT_EN, FINAL_REPORT_ORDER_ZH } from "./report-contra
 const SPEC_DOC_LABEL: Record<string, string> = {
   save_spec: "Requirements spec",
   save_design: "Technical design",
-  save_tasks: "Implementation task list",
 };
 
 /**
@@ -28,15 +27,13 @@ export function summarizeToolActionForUser(
 ): string | null {
   if (!result.ok || !USER_FACING_WRITE_TOOLS.has(name)) return null;
   const out = result.output ?? "";
-  if (name === "save_spec" || name === "save_design" || name === "save_tasks") {
+  if (name === "save_spec" || name === "save_design") {
     const label = SPEC_DOC_LABEL[name] ?? "Document";
     const p = out.replace(/^(?:Spec|Design|Tasks) saved to\s*/i, "").replace(/\.\n[\s\S]*$/s, "").trim();
     const link = p ? `[${p}](${p})` : "";
     const next = name === "save_design"
-      ? '请查看设计文档。看完后，用自己的话告诉我想继续生成任务，还是调整设计。'
-      : name === "save_tasks"
-        ? "请查看任务清单。准备好后，在预览中点击任务旁的「执行」或顶部的「全部执行」。"
-        : "请查看需求文档。看完后，用自己的话告诉我想继续生成设计，还是调整需求。";
+      ? '请查看设计文档。看完后，用自己的话告诉我是否认可设计，还是需要调整。'
+      : "请查看需求文档。看完后，用自己的话告诉我想继续生成设计，还是调整需求。";
     return `${label} saved${link ? `: ${link}` : ""}. ${next}`;
   }
   if (name === "write_file") {
@@ -80,7 +77,7 @@ export function formatIterationBudgetHint(
   }
   if (mode === "explore") {
     const tail = remaining <= EXPLORE_WRAP_UP_TURNS
-      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已有发现按报告契约的固定四段顺序撰写调研总结（结论 + 已确认发现与证据 + 已验证/仅判断 + 未确认缺口），每条结论附 \`path:Lx-Ly\` 引用与不超过 3 行的原文摘录，并立即调用 submit_report 提交；找不到的点显式写为未确认，不要继续搜索。`
+      ? `仅剩 ${remaining} 次迭代。停止进一步调研：基于已有发现写简洁调研总结，立即调用 submit_report 提交；找不到的点简要说明即可，不要继续搜索。`
       : `请高效调研：只回答调研问题必需的证据，问题已明确后立即调用 submit_report 提交调研总结，不要继续验证性读取。`;
     return `当前第 ${current} 次迭代，上限 ${max} 次，剩余 ${remaining} 次。${tail}`;
   }
@@ -115,18 +112,16 @@ export function formatCurrentTaskContext(
       ? "## Current Task (only the selected Spec task is authorized)"
       : "## **Current Task (in progress; prioritize; move to next only after completion)**",
     "Execution discipline (mandatory):",
-    "- Before acting, verify the brief's anchors (file paths, symbols, ranges) against the repository. If an anchor is wrong or missing, resolve the real location with a dispatch_agent (Explore) and continue in this task's context — the task list is append-only, so never try to rewrite this brief into the task list. State the corrected anchors you actually used in the final report.",
+    "- Before acting, verify the brief's anchors (file paths, symbols, ranges) against the repository. If an anchor is wrong or missing, resolve the real location with a dispatch_agent (Explore) and continue in this task's context — the task list is append-only, so never try to rewrite this brief into the task list.",
     "- If the task names an exact file/range or replacement text, read only that target, then edit and verify; do not inspect anything else.",
-    "- You have no search tools: any fact not already established (file location, symbol, call chain, external doc) must come from a dispatch_agent (Explore) report. read_file is only for paths already established by the task, plan, a prior Explore report, or your own edits.",
+    "- You have no dedicated search tools of your own: any fact not already established (file location, symbol, call chain, external doc) should come from a dispatch_agent (Explore) report. read_file is only for paths already established by the task, plan, a prior Explore report, or your own edits. bash is for execution and verification (builds, tests, git, tooling, live command output); the narrow-fact exemption covers runtime/environment state only (git status/diff --stat, command exit codes and output, process/env variables, artifact existence, dependency versions) — reading file contents or locating a symbol/definition/reference is never a narrow fact and must go to dispatch_agent (Explore), even for a single file, line or symbol and even when a shell command would be faster (Get-ChildItem -Recurse | Select-String foo, grep -r foo packages/, cat path/to/file.ts are violations). Avoid exploring inside the current project with bash (ls/cat/head/tail/find/grep/rg/tree) — dispatch Explore instead; use bash for exploration only when the target lies outside the current project root or is not reachable by Explore.",
     "- Explore's deliverable is a research report only (it runs in a read-only tool whitelist): file locations, signatures, line ranges, and conclusions. Keep all implementation work in your own context: when the execution guidance names exact file paths and line ranges, read that target yourself, apply the change with your edit tools, and run the verification yourself. Dispatch Explore strictly for facts still missing; editing, rewriting, running, and verifying stay with you.",
     "- Reuse fresh evidence already in context; do not re-read an unchanged file or dispatch a second Explore to re-verify what an earlier report established.",
     "- A line range already read in this session is fresh evidence: analyze from it instead of re-reading; when a plan or Explore report already gives a line range, read that range directly in one call.",
-    "- Before dispatch_agent with agent_type=\"Explore\", write a self-contained exploration brief from the current request, task guidance, reusable history, and evidence already gathered: the concrete deliverable or decision, confirmed file paths and classes/methods/fields or line ranges, conclusions and their evidence, the specific unknowns to resolve, preferred entry points, the limited call chains to trace, areas and anchors that must not be read or explored again, relevant boundaries and failure paths, and the file paths, symbols, and line ranges the Explore report must return. If only a module-level entry is known, name that module and the symbols to locate and why; if no repository evidence exists, describe the behavior to find and the most likely layer without guessing paths or method names. Never send only broad requests such as \"explore the relevant code\", \"find the implementation\", or \"investigate further\", and never ask Explore to relocate anchors already confirmed in history.",
+    "- Before dispatch_agent with agent_type=\"Explore\", write a self-contained exploration brief from the current request, task guidance, reusable history, and evidence already gathered: the concrete deliverable or decision, confirmed file paths and classes/methods/fields or line ranges, conclusions and their evidence, the specific unknowns to resolve, preferred entry points, the limited call chains to trace, areas and anchors that must not be read or explored again, relevant boundaries and failure paths, and the file paths, symbols, and line ranges the Explore report must return. If only a module-level entry is known, name that module and the symbols to locate and why; if no repository evidence exists, describe the behavior to find and the most likely layer without guessing paths or method names. Never send only broad requests such as \"explore the relevant code\", \"find the implementation\", or \"investigate further\", and never ask Explore to relocate anchors already confirmed in history. For a single, well-defined question a short 3-5 line brief is enough: goal (what to answer) + known anchors (path:line, if any) + the question/expected output; multi-file, cross-module or unclear-scope explorations still need the full brief. Confirmed anchors from task decomposition are forwarded to the subagent automatically, so the brief need not restate all historical evidence.",
     "- When the evidence is sufficient, stop dispatching explorations immediately and edit, verify, report, or state the blocker.",
-    `ID: ${task.id}`,
     upstreamRelay ? `### Upstream results (verified; do not re-verify)\n${upstreamRelay}` : "",
     `Execution guidance (how to carry out this task): ${task.executionGuidance}`,
-    task.dependsOn.length > 0 ? `Depends on: ${task.dependsOn.join(", ")}` : "",
     task.acceptance ? `Acceptance criteria: ${task.acceptance}` : "",
     task.progressStatus ? `Progress status: ${task.progressStatus}` : "",
     formatTaskConstraints(task),
@@ -135,9 +130,6 @@ export function formatCurrentTaskContext(
       ? `Do not execute another task or change the plan/task list. After doing the work and checking acceptance, call ${SPEC_TASK_OUTCOME_TOOL} with completed or failed and the result. If user action is needed, call report_blocker. Plain text cannot complete the task.`
       : "Use tools to execute this task. When done, stop calling tools and report the result concisely.",
     "Final response format (unless the user explicitly requests a different format):",
-    "- For multi-point analysis or reports, use Markdown headings (## / ###), short paragraphs separated by blank lines, and bullet or numbered lists for distinct findings, evidence, changes, and verification results as applicable.",
-    "- Put code, SQL, configuration, or multi-line commands in fenced code blocks with a language tag when needed; keep identifiers and file paths in inline code.",
-    "- Preserve the business conclusions, supporting evidence, and uncertainty; brevity must not collapse them into one sentence, a semicolon-separated wall of text, or a single dense paragraph. Simple answers may stay brief without extra sections.",
     `- ${FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " ")}`,
   ].filter(Boolean).join("\n");
 }

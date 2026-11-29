@@ -1,9 +1,19 @@
 import type { ToolDef } from "@owncoder/llm";
 
-// ── Read tools (always available) ─────────────────────────
-// grep/glob are controlled workspace searches. They apply .gitignore and
-// generated/binary exclusions, so models do not need to construct shell search
-// commands or guess Windows/MSYS path syntax.
+// 路径别名统一采用工作区相对路径；默认不限制读取量或结果数。
+const PATH_PARAMETERS = {
+  file_path: { type: "string", description: "工作区相对路径，省略时为 '.'。" },
+  path: { type: "string", description: "file_path 的别名。" },
+  dir_path: { type: "string", description: "file_path 的别名。" },
+  directory: { type: "string", description: "file_path 的别名。" },
+};
+const LIMIT_PARAMETERS = {
+  max_results: { type: "integer", minimum: 0, description: "显式结果上限；省略或 0 表示不限。" },
+  maxResults: { type: "integer", minimum: 0, description: "max_results 的别名。" },
+  head_limit: { type: "integer", minimum: 0, description: "结果上限，优先于 max_results；0 表示不限。" },
+  headLimit: { type: "integer", minimum: 0, description: "head_limit 的别名。" },
+  limit: { type: "integer", minimum: 0, description: "结果上限；read_file 中表示行数。省略或 0 表示不限。" },
+};
 
 export const READ_CHILD_PROJECT_INFORMATION_TOOL = "read_child_project_information";
 
@@ -32,15 +42,18 @@ export const READ_TOOL_DEFS: ToolDef[] = [
     function: {
       name: "glob",
       description:
-        "Find workspace-relative files by a glob pattern. The search path is relative to the active workspace (default '.'); do not use /workspace or /e/... container/MSYS paths. Automatically skips .gitignore paths, dot directories, generated/vendor directories, and returns at most max_results paths. Keep searches within the task's named target directory; start with the narrowest relevant path and pattern, broadening only when needed to answer the task. Skip it when the path is already named or known — call read_file on that path instead. This is a top-level tool: call it directly, and never wrap a single search in run_script to forward its output.",
+        "Find workspace-relative files by a glob pattern. The search path is relative to the active workspace (default '.'); do not use /workspace or /e/... container/MSYS paths. 默认不限结果数，不按 .gitignore、隐藏目录或生成目录过滤；可显式传结果上限。 Keep searches within the task's named target directory; start with the narrowest relevant path and pattern, broadening only when needed to answer the task. Skip it when the path is already named or known — call read_file on that path instead. This is a top-level tool: call it directly, and never wrap a single search in run_script to forward its output.",
       parameters: {
         type: "object",
         properties: {
           pattern: { type: "string", description: "Glob such as '**/*.java', 'src/**/*.ts', '*.json', or '*.{js,ts}'." },
-          file_path: { type: "string", description: "Workspace-relative directory to search; omitted, empty, or whitespace-only means '.'." },
-          max_results: { type: "integer", minimum: 1, maximum: 500, description: "Maximum matching paths (default 100)." },
+          ...PATH_PARAMETERS,
+          ...LIMIT_PARAMETERS,
+          query: { type: "string", description: "pattern 的别名。" },
+          glob: { type: "string", description: "pattern 的别名。" },
+          offset: { type: "integer", minimum: 0, description: "跳过的匹配项数。" },
         },
-        required: ["pattern"],
+        anyOf: [{ required: ["pattern"] }, { required: ["query"] }, { required: ["glob"] }],
       },
     },
   },
@@ -50,17 +63,17 @@ export const READ_TOOL_DEFS: ToolDef[] = [
     function: {
       name: "grep",
       description:
-        "Search workspace file contents with a regex or literal string. file_path is workspace-relative; do not use /workspace or /e/... paths. Automatically skips .gitignore paths, dot/generated/vendor directories, lockfiles, binaries, and files over 2MB. output_mode 'content' returns matched lines, 'files_with_matches' only their paths, 'count' only totals; use glob when only a filename pattern is known. Keep searches within the task's named target directory; start with the narrowest relevant path and pattern, broadening only when needed to answer the task. Skip it when the target file or range is already known — read that file directly. This is a top-level tool: call it directly, and never wrap a single search in run_script to forward its output.",
+        "Search workspace file contents with a regex or literal string. file_path is workspace-relative; do not use /workspace or /e/... paths. 默认不限结果数或文件大小，不按 .gitignore、隐藏目录或生成目录过滤。 output_mode 'content' returns matched lines, 'files_with_matches' only their paths, 'count' only totals; use glob when only a filename pattern is known. Keep searches within the task's named target directory; start with the narrowest relevant path and pattern, broadening only when needed to answer the task. Skip it when the target file or range is already known — read that file directly. This is a top-level tool: call it directly, and never wrap a single search in run_script to forward its output.",
       parameters: {
         type: "object",
         properties: {
           pattern: { type: "string", description: "Regex or literal text to search for." },
-          file_path: { type: "string", description: "Workspace-relative directory or file; omitted, empty, or whitespace-only means '.'" },
+          ...PATH_PARAMETERS,
+          ...LIMIT_PARAMETERS,
+          query: { type: "string", description: "pattern 的别名。" },
           output_mode: { type: "string", enum: ["content", "files_with_matches", "count"], description: "Result shape; defaults to 'content'." },
           glob: { type: "string", description: "Optional include pattern such as '**/*.java' or '*.ts'." },
           type: { type: "string", description: "Optional file type such as 'java', 'ts', or 'py'." },
-          max_results: { type: "integer", minimum: 1, maximum: 500, description: "Maximum result entries (default 40)." },
-          head_limit: { type: "integer", minimum: 0, description: "Optional result limit; 0 means unlimited." },
           offset: { type: "integer", minimum: 0, description: "Skip this many result entries." },
           ignore_case: { type: "boolean", description: "Ignore case (default true)." },
           multiline: { type: "boolean", description: "Allow matches to span lines." },
@@ -70,7 +83,7 @@ export const READ_TOOL_DEFS: ToolDef[] = [
           show_line_numbers: { type: "boolean", description: "Show line numbers (default true)." },
           only_matching: { type: "boolean", description: "Print only the matching text in content mode." },
         },
-        required: ["pattern"],
+        anyOf: [{ required: ["pattern"] }, { required: ["query"] }],
       },
     },
   },
@@ -79,15 +92,14 @@ export const READ_TOOL_DEFS: ToolDef[] = [
     readOnly: true,
     function: {
       name: "read_file",
-      description: "Read a text file at a known path and return a specified line range with line numbers; prefer the smallest range that answers the question. offset is the starting line number (1-based) and limit is the number of lines to read (not the ending line number); a line range requires both. Omit both only when the full file is specifically needed. Returns an error when the file does not exist or the path is inaccessible.",
+      description: "读取工作区内文本文件并返回带行号的内容，默认全文且无字节上限。offset 是起始行号（从 1 开始），limit 是行数而不是结束行号，省略或 0 表示读取余下全文；两个参数可独立使用。路径可用 file_path/path/dir_path/directory；路径不存在、类型错误、无法访问或越出工作区时返回具体原因。",
       parameters: {
         type: "object",
         properties: {
-          file_path: { type: "string", description: "Relative path from workspace root" },
-          offset: { type: "integer", minimum: 1, description: "Starting line number (1-based); must be passed with limit when specifying a line range" },
-          limit: { type: "integer", minimum: 1, description: "Number of lines to read (not the ending line number); must be passed with offset when specifying a line range" },
+          ...PATH_PARAMETERS,
+          ...LIMIT_PARAMETERS,
+          offset: { type: "integer", minimum: 1, description: "起始行号（从 1 开始）；省略从首行读取。" },
         },
-        required: ["file_path"],
       },
     },
   },

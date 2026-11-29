@@ -23,6 +23,28 @@ function compactField(value: unknown): string {
   return text;
 }
 
+/** 渲染归档的任务分解时剔除任务编号与依赖编号——任务编号不注入模型上下文。 */
+function compactTaskDecomposition(value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (Array.isArray(record.tasks)) {
+      return compactField({
+        ...record,
+        tasks: record.tasks.map((task) => {
+          if (task && typeof task === "object") {
+            const copy = { ...(task as Record<string, unknown>) };
+            delete copy.id;
+            delete copy.dependsOn;
+            return copy;
+          }
+          return task;
+        }),
+      });
+    }
+  }
+  return compactField(value);
+}
+
 /**
  * Shared boundary implementation. Callers choose the boundary; this function
  * owns validation, vector retrieval, relevance filtering, and formatting.
@@ -99,7 +121,7 @@ export async function recallHistoryBefore(
     return [
     `## Match ${index + 1}`,
     `User input:\n${compactField(round?.userInput ?? hit.content)}`,
-    `Task decomposition:\n${compactField(round?.taskDecomposition)}`,
+    `Task decomposition:\n${compactTaskDecomposition(round?.taskDecomposition)}`,
     `LLM report:\n${compactField(round?.llmReport)}`,
     `Evidence:\n${compactField(round?.evidence)}`,
     `Tool calls:\n${compactField(round?.toolCalls)}`,

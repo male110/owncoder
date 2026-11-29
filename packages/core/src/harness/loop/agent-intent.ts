@@ -38,7 +38,7 @@ export function agentIntentContext(
   return [
     `Progress: ${completed}/${tasks.length} tasks completed.`,
     current
-      ? `Current task: ${current.id} — ${current.executionGuidance}` +
+      ? `Current task: ${current.executionGuidance}` +
         (current.acceptance ? `\nAcceptance: ${current.acceptance}` : "")
       : "No runnable task remains in the task list.",
   ].join("\n");

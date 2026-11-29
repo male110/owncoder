@@ -45,6 +45,10 @@ export type ChatTurnDto = {
   toolName?: string;
   /** 工具调用参数（历史工具结果通过对应 tool_use 部件恢复） */
   toolArgs?: Record<string, unknown>;
+  /** 工具执行结果标记（仅 tool 行）；false 表示失败，旧数据可缺省。 */
+  ok?: boolean;
+  /** 本轮任务分解快照（挂在该轮最终 assistant 行上），供历史区在报告之前渲染分解卡片。 */
+  taskDecomposition?: TaskDecompositionDto;
   // 压缩相关字段
   isCompressed?: boolean;
   originalLength?: number;

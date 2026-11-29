@@ -345,6 +345,7 @@ export const en = {
 
   // ── 聊天记录 ──────────────────────────────────────────────────────────────
   "结果": "Result",
+  "工具执行失败（无详细信息）": "Tool failed (no details available)",
   "复制内容": "Copy content",
   "📋 复制": "\ud83d\udccb Copy",
   "思考中…": "Thinking…",
@@ -436,7 +437,6 @@ export const en = {
   "保存设计": "Save design",
   "保存需求规格": "Save requirements spec",
   "保存技术设计": "Save technical design",
-  "保存任务清单": "Save task list",
   "列出 SDD": "List SDD",
   "列出 Spec": "List specs",
   "分析问题": "Analyze issue",

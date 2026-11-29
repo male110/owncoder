@@ -78,6 +78,25 @@ test("list_dir lists ordinary and recursive directories", async () => {
   );
 });
 
+test("list_dir recursive traverses beyond three levels of depth", async () => {
+  await withWorkspace(
+    async (root) => {
+      await mkdir(join(root, "a", "b", "c", "d", "e"), { recursive: true });
+      await writeFile(join(root, "a", "b", "c", "d", "e", "deep.txt"), "deep");
+    },
+    async (root) => {
+      const flat = await toolList(ctxFor(root), ".", false);
+      assert.equal(flat.ok, true);
+      assert.match(flat.output, /a[\\/]/);
+      assert.doesNotMatch(flat.output, /deep\.txt/);
+
+      const recursive = await toolList(ctxFor(root), ".", true);
+      assert.equal(recursive.ok, true);
+      assert.match(recursive.output, /a[\\/]b[\\/]c[\\/]d[\\/]e[\\/]deep\.txt/);
+    },
+  );
+});
+
 test("list_dir dispatch returns output instead of its arguments", async () => {
   await withWorkspace(
     async (root) => {
@@ -107,18 +126,17 @@ test("list_dir dispatch preserves failure output", async () => {
       rawArguments: JSON.stringify({ file_path: "missing", recursive: false }),
     });
     assert.equal(result.ok, false);
-    assert.match(result.output, /Directory not found/);
+    assert.match(result.output, /list_dir.*missing.*ENOENT/);
     assert.notEqual(result.output, JSON.stringify({ file_path: "missing", recursive: false }));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("read_file 在访问文件前拒绝缺失路径和错误参数", async () => {
+test("read_file 在访问文件前拒绝错误参数", async () => {
   const invalidArgs = [
-    {}, { file_path: "" }, { file_path: "   " },
+    { file_path: "" }, { file_path: "   " },
     { file_path: 123 }, { file_path: { name: "small.ts" } },
-    { parameters: { file_path: "small.ts" } },
     { file_path: "small.ts", offset: "2", limit: 1 },
     { file_path: "small.ts", offset: 0 }, { file_path: "small.ts", offset: 1.5 },
     { file_path: "small.ts", limit: -1 }, { file_path: "small.ts", limit: null },
@@ -138,10 +156,10 @@ test("read_file 在访问文件前拒绝缺失路径和错误参数", async () =
 test("read_file 执行入口接受正常路径和合法行范围", async () => {
   for (const mode of ["agent", "spec"] as const) {
     const tool = allEnhancedTools({ mode }).find((entry) => entry.function.name === "read_file");
-    assert.deepEqual(tool?.function.parameters.required, ["file_path"]);
+    assert.equal(tool?.function.parameters.required, undefined);
     const properties = tool?.function.parameters.properties as Record<string, unknown>;
     assert.ok(properties.file_path);
-    assert.equal(properties.path, undefined);
+    for (const alias of ["path", "dir_path", "directory"]) assert.ok(properties[alias]);
   }
   await withWorkspace(
     async (root) => { await writeFile(join(root, "small.ts"), "first\nsecond\nthird"); },
@@ -296,6 +314,82 @@ test("CSS 大文件可以整读成功；按行读取也能正常工作", async (
       assert.equal(recovered.metadata?.kind, "read_file");
       assert.match(recovered.output, /item-99/);
       assert.doesNotMatch(recovered.output, /item-101/);
+    },
+  );
+});
+
+
+test("四种路径别名与默认无限量在主分发入口生效", async () => {
+  await withWorkspace(
+    async (root) => {
+      await mkdir(join(root, "maku-framework", "nested"), { recursive: true });
+      await Promise.all(Array.from({ length: 205 }, (_, i) =>
+        writeFile(join(root, "maku-framework", "nested", `Entity${i}.java`), "class Entity {}\n")));
+    },
+    async (root) => {
+      for (const key of ["file_path", "path", "dir_path", "directory"]) {
+        for (const name of ["glob", "grep", "read_file", "list_dir"]) {
+          const args = {
+            [key]: name === "read_file" ? "maku-framework/nested/Entity0.java" : "maku-framework",
+            ...(name === "glob" ? { pattern: "**/*.java" } : {}),
+            ...(name === "grep" ? { pattern: "class", output_mode: "files_with_matches" } : {}),
+            ...(name === "list_dir" ? { recursive: true } : {}),
+          };
+          const result = await executeTool(ctxFor(root), { id: "alias", name, arguments: args, rawArguments: JSON.stringify(args) });
+          assert.equal(result.ok, true, result.output);
+          if (name === "read_file") assert.match(result.output, /class Entity/);
+          else assert.equal(result.output.split("\n").filter((line) => line.endsWith(".java")).length, 205, `${name}/${key}`);
+        }
+      }
+    },
+  );
+});
+
+test("数量别名显式截取，缺参和非法参数给出工具名、参数键及原因", async () => {
+  await withWorkspace(
+    async (root) => { await writeFile(join(root, "BaseEntity.java"), "class BaseEntity {}\nclass Other {}"); },
+    async (root) => {
+      const exactGlobArgs = { file_path: ".", pattern: "**/BaseEntity.java" };
+      const exactGlob = await executeTool(ctxFor(root), {
+        id: "exact-glob", name: "glob", arguments: exactGlobArgs, rawArguments: JSON.stringify(exactGlobArgs),
+      });
+      assert.equal(exactGlob.ok, true, exactGlob.output);
+      assert.equal(exactGlob.output, "BaseEntity.java");
+      for (const key of ["limit", "max_results", "maxResults", "head_limit", "headLimit"]) {
+        for (const name of ["glob", "grep", "read_file", "list_dir"]) {
+          const args = { file_path: name === "read_file" ? "BaseEntity.java" : ".", pattern: "class", [key]: "bad" };
+          const result = await executeTool(ctxFor(root), { id: "bad-number", name, arguments: args, rawArguments: JSON.stringify(args) });
+          assert.equal(result.ok, false);
+          assert.ok(result.output.includes(name));
+          assert.ok(result.output.includes(key));
+          assert.match(result.output, /安全整数/);
+        }
+        const args = { path: "BaseEntity.java", [key]: 1 };
+        const result = await executeTool(ctxFor(root), { id: "read-limit", name: "read_file", arguments: args, rawArguments: JSON.stringify(args) });
+        assert.equal(result.ok, true, result.output);
+        assert.match(result.output, /BaseEntity/);
+        assert.doesNotMatch(result.output, /Other/);
+      }
+      for (const [name, args] of [
+        ["glob", { file_path: "." }],
+        ["grep", { directory: "." }],
+        ["glob", { file_path: "missing", pattern: "**/*.java" }],
+        ["grep", { file_path: "missing", pattern: "class" }],
+        ["list_dir", { file_path: "missing" }],
+        ["read_file", { file_path: "missing" }],
+        ["unknown-tool", { query: "x" }],
+        ["glob", { directory: "..", pattern: "**/*.java" }],
+        ["grep", { pattern: "class", context: -1 }],
+        ["grep", { pattern: "class", ignore_case: "true" }],
+        ["grep", { pattern: "class", glob: 123 }],
+        ["list_dir", { recursive: "true" }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const result = await executeTool(ctxFor(root), { id: "failure", name, arguments: args, rawArguments: JSON.stringify(args) });
+        assert.equal(result.ok, false);
+        assert.ok(result.output.includes(name), result.output);
+        assert.ok(result.output.includes("收到的键"), result.output);
+        assert.ok(result.output.trim().length > 30);
+      }
     },
   );
 });
