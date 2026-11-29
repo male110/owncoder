@@ -47,7 +47,8 @@ it("起草期间通过既有回合通道透出阶段、思考与只读工具事�
   expect(snapshot?.status).toBe("available");
   if (snapshot?.status === "available") {
     expect(snapshot.text).toMatch(/^# .+ 架构与代码生成约定$/mu);
-    expect(snapshot.text).toContain("- 仓库定位：src/");
+    expect(snapshot.text).toContain("## 概览与依赖方向");
+    expect(snapshot.text).not.toContain("仓库定位：");
   }
 
   const types = events.map(({ type }) => type);

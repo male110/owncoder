@@ -98,7 +98,7 @@ it("agent 回合在普通目录下传入的起草器真实落盘 project-informa
       return {
         choices: [{ message: round === 0
           ? { role: "assistant", content: null, tool_calls: [{ id: "root", type: "function", function: { name: "list_dir", arguments: JSON.stringify({ path: "." }) } }] }
-          : { role: "assistant", content: JSON.stringify({ facts: [{ entry: "config.ts" }], decisions: ["介绍这个项目"] }) } }],
+          : { role: "assistant", content: JSON.stringify({ workspace: { overview: ["介绍这个项目"] } }) } }],
       } as Awaited<ReturnType<typeof chatCompletion>>;
     }
     return { choices: [{ message: { role: "assistant", content: "已完成。" } }] } as Awaited<ReturnType<typeof chatCompletion>>;
@@ -108,7 +108,8 @@ it("agent 回合在普通目录下传入的起草器真实落盘 project-informa
     const result = await draftProjectInformation!({ model: {} as ModelRef, effectiveInput: "介绍这个项目" });
     expect(result.status).toBe("saved");
     const target = join(workspaceRoot, PROJECT_INFORMATION_FILE);
-    expect((await readFile(target, "utf8")).startsWith("# 项目架构文档 v2")).toBe(true);
+    expect((await readFile(target, "utf8")).startsWith("# 项目架构文档 v2")).toBe(false);
+    expect(await readFile(target, "utf8")).toContain("- 介绍这个项目");
     expect(await loadProjectInformationSnapshot!()).toMatchObject({ status: "available", omitted: false });
   });
 });
@@ -150,7 +151,7 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
   const user = { role: "user" as const, content: "新增账目入口", turnId };
   await beginTurn(root, sid, user, turnId);
   const file = join(root, PROJECT_INFORMATION_FILE);
-  const seed = "# 项目架构文档 v2\n更新日期: 2024-02-29\n## 1. 项目概述\n- 目标：离线账本\n";
+  const seed = "# 离线账本 架构与代码生成约定\n\n仅保留会影响代码生成正确性的架构约束、技术版本与定位信息。\n\n## 概览与依赖方向\n\n- 目标：离线账本\n";
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, seed);
   const events: string[] = [];
@@ -158,7 +159,7 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
   // 维护为全自动落盘，askUser 只作守卫，不应被调用。
   const askUser = vi.fn<NonNullable<AgentTurnContext["askUser"]>>(() => new Promise(() => {}));
   vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
-    updates: [{ directory: "", locations: ["ledger.ts", "account.ts"] }],
+    updates: [{ directory: "", locations: ["ledger.ts：离线账本数据入口", "account.ts：账目入口"] }],
   }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
   vi.mocked(runAgentLoop).mockImplementationOnce(async (opts) => {
     for (const path of ["ledger.ts", "account.ts"]) {
@@ -187,7 +188,7 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
 it("自动保留时先交付回合，随后全自动落盘维护，不询问用户，也不依赖检查点开关", async () => {
   const { runtime, file, events, askUser } = await runModifiedTurn(false, false);
   expect(runtime.lastCheckpointId).toBeNull();
-  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("ledger.ts：离线账本数据入口"));
   // 回合先交付结束，维护在交付后全自动落盘。
   expect(events.indexOf("turn_complete")).toBeGreaterThanOrEqual(0);
   expect(askUser).not.toHaveBeenCalled();
@@ -198,7 +199,7 @@ it("人工保留全部后才起草，重复保留不会重复请求；校验通�
   expect(chatCompletion).not.toHaveBeenCalled();
   await keepAllChanges(host, sid);
   await keepAllChanges(host, sid);
-  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：account.ts"));
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("account.ts：账目入口"));
   expect(chatCompletion).toHaveBeenCalledOnce();
   expect(askUser).not.toHaveBeenCalled();
 });
@@ -206,7 +207,7 @@ it("人工保留全部后才起草，重复保留不会重复请求；校验通�
 it("人工审阅先保留一项、再撤销另一项，只用最终保留的证据", async () => {
   const { host, file, askUser } = await runModifiedTurn(true);
   vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
-    updates: [{ directory: "", locations: ["ledger.ts"] }],
+    updates: [{ directory: "", locations: ["ledger.ts：离线账本数据入口"] }],
   }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
   await keepChange(host, "ledger.ts", sid);
   expect(chatCompletion).not.toHaveBeenCalled();
@@ -215,6 +216,6 @@ it("人工审阅先保留一项、再撤销另一项，只用最终保留的证�
   const input = vi.mocked(chatCompletion).mock.calls[0]![1][1]?.content;
   expect(input).toContain("ledger.ts");
   expect(input).not.toContain("account.ts");
-  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("仓库定位：ledger.ts"));
+  await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("ledger.ts：离线账本数据入口"));
   expect(askUser).not.toHaveBeenCalled();
 });

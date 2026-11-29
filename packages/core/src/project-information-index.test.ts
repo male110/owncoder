@@ -67,22 +67,24 @@ async function runDraft() {
   return draft({ model: {} as ModelRef, effectiveInput: "介绍这个项目" });
 }
 
-it("生成五章新骨架与四列索引，归一异常标识和分隔符并跳过无证据目录", async () => {
+it("生成新骨架章节与四列索引，归一异常标识和分隔符并跳过不合法目录", async () => {
   await seedWorkspace();
   stubDraft({
     workspace: {
       name: "demo",
       overview: ["演示仓库", "依赖方向：apps → packages", PROJECT_INFORMATION_INDEX_HINT],
       stack: ["前端：React 19", "类型：左 | 右"],
+      tree: "demo/\n├── apps/      # 前端应用\n└── packages/  # 通用库",
+      layers: ["调用流向：apps → packages，禁止反向依赖"],
       style: ["公开类型使用 PascalCase"],
       config: ["统一使用 UTF-8"],
     },
     children: [
-      { directory: "./apps/", id: "Apps!!", responsibility: "前端 | 界面", profile: { name: "demo-apps", overview: ["Web 入口：web/main.ts"] } },
+      { directory: "./apps/", id: "Apps!!", responsibility: "前端 | 界面", profile: { name: "demo-apps", overview: ["Web 入口：web/main.ts"], layers: ["依赖方向：web → packages，禁止反向"], style: ["组件使用 PascalCase"] } },
       { directory: "apps", id: "duplicate", responsibility: "重复点名" },
       { directory: "packages", id: "非法中文标识", responsibility: "通用库" },
       { directory: "unassigned", responsibility: "" },
-      { directory: "apps/web", responsibility: "未列出的目录" },
+      { directory: "apps/web", responsibility: "未列出但真实存在的目录" },
       { directory: "/etc", responsibility: "绝对路径" },
       { directory: "../outside", responsibility: "越界路径" },
       { directory: ".", responsibility: "工作区根" },
@@ -94,18 +96,22 @@ it("生成五章新骨架与四列索引，归一异常标识和分隔符并跳�
   const source = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
   expect(source.startsWith(title("demo"))).toBe(true);
   expect(source.match(/^## .+$/gmu)).toEqual([
-    "## 概览与依赖方向", "## 技术栈与版本", "## 编码与实体约定", "## 构建与环境红线", "## 子项目索引",
+    "## 概览与依赖方向", "## 技术栈", "## 代码风格 & 命名规范", "## 构建与环境红线", "## 子项目索引",
   ]);
-  expect(source).not.toMatch(/更新日期|目录树|完整目录 & 包说明|[├└]──/u);
+  expect(source).not.toMatch(/更新日期|仓库定位：|完整目录 & 包说明|分层职责（团队红线）|调用流向：apps → packages/u);
   expect(source).toContain("## 概览与依赖方向\n\n- 演示仓库\n- 依赖方向：apps → packages");
-  expect(source).toContain("## 技术栈与版本\n\n| 范畴 | 约定 |\n|---|---|\n| 前端 | React 19 |\n| 类型 | 左 ／ 右 |");
+  expect(source).toContain("## 技术栈\n\n- 前端：React 19\n- 类型：左 | 右");
   expect(source).toContain(index());
   expect(source.split(PROJECT_INFORMATION_INDEX_HINT)).toHaveLength(2);
 
   const childSource = await readFile(join(root, childProjectInformationPath("apps")!), "utf8");
   expect(childSource.startsWith(title("demo-apps"))).toBe(true);
   expect(childSource).toContain("- Web 入口：web/main.ts");
-  expect(childSource).not.toMatch(/目录树|完整目录 & 包说明|子项目索引/u);
+  expect(childSource).toContain("## 分层职责（团队红线）\n\n- 依赖方向：web → packages，禁止反向");
+  expect(childSource).toContain("## 代码风格 & 命名规范\n\n- 组件使用 PascalCase");
+  // 子档目录树来自对 apps 目录的真实 list_dir 探测（模型未给出 tree 时兜底）。
+  expect(childSource).toContain("## 完整目录 & 包说明\n\n```\napps/\n└── web/\n```");
+  expect(childSource).not.toMatch(/子项目索引|仓库定位：/u);
   expect(await readChildProjectInformation(root, "apps")).toMatchObject({ status: "available" });
 
   const loaded = await readWorkspaceProjectInformation(root);
@@ -116,11 +122,40 @@ it("生成五章新骨架与四列索引，归一异常标识和分隔符并跳�
   expect(loaded.visibleIndex).toEqual([
     { id: "apps", directory: "apps", responsibility: "前端 ／ 界面", path: childProjectInformationPath("apps") },
     { id: "packages", directory: "packages", responsibility: "通用库", path: childProjectInformationPath("packages") },
+    { id: "apps-web", directory: "apps/web", responsibility: "未列出但真实存在的目录", path: childProjectInformationPath("apps/web") },
   ]);
   expect(loaded.text.split(PROJECT_INFORMATION_INDEX_HINT)).toHaveLength(2);
   const rows = source.split(`${indexSeparator}\n`)[1]!.trim().split("\n").map((row) =>
     row.slice(1, -1).split("|").map((cell) => cell.trim().replace(/^`|`$/gu, "")));
   expect(rows).toEqual(loaded.visibleIndex.map(({ id, directory, responsibility, path }) => [id, directory, responsibility, path]));
+});
+
+it("多子项目时目录树与分层职责章节只在各子档，根档不输出", async () => {
+  await seedWorkspace();
+  stubDraft({
+    workspace: { overview: ["演示仓库"], tree: "demo/\n└── apps/  # 不应出现在根档", layers: ["根级分层不应出现在根档"] },
+    children: [
+      { directory: "apps", responsibility: "前端", profile: { tree: "apps/\n└── web/  # Web 应用", layers: ["apps 分层：web 入口不写通用逻辑"] } },
+      { directory: "packages", responsibility: "通用库", profile: { tree: "packages/\n└── core/  # 核心库", layers: ["packages 分层：core 不得依赖 apps"] } },
+    ],
+  });
+  expect((await runDraft()).status).toBe("saved");
+  const source = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
+  expect(source).not.toContain("## 完整目录 & 包说明");
+  expect(source).not.toContain("## 分层职责（团队红线）");
+  expect(source).not.toContain("不应出现在根档");
+  expect(source).not.toContain("仓库定位：");
+  expect(source).toContain("## 子项目索引");
+  expect(source).toContain(PROJECT_INFORMATION_INDEX_HINT);
+  for (const [directory, tree, layer] of [
+    ["apps", "apps/\n└── web/  # Web 应用", "apps 分层：web 入口不写通用逻辑"],
+    ["packages", "packages/\n└── core/  # 核心库", "packages 分层：core 不得依赖 apps"],
+  ] as const) {
+    const childSource = await readFile(join(root, childProjectInformationPath(directory)!), "utf8");
+    expect(childSource).toContain(`## 完整目录 & 包说明\n\n\`\`\`\n${tree}\n\`\`\``);
+    expect(childSource).toContain(`## 分层职责（团队红线）\n\n- ${layer}`);
+    expect(childSource).not.toMatch(/子项目索引|仓库定位：/u);
+  }
 });
 
 it("重复标识为不同目录派生唯一值，重复目录仅保留首条", async () => {
@@ -144,7 +179,7 @@ it.each([
 ])("读取 $manifest 的实际证据并生成新骨架，零子项目不写索引", async ({ name, manifest, contents, stack }) => {
   await writeFile(join(root, manifest), contents);
   for (const file of ["README.md", "LICENSE", "notes.log"]) await writeFile(join(root, file), "demo\n");
-  stubDraft({ workspace: { name, stack: [`工具链：${stack}`] } }, [
+  stubDraft({ workspace: { name, stack: [`工具链：${stack}`], layers: ["分层：入口 → 核心，禁止反向依赖"] } }, [
     toolCall("manifest", "read_file", { path: manifest, offset: 1, limit: 5 }),
   ], (replies) => expect(replies).toContain(
     contents.split("\n").map((line, i) => `${String(i + 1).padStart(4, " ")}|${line}`).join("\n"),
@@ -153,8 +188,10 @@ it.each([
   expect(result.status, result.reason).toBe("saved");
   const source = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
   expect(source.startsWith(title(name))).toBe(true);
-  expect(source).toContain(`| 工具链 | ${stack} |`);
-  expect(source).not.toMatch(/子项目索引|目录树|完整目录 & 包说明|README\.md|LICENSE|notes\.log/u);
+  expect(source).toContain("- 工具链：" + stack);
+  // 单项目（无子项目）时根档保留分层职责章节。
+  expect(source).toContain("## 分层职责（团队红线）\n\n- 分层：入口 → 核心，禁止反向依赖");
+  expect(source).not.toMatch(/子项目索引|完整目录 & 包说明|README\.md|LICENSE|notes\.log|仓库定位：/u);
   expect(await readWorkspaceProjectInformation(root)).toMatchObject({ status: "available", visibleIndex: [] });
 });
 
@@ -207,7 +244,9 @@ it.each([false, true])("定稿不能提供结构化字段时仍按目录证据�
   expect(chatCompletion).toHaveBeenCalledTimes(3);
   const source = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
   expect(source.startsWith(title(root.split(/[\\/]/u).at(-1)!))).toBe(true);
-  expect(source).toContain("- 仓库定位：package.json");
+  expect(source).toContain("## 完整目录 & 包说明");
+  expect(source).toMatch(/└── package\.json/u);
+  expect(source).not.toContain("仓库定位：");
   expect(source).not.toContain("先说明，再给出草稿");
 });
 
@@ -277,20 +316,19 @@ async function addFiles(changes: ProjectInformationChanges, files: string[]) {
   }
 }
 
-it.each([false, true])("维护按序补齐概览，插入或追加两列表格，并追加四列索引（已有技术栈：%s）", async (hasStack) => {
+it.each([false, true])("维护按序补齐概览与技术栈清单，并追加四列索引（已有技术栈：%s）", async (hasStack) => {
   await seedWorkspace();
   await mkdir(join(root, ".owncoder", "projects", "packages"), { recursive: true });
   const target = join(root, PROJECT_INFORMATION_FILE);
-  const stackHeader = "| 范畴 | 约定 |\n|---|---|";
-  const originalRow = "| 运行环境 | Node 22 |";
-  const stack = hasStack ? `\n## 技术栈与版本\n\n${stackHeader}\n${originalRow}\n` : "";
+  const originalRow = "- 运行环境：Node 22";
+  const stack = hasStack ? `\n## 技术栈\n\n${originalRow}\n` : "";
   const apps = indexRow("apps", "apps", "前端");
   await writeFile(target, `# 自定义项目标题\n\n保留自定义正文。\n${stack}\n## 构建与环境红线\n\n- UTF-8\n\n${index(apps)}\n`);
   await writeFile(join(root, childProjectInformationPath("packages")!), `${title("库")}\n## 概览与依赖方向\n\n- 通用能力\n`);
   const changes = new ProjectInformationChanges(root);
   await addFiles(changes, ["build.config.ts", "packages/build.config.ts"]);
   vi.mocked(chatCompletion).mockResolvedValue({
-    choices: [{ message: { content: `\`\`\`json\n${JSON.stringify({ updates: [null, { directory: "", locations: [null, "build.config.ts"],
+    choices: [{ message: { content: `\`\`\`json\n${JSON.stringify({ updates: [null, { directory: "", locations: [null, "build.config.ts", "build.config.ts：构建配置入口"],
       stack: [{ detail: "缺少范畴" }, { category: "语言", detail: "使用 TypeScript 5" }],
       commands: "不适用的字段", addIndexes: [{ id: "packages", directory: "packages", responsibility: "通用能力" }],
     }] })}\n\`\`\`` } }],
@@ -298,10 +336,12 @@ it.each([false, true])("维护按序补齐概览，插入或追加两列表格�
   await maintainProjectInformation({ workspaceRoot: root, sessionId: "s", turnId: "t", askUser: async () => "" },
     {} as ModelRef, "更新构建配置：使用 TypeScript 5", changes);
   const source = await readFile(target, "utf8");
-  expect(source.match(/^## .+$/gmu)).toEqual(["## 概览与依赖方向", "## 技术栈与版本", "## 构建与环境红线", "## 子项目索引"]);
+  expect(source.match(/^## .+$/gmu)).toEqual(["## 概览与依赖方向", "## 技术栈", "## 构建与环境红线", "## 子项目索引"]);
   expect(source).toContain("# 自定义项目标题\n\n保留自定义正文。");
-  expect(source).toContain("- 仓库定位：build.config.ts");
-  expect(source).toContain(`${stackHeader}\n${hasStack ? `${originalRow}\n` : ""}| 语言 | 使用 TypeScript 5 |`);
+  expect(source).toContain("- build.config.ts：构建配置入口");
+  expect(source).not.toContain("仓库定位：");
+  expect(source).not.toMatch(/^- build\.config\.ts$/mu);
+  expect(source).toContain(`## 技术栈\n\n${hasStack ? `${originalRow}\n` : ""}- 语言：使用 TypeScript 5`);
   expect(source).toContain(index(apps, indexRow("packages", "packages", "通用能力")));
   expect(await readWorkspaceProjectInformation(root)).toMatchObject({ status: "available" });
 });

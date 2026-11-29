@@ -24,6 +24,7 @@ type RepairCandidate = Readonly<{
 
 function draftChildSource(directory: string, responsibility: string): string {
   // 只复用总档已确认的职责，不按技术栈猜测子项目内部结构。
+  // 「完整目录 & 包说明」「分层职责（团队红线）」章节归属子档（位于概览与技术栈之后），此处无 list_dir 与分层证据，整节省略，不写占位内容。
   const name = directory.split("/").at(-1) ?? directory;
   return [`# ${name} 架构与代码生成约定`, "", PROJECT_INFORMATION_SCOPE_NOTICE, "",
     `## ${PROJECT_INFORMATION_HEADINGS.child.overview}`, "", `- ${responsibility}`, ""].join("\n");

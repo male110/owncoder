@@ -12,8 +12,6 @@ export const PROJECT_INFORMATION_INDEX_LEGEND = "| 标识 | 目录 | 职责 | �
 /** 子项目索引的使用提示：位于索引表格之前。 */
 export const PROJECT_INFORMATION_INDEX_HINT = "操作某个子项目前，先读取对应的子项目文档。";
 export const PROJECT_INFORMATION_SCOPE_NOTICE = "仅保留会影响代码生成正确性的架构约束、技术版本与定位信息。";
-export const PROJECT_INFORMATION_STACK_HEADER = "| 范畴 | 约定 |";
-export const PROJECT_INFORMATION_STACK_SEPARATOR = "|---|---|";
 export const PROJECT_INFORMATION_INDEX_SEPARATOR = "|---|---|---|---|";
 /**
  * 工作区总档的规模上限默认值（单位均为 UTF-8 字节 / 行数）。
@@ -102,23 +100,18 @@ type AvailableProjectInformation = Readonly<{
   omitted: boolean;
 }>;
 
-/** 新稿速览将架构风格写入「项目类型」，只保留项目识别、技术栈和架构所需信息。 */
-export const WORKSPACE_SPEEDVIEW_LABELS = ["项目名称", "项目类型", "核心技术栈"] as const;
-/** 子项目档速览额外允许「额外要求」（如团队对本子项目的补充要求）。 */
-export const CHILD_SPEEDVIEW_LABELS = [...WORKSPACE_SPEEDVIEW_LABELS, "额外要求"] as const;
-/** 总档与子项目档共用的精简章节骨架。 */
-const sharedHeadings = ["概览与依赖方向", "技术栈与版本", "编码与实体约定", "构建与环境红线"] as const;
-const workspaceHeadings = [...sharedHeadings, "子项目索引"] as const;
+/** 总档与子项目档共用的章节骨架：概览、技术栈清单、带注释目录树、分层红线、命名规范、构建红线。 */
+const sharedHeadings = ["概览与依赖方向", "技术栈", "完整目录 & 包说明", "分层职责（团队红线）", "代码风格 & 命名规范", "构建与环境红线"] as const;
 
 /** 起草与维护写入章节时的唯一章节名来源，避免各处重复硬编码字面量。 */
 export const PROJECT_INFORMATION_HEADINGS = Object.freeze({
   workspace: {
-    overview: sharedHeadings[0], stack: sharedHeadings[1], style: sharedHeadings[2], config: sharedHeadings[3],
-    directory: sharedHeadings[2], index: workspaceHeadings[4],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
+    style: sharedHeadings[4], config: sharedHeadings[5], index: "子项目索引",
   },
   child: {
-    overview: sharedHeadings[0], stack: sharedHeadings[1], style: sharedHeadings[2], config: sharedHeadings[3],
-    directory: sharedHeadings[2], commands: sharedHeadings[3], redlines: sharedHeadings[3],
+    overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
+    style: sharedHeadings[4], config: sharedHeadings[5],
   },
 });
 /** 「拟议：」「冲突待确认：」条目可保存在文件里供人工确认，但不得进入正式注入或工具返回。 */
@@ -236,6 +229,11 @@ function pendingLine(line: string): boolean {
   return isPendingProjectInformationEntry(text) || tableCells(text).some(isPendingProjectInformationEntry);
 }
 
+/** 历史占位条目「仓库定位：文件名」把探测到的文件名当正文，读取时直接丢弃，不再注入。 */
+function placeholderLine(line: string): boolean {
+  return /^[-*+]\s+仓库定位：/u.test(line.trim());
+}
+
 /** 任意正文均可读；只提取能识别的索引，并继续隔离待确认条目。 */
 function readDocument(source: string, scope: Scope): AvailableProjectInformation {
   const lines = source.replace(/^\uFEFF/u, "").replace(/\r\n/gu, "\n").split("\n");
@@ -243,7 +241,7 @@ function readDocument(source: string, scope: Scope): AvailableProjectInformation
   let inIndex = false;
   const candidates: ProjectInformationIndexEntry[] = [];
   const body = lines.filter((line) => {
-    if (pendingLine(line)) return false;
+    if (pendingLine(line) || placeholderLine(line)) return false;
     if (line.startsWith("## ")) inIndex = scope === "workspace" && line === `## ${PROJECT_INFORMATION_HEADINGS.workspace.index}`;
     if (inIndex) {
       const entry = indexEntry(line);

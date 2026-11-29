@@ -2,11 +2,6 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { ChatCompletionOpts } from "@owncoder/llm";
-import { BUILTIN_WORKFLOW } from "@owncoder/settings";
-import { READ_TOOL_DEFS } from "./harness/enhanced-tools/read-tools.ts";
-import type { ToolContext } from "./harness/tools/types.ts";
-import { toolGlob } from "./harness/tools/glob.ts";
-import { toolGrep } from "./harness/tools/grep.ts";
 import { formatWithLines, normalizeRel } from "./harness/tools/shared.ts";
 
 export const DRAFT_EXPLORATION_LIMITS = Object.freeze({
@@ -60,36 +55,6 @@ const tools: NonNullable<ChatCompletionOpts["tools"]> = [
   },
 ];
 
-/** 搜索语义复用主 harness；探索层不启用忽略规则或默认额度。 */
-for (const name of ["glob", "grep"]) {
-  const def = READ_TOOL_DEFS.find((item) => item.function.name === name)!;
-  const parameters = def.function.parameters as { properties: Record<string, unknown> };
-  tools.push({
-    ...def,
-    readOnly: true,
-    function: {
-      ...def.function,
-      description: name === "glob"
-        ? "按 glob 模式查找工作区文件；不忽略目录、不限制结果数量。路径默认 .，支持 path/file_path/dir_path/directory，模式支持 pattern/glob/query。"
-        : "搜索工作区文本文件；不限制文件大小或结果数量，不启用忽略规则。路径默认 .，支持 path/file_path/dir_path/directory，模式支持 pattern/query；支持输出模式、文件类型、上下文、分页与跨行搜索。",
-      parameters: {
-        type: "object", additionalProperties: true,
-        properties: {
-          ...parameters.properties,
-          path: { type: "string" }, file_path: { type: "string" },
-          dir_path: { type: "string" }, directory: { type: "string" },
-          pattern: { type: "string" }, query: { type: "string" },
-          max_results: { type: "integer", minimum: 0, description: "可选；0 或省略表示不限" },
-          maxResults: { type: "integer", minimum: 0, description: "max_results 的别名" },
-          head_limit: { type: "integer", minimum: 0, description: "可选；0 或省略表示不限" },
-          headLimit: { type: "integer", minimum: 0, description: "head_limit 的别名" },
-          limit: { type: "integer", minimum: 0, description: "结果数量，0 表示不限" },
-          offset: { type: "integer", minimum: 0, description: "跳过的结果数量" },
-        },
-      },
-    },
-  });
-}
 const toolNames = new Set(tools.map((tool) => tool.function.name));
 
 interface DraftResult { ok: boolean; output: string }
@@ -156,7 +121,6 @@ function pickPositiveIntArg(args: Record<string, unknown>, keys: readonly string
 }
 
 const PATH_ARG_KEYS = ["path", "file_path", "filePath", "dir_path", "dirPath", "dir", "directory", "cwd", "root"] as const;
-const PATTERN_ARG_KEYS = ["pattern", "glob", "query", "include"] as const;
 const OFFSET_ARG_KEYS = ["offset", "start", "start_line", "startLine"] as const;
 const LIMIT_ARG_KEYS = ["limit", "max_lines", "maxLines", "lines", "count", "max_results", "maxResults", "head_limit", "headLimit"] as const;
 const END_ARG_KEYS = ["end", "end_line", "endLine"] as const;
@@ -212,8 +176,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   let root: DraftPath | undefined;
   // 键为成功列出的目录路径（根为 .），值为其身份与已回送的直接子项证据。
   const listed = new Map<string, DraftDirectoryEvidence>();
-  // glob/grep/bash/run_script 成功输出的逐行原文，供事实核实做原样子串匹配。
-  const observed: string[] = [];
 
   async function ensureRoot(): Promise<DraftPath> {
     if (root) return root;
@@ -312,41 +274,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     return formatWithLines(slice.join("\n"), offset);
   }
 
-  /** 只提供搜索所需上下文；边界验证在共享搜索实现中执行。 */
-  function sharedContext(): ToolContext {
-    return { workspaceRoot, signal, workflow: BUILTIN_WORKFLOW } as ToolContext;
-  }
-
-  async function runSearchTool(name: string, args: Record<string, unknown>): Promise<DraftResult> {
-    const pattern = pickStringArg(args, PATTERN_ARG_KEYS);
-    if (!pattern) throw new EvidenceError(`${name} 缺少 pattern 参数`);
-    if (PATH_ARG_KEYS.some((key) => args[key] !== undefined) && !pickStringArg(args, PATH_ARG_KEYS)) {
-      throw new EvidenceError(`${name} 路径参数必须是非空字符串`);
-    }
-    const path = pickStringArg(args, PATH_ARG_KEYS) ?? ".";
-    const maxResults = pickNonnegativeIntArg(args, ["head_limit", "headLimit", "max_results", "maxResults", "limit"], 0);
-    if (name === "glob") {
-      return toolGlob(sharedContext(), pattern, path, maxResults, {
-        unrestricted: true, offset: pickNonnegativeIntArg(args, ["offset"], 0),
-      });
-    }
-    return toolGrep(sharedContext(), pattern, path, maxResults, {
-      unrestricted: true,
-      outputMode: (args.output_mode ?? args.outputMode) as "content" | "files_with_matches" | "count" | undefined,
-      glob: typeof args.pattern === "string" ? pickStringArg(args, ["glob", "include"]) : undefined,
-      type: pickStringArg(args, ["type"]),
-      headLimit: maxResults,
-      offset: pickNonnegativeIntArg(args, ["offset"], 0),
-      beforeContext: pickOptionalCount(args, ["before_context", "beforeContext"]),
-      afterContext: pickOptionalCount(args, ["after_context", "afterContext"]),
-      context: pickOptionalCount(args, ["context"]),
-      ignoreCase: (args.ignore_case ?? args.ignoreCase ?? args.case_insensitive ?? args["-i"]) as boolean | undefined,
-      multiline: args.multiline as boolean | undefined,
-      showLineNumbers: (args.show_line_numbers ?? args.showLineNumbers) as boolean | undefined,
-      onlyMatching: (args.only_matching ?? args.onlyMatching) as boolean | undefined,
-    });
-  }
-
   async function execute(name: string, rawArguments: string): Promise<DraftResult> {
     signal?.throwIfAborted();
     let receivedKeys = "(参数尚未解析)";
@@ -368,14 +295,6 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
         throw new EvidenceError(`${name} 参数解析失败：${formatToolError(err)}`);
       }
       receivedKeys = Object.keys(args).join(", ") || "(无)";
-      if (name === "glob" || name === "grep") {
-        const result = await runSearchTool(name, args);
-        const message = emit(result.ok ? result.output : `${name} 失败（参数键：${receivedKeys}）：${result.output || "搜索实现未返回详情"}`, result.ok);
-        if (result.ok) {
-          for (const line of message.output.split("\n")) if (line.trim()) observed.push(line.trim());
-        }
-        return message;
-      }
       if (PATH_ARG_KEYS.some((key) => args[key] !== undefined) && !pickStringArg(args, PATH_ARG_KEYS)) {
         throw new EvidenceError(`${name} 路径参数必须是非空字符串`);
       }
@@ -413,7 +332,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     getEvidence() {
       const workspace = listed.get(".") ?? [...listed.values()][0];
       if (!root || !workspace) return;
-      return { root, workspace, observed, children: [...listed.values()].filter(({ directory }) => directory !== workspace.directory) };
+      return { root, workspace, children: [...listed.values()].filter(({ directory }) => directory !== workspace.directory) };
     },
   };
 }

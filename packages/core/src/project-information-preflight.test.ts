@@ -97,7 +97,10 @@ it.each([
   const { options, events } = opts();
   options.draftProjectInformation = createProjectInformationDraftCoordinator(options);
   expect(await prepareTurnProjectInformation(options, {} as never, true)).toEqual({ status: "drafted", pending: [] });
-  expect(await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8")).toContain("- 仓库定位：main.ts");
+  const generated = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
+  expect(generated).toContain("## 完整目录 & 包说明");
+  expect(generated).toMatch(/└── main\.ts/u);
+  expect(generated).not.toContain("仓库定位：");
   const warnings = events.filter(({ type }) => type === "warning").map(({ message }) => message).join("\n");
   expect(warnings).not.toContain("模型未返回可校验的草稿格式");
   expect(warnings).not.toContain("项目信息未能完整生成");

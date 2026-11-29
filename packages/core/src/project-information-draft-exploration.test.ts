@@ -82,53 +82,21 @@ it("未经列目录可直接读大文件，保留行号并支持参数别名", a
   expect(part.output.trim()).toBe("2|second");
 });
 
-it("glob 支持现场 file_path 参数并完整返回超过 100 项及隐藏和产物目录", async () => {
-  await mkdir(join(workspaceRoot, "maku-framework", "node_modules", ".hidden"), { recursive: true });
-  await writeFile(join(workspaceRoot, ".gitignore"), "maku-framework/\n");
-  await Promise.all(Array.from({ length: 105 }, (_, i) =>
-    writeFile(join(workspaceRoot, "maku-framework", "node_modules", ".hidden", `Entity${i}.java`), "class Entity {}"),
-  ));
-  await writeFile(join(workspaceRoot, "maku-framework", "BaseEntity.java"), "class BaseEntity {}");
-  const exact = await callTool("glob", { file_path: "maku-framework", pattern: "**/BaseEntity.java" });
-  expect(exact.ok).toBe(true);
-  expect(exact.output).toBe("maku-framework/BaseEntity.java");
-  const byFilePath = await callTool("glob", { file_path: "maku-framework", pattern: "**/*.java" });
-  expect(byFilePath.ok).toBe(true);
-  const all = await callTool("glob", { directory: "maku-framework", query: "**/*.java" });
-  expect(all.ok).toBe(true);
-  expect(byFilePath.output).toBe(all.output);
-  expect(all.output.split("\n")).toHaveLength(106);
-  expect(all.output).toContain("node_modules/.hidden/Entity104.java");
-  const page = await callTool("glob", { file_path: "maku-framework", glob: "**/*.java", offset: 1, head_limit: 2 });
-  expect(page.ok).toBe(true);
-  expect(page.output.split("\n").filter((line) => line.endsWith(".java"))).toEqual(all.output.split("\n").slice(1, 3));
-});
-
-it("grep 无默认结果、文件大小、文件名和忽略目录限制，支持输出参数", async () => {
-  await mkdir(join(workspaceRoot, "dist"));
-  await writeFile(join(workspaceRoot, ".gitignore"), "dist/\n");
-  await writeFile(join(workspaceRoot, "dist", "large.min.js"), `${"x".repeat(2 * 1024 * 1024 + 1)}\n${"needle\n".repeat(45)}`);
-  const all = await callTool("grep", { query: "needle", dir_path: ".", ignore_case: false });
-  expect(all.ok).toBe(true);
-  expect(all.output.split("\n")).toHaveLength(45);
-  const files = await callTool("grep", { pattern: "needle", outputMode: "files_with_matches" });
-  expect(files.output).toBe("dist/large.min.js");
-  const page = await callTool("grep", { pattern: "needle", headLimit: 2, offset: 1 });
-  expect(page.ok).toBe(true);
-  expect(page.output).toContain("dist/large.min.js:3:needle");
+it("只提供 list_dir 与 read_file，glob/grep 被当作未知工具拒绝", async () => {
+  expect(session.tools.map((tool) => tool.function.name)).toEqual(["list_dir", "read_file"]);
+  for (const name of ["glob", "grep"]) {
+    const result = await callTool(name, { pattern: "*" });
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain(`未知工具 ${name}`);
+  }
 });
 
 it("未知工具、缺参、非法数量和路径不存在均返回具体错误", async () => {
   for (const [name, args, expected] of [
     ["unknown_tool", {}, "可用工具："],
-    ["glob", { file_path: "." }, "缺少 pattern"],
     ["list_dir", { file_path: "missing" }, "ENOENT"],
-    ["grep", { pattern: "x", file_path: "missing" }, "ENOENT"],
-    ["glob", { pattern: "**/*", file_path: "missing" }, "ENOENT"],
     ["read_file", { file_path: "missing" }, "ENOENT"],
     ["read_file", { file_path: "missing", limit: -1 }, "非负安全整数"],
-    ["glob", { pattern: "*", maxResults: -1 }, "非负安全整数"],
-    ["grep", { pattern: "x", output_mode: "invalid" }, "output_mode"],
   ] as const) {
     const result = await callTool(name, args);
     expect(result.ok).toBe(false);
@@ -137,24 +105,21 @@ it("未知工具、缺参、非法数量和路径不存在均返回具体错误"
   }
 });
 
-it("搜索和读取拒绝词法越界与链接越界，并给出真实原因", async () => {
+it("读取和列目录拒绝词法越界与链接越界，并给出真实原因", async () => {
   const outside = await mkdtemp(join(tmpdir(), "owncoder-draft-outside-"));
   try {
     await writeFile(join(outside, "secret.txt"), "secret needle");
     await symlink(outside, join(workspaceRoot, "external"), process.platform === "win32" ? "junction" : "dir");
-    for (const name of ["glob", "grep", "read_file", "list_dir"]) {
+    for (const name of ["read_file", "list_dir"]) {
       const path = name === "read_file" ? join(outside, "secret.txt") : outside;
-      const result = await callTool(name, { file_path: path, pattern: "needle" });
+      const result = await callTool(name, { file_path: path });
       expect(result.ok).toBe(false);
       expect(result.output).toContain("路径超出工作区");
     }
-    for (const name of ["glob", "grep"]) {
-      const result = await callTool(name, { pattern: name === "glob" ? "**/*" : "needle" });
-      expect(result.ok).toBe(false);
-      expect(result.output).toContain("external");
-      expect(result.output).toContain("路径超出工作区");
-      expect(result.output).not.toContain("secret needle");
-    }
+    const linked = await callTool("read_file", { file_path: "external/secret.txt" });
+    expect(linked.ok).toBe(false);
+    expect(linked.output).toContain("路径超出工作区");
+    expect(linked.output).not.toContain("secret needle");
   } finally {
     await rm(outside, { recursive: true, force: true });
   }

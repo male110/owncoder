@@ -36,7 +36,7 @@ function stubDraft(entries: string[]) {
     const round = messages.filter(({ role }) => role === "assistant").length;
     const calls = round === 0 ? [listCall("root", ".")] : round === 1 ? [listCall("apps", "apps/web")] : undefined;
     const message = calls ? { role: "assistant", content: null, tool_calls: calls } : { role: "assistant", content: JSON.stringify({
-      workspace: { name: "demo", overview: entries, stack: entries, style: entries, config: entries },
+      workspace: { name: "demo", overview: entries, stack: entries, layers: entries, style: entries, config: entries },
       children: [{ directory: "apps/web", id: "web", responsibility: "前端", profile: { overview: entries } }],
     }) };
     return { choices: [{ message }] } as Awaited<ReturnType<typeof chatCompletion>>;
@@ -57,8 +57,8 @@ it.each([false, true])("大草稿的总档和子档完整保存与读取，不�
   expect(result.created).toEqual([childPath, PROJECT_INFORMATION_FILE]);
   const sections = new Map([
     ["概览与依赖方向", entries.map((entry) => `- ${entry}`)],
-    ["技术栈与版本", ["| 范畴 | 约定 |", "|---|---|", ...entries.map((entry) => `| ${entry.replace("：", " | ")} |`)]],
-    ["编码与实体约定", entries.map((entry) => `- ${entry}`)],
+    ["技术栈", entries.map((entry) => `- ${entry}`)],
+    ["代码风格 & 命名规范", entries.map((entry) => `- ${entry}`)],
     ["构建与环境红线", entries.map((entry) => `- ${entry}`)],
   ]);
   const workspace = await readWorkspaceProjectInformation(root);
@@ -66,6 +66,10 @@ it.each([false, true])("大草稿的总档和子档完整保存与读取，不�
   expect(workspace).toMatchObject({ status: "available", omitted: false });
   expect(child).toMatchObject({ status: "available", omitted: false });
   if (workspace.status !== "available" || child.status !== "available") return;
+  // 有子项目时目录树与分层职责章节只在子档：目录树来自对 apps/web 的真实探测；总档不输出这两个章节（模型给出的根档 layers 被丢弃）。
+  expect(workspace.text).not.toContain("## 完整目录 & 包说明");
+  expect(workspace.text).not.toContain("## 分层职责（团队红线）");
+  expect(child.text).toContain("## 完整目录 & 包说明\n\n```\nweb/\n└── main.ts\n```");
   for (const [text, expected] of [
     [await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8"), sections],
     [workspace.text, sections],
