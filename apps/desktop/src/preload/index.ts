@@ -55,6 +55,7 @@ export type ChatTurnDto = {
   compressedAt?: string;
   compressionReason?: "context_limit" | "manual" | "auto" | "disk_save";
   importantSnippets?: string[]; // 压缩时保留的重要片段
+  eventStats?: TurnEventStatsDto;
 };
 
 export interface ChatHistoryPageDto {
@@ -137,6 +138,7 @@ type ChatEventFields =
   | { type: "tool_start"; id: string; name: string; args: Record<string, unknown>; subagent?: SubagentProvenanceDto }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string; metadata?: ToolEndMetadataDto; skipped?: boolean; subagent?: SubagentProvenanceDto }
   | { type: "turn_complete"; parts: MessagePartDto[]; metadata: MessageMetadataDto }
+  | { type: "guarded_replay"; turnId?: string; iteration: number; outcome: "executed" | "fallback"; reason: string; consecutiveSteps: number; toolName?: string; recordId?: string; createdAt: string }
   | { type: "terminal"; entry: TerminalEntryDto }
   | { type: "stage_start"; id: string; nodeType: string; label: string; subagentInput?: { userMessage: string; systemPromptOverride: string } }
   | { type: "stage_done"; id: string; nodeType: string; label: string; ok?: boolean; report?: string }
@@ -474,6 +476,41 @@ export type UpdateCheckOutcomeDto =
   | { status: "up-to-date"; currentVersion: string }
   | { status: "error"; currentVersion: string; message: string };
 
+export interface TurnEventStatsDto {
+  sessionId: string;
+  turnId: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  eventCount: number;
+  iterationCount: number;
+  toolCalls: number;
+  guardedReplay: { total: number; executed: number; fallback: number; byReason: Record<string, number>; items: Array<{ iteration: number; outcome: "executed" | "fallback"; reason: string; consecutiveSteps: number; toolName?: string; recordId?: string; createdAt: string }> };
+  guardedReplaySavings: {
+    hitCount: number;
+    savedTokens: number | null;
+    basis: "derived_from_recorded_usage" | "unavailable";
+    estimatedSavedTokens: number;
+    estimatedBasis: "estimate";
+  };
+  eventTypeCounts: Record<string, number>;
+  invalidPayloadCount: number;
+}
+
+export interface SessionEventStatsDto {
+  sessionId: string;
+  turnCount: number;
+  eventCount: number;
+  firstEventAt: string | null;
+  lastEventAt: string | null;
+  guardedReplay: { total: number; executed: number; fallback: number; byReason: Record<string, number> };
+  turns: Array<{ turnId: string; startedAt: string | null; endedAt: string | null; guardedReplayTotal: number; executed: number; fallback: number; eventCount: number }>;
+  eventTypeCounts: Record<string, number>;
+  invalidPayloadCount: number;
+}
+
+export type TurnStatsResponseDto = { ok: true; stats: TurnEventStatsDto } | { ok: false; error: string };
+export type SessionStatsResponseDto = { ok: true; stats: SessionEventStatsDto } | { ok: false; error: string };
+
 export interface DesktopApi {
   openWorkspaceDialog: () => Promise<WorkspaceInfo | null>;
   openWorkspacePath: (root: string) => Promise<WorkspaceInfo | null>;
@@ -592,6 +629,8 @@ export interface DesktopApi {
   getLlmAuthStatus: () => Promise<LlmAuthStatusDto>;
   getChatHistory: (sessionId?: string) => Promise<ChatTurnDto[]>;
   getChatHistoryPage: (sessionId: string, beforeSeq?: number, limit?: number) => Promise<ChatHistoryPageDto>;
+  getTurnStats: (input: { sessionId?: string; turnId: string }) => Promise<TurnStatsResponseDto>;
+  getSessionStats: (input: { sessionId?: string }) => Promise<SessionStatsResponseDto>;
   clearChat: (sessionId?: string) => Promise<boolean>;
   cancelChat: (sessionId?: string) => Promise<boolean>;
   /** Delete one complete turn (user input + its reply) from a session. */
@@ -785,6 +824,8 @@ const api: DesktopApi = {
   getLlmAuthStatus: () => ipcRenderer.invoke("llm:authStatus"),
   getChatHistory: (sessionId) => ipcRenderer.invoke("chat:history", sessionId),
   getChatHistoryPage: (sessionId, beforeSeq, limit) => ipcRenderer.invoke("chat:historyPage", sessionId, beforeSeq, limit),
+  getTurnStats: (input) => ipcRenderer.invoke("chat:turn-stats", input),
+  getSessionStats: (input) => ipcRenderer.invoke("chat:session-stats", input),
   clearChat: (sessionId) => ipcRenderer.invoke("chat:clear", sessionId),
   cancelChat: (sessionId) => ipcRenderer.invoke("chat:cancel", sessionId),
   deleteChatTurn: (turnId, sessionId) => ipcRenderer.invoke("chat:deleteTurn", turnId, sessionId),

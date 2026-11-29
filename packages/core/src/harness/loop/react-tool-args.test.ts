@@ -129,12 +129,33 @@ describe("ReAct 工具历史参数", () => {
     const replayEvents = events.filter((event) => event.type === "guarded_replay");
     if (enabled) {
       expect(replayEvents).toEqual(expect.arrayContaining([
-        expect.objectContaining({ outcome: "fallback", reason: "not_configured" }),
+        expect.objectContaining({ outcome: "fallback", reason: "no_matching_record" }),
         expect.objectContaining({ outcome: "executed", iteration: 3, reason: "guard_matched" }),
       ]));
     } else {
       expect(replayEvents).toEqual([]);
     }
+  });
+
+  it("空回放配置进入匹配，无记录时为 no_matching_record；未配置时不发回放事件", async () => {
+    const first = { id: "first", name: "read_file", arguments: { file_path: "src/first.ts" } };
+
+    const enabled = await runCalls([first], {
+      maxIter: 2,
+      opts: { guardedReplay: [] },
+    }, undefined, [[{ ...first, id: "first-again" }]]);
+    expect(enabled.events).toContainEqual(expect.objectContaining({
+      type: "guarded_replay", outcome: "fallback", reason: "no_matching_record",
+    }));
+    expect(enabled.events).not.toContainEqual(expect.objectContaining({
+      type: "guarded_replay", reason: "not_configured",
+    }));
+
+    const disabled = await runCalls([first], {
+      maxIter: 2,
+      opts: { guardedReplay: undefined },
+    }, undefined, [[{ ...first, id: "first-again" }]]);
+    expect(disabled.events.filter((event) => event.type === "guarded_replay")).toEqual([]);
   });
 
   it.each([true, false])("工具成功或失败后保留参数，且与事件投影一致：ok=%s", async (ok) => {

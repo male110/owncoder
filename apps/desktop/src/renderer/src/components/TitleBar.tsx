@@ -7,6 +7,8 @@ interface Props {
   title?: string | null;
   gitSummary?: string | null;
   gitDirty?: boolean;
+  sessionId?: string | null;
+  onOpenSessionStats?: () => void;
 }
 
 function MoonIcon() {
@@ -32,7 +34,7 @@ function SunIcon() {
 }
 
 /** Frameless window drag strip — matches workspace chrome. */
-export function TitleBar({ title, gitSummary, gitDirty }: Props) {
+export function TitleBar({ title, gitSummary, gitDirty, sessionId, onOpenSessionStats }: Props) {
   const [version, setVersion] = useState<string | null>(null);
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
@@ -87,6 +89,7 @@ export function TitleBar({ title, gitSummary, gitDirty }: Props) {
         ) : null}
       </div>
       <div className="app-titlebar-actions" role="group" aria-label={t("界面风格")}>
+        {sessionId && onOpenSessionStats ? <button type="button" className="app-theme-btn" title="查看会话数据" aria-label="查看会话数据" onClick={onOpenSessionStats}>▤</button> : null}
         <div className="app-theme-toggle">
           <button
             type="button"

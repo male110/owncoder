@@ -9778,3 +9778,75 @@ button.ghost.model-copy-btn.copied {
     transition: none;
   }
 }
+
+
+.turn-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.turn-stats-summary {
+  border: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.turn-stats-summary:hover { color: var(--text); }
+.turn-stats-unrecorded { opacity: 0.8; }
+.turn-stats-detail {
+  display: flex;
+  flex-basis: 100%;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--border);
+}
+
+.session-stats-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+}
+
+.session-stats-modal {
+  width: min(720px, 100%);
+  max-height: min(680px, 100%);
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+.session-stats-modal header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.session-stats-modal h2, .session-stats-modal h3 { margin: 0; font-size: 14px; }
+.session-stats-modal header button { border: 0; background: transparent; color: var(--muted); font-size: 22px; cursor: pointer; }
+.session-stats-overview, .session-stats-reasons { display: flex; flex-wrap: wrap; gap: 8px 14px; color: var(--muted); font-size: 12px; }
+.session-stats-time { color: var(--muted); font-size: 12px; }
+.session-stats-turns { display: grid; gap: 4px; margin: 8px 0 12px; }
+.session-stats-turns button { display: flex; justify-content: space-between; gap: 12px; border: 1px solid var(--border); border-radius: 4px; background: transparent; color: var(--text); padding: 8px; text-align: left; cursor: pointer; }
+.session-stats-turns button:hover { background: var(--chip); }
+.session-stats-turns span:last-child, .session-stats-selected { color: var(--muted); font-size: 12px; }
+.session-stats-selected { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-left: 2px solid var(--accent); }
+.session-stats-error { color: var(--danger); }

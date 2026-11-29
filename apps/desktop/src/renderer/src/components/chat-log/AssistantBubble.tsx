@@ -1,5 +1,5 @@
-import { useState, memo } from "react";
-import type { ChatTurnDto } from "../../../../preload/index";
+import { useEffect, useState, memo } from "react";
+import type { ChatTurnDto, TurnEventStatsDto } from "../../../../preload/index";
 import { Markdown } from "../Markdown";
 import { useI18n } from "../../i18n";
 import { stripToolCallBlocks } from "./tool-call-display";
@@ -8,6 +8,7 @@ import { stripToolCallBlocks } from "./tool-call-display";
 const LEGACY_PLAN_MARKER = /\n*<!--plan_saved:[\s\S]*?-->\s*$/;
 
 function AssistantBubbleImpl({
+  sessionId,
   turn,
   canRegenerate,
   regenerating,
@@ -29,8 +30,34 @@ function AssistantBubbleImpl({
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [stats, setStats] = useState<TurnEventStatsDto | null>(turn.eventStats ?? null);
+  const [expandedStats, setExpandedStats] = useState(false);
+
+  useEffect(() => {
+    setStats(turn.eventStats ?? null);
+    if (!turn.turnId || !sessionId) return;
+    let cancelled = false;
+    void window.owncoder.getTurnStats({ sessionId, turnId: turn.turnId }).then((result) => {
+      if (!cancelled && result.ok) setStats(result.stats);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [sessionId, turn.eventStats, turn.turnId]);
 
   const displayContent = stripToolCallBlocks(turn.content).replace(LEGACY_PLAN_MARKER, "").trimEnd();
+  const primaryFallbackReason = Object.entries(stats?.guardedReplay.byReason ?? {})
+    .sort(([, left], [, right]) => right - left)[0]?.[0];
+  const replaySavings = stats?.guardedReplaySavings;
+  const replayHitCount = replaySavings?.hitCount ?? stats?.guardedReplay.executed ?? 0;
+  const replaySavingsSummary = replaySavings?.basis === "derived_from_recorded_usage" && replaySavings.savedTokens !== null
+    ? `节省 ~${replaySavings.savedTokens} token（据本轮用量推算）`
+    : replaySavings?.estimatedBasis === "estimate"
+      ? `节省 ~${replaySavings.estimatedSavedTokens} token（估算）`
+      : "节省 token 未记录";
+  const replaySavingsDetail = replaySavings?.basis === "derived_from_recorded_usage" && replaySavings.savedTokens !== null
+    ? "节省量按本轮已记录的模型用量推算，非实测账单。"
+    : replaySavings?.estimatedBasis === "estimate"
+      ? "估算 = 命中数 × 单次估算 token，非实测账单。"
+      : "节省 token 未记录。";
 
   // 压缩相关信息
   const isCompressed = turn.isCompressed === true;
@@ -82,6 +109,25 @@ function AssistantBubbleImpl({
         </div>
       )}
       <Markdown content={displayContent} onOpenFile={onOpenFile} workspaceRoot={workspaceRoot} />
+      {stats ? (
+        <div className="turn-stats">
+          <button type="button" className="turn-stats-summary" onClick={() => setExpandedStats((value) => !value)} aria-expanded={expandedStats}>
+            {stats.guardedReplay.total > 0
+              ? `回放 命中${replayHitCount}次 / 回退${stats.guardedReplay.fallback}${primaryFallbackReason ? `（主要原因：${primaryFallbackReason}）` : ""} · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`
+              : `命中 ${replayHitCount} 次 · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`}
+          </button>
+          <span className="turn-stats-unrecorded">Token/成本：未记录</span>
+          {expandedStats ? (
+            <div className="turn-stats-detail">
+              <span>事件：{stats.eventCount}</span>
+              <span>回放命中：{replayHitCount} 次</span>
+              <span>{replaySavingsDetail}</span>
+              {Object.entries(stats.guardedReplay.byReason).map(([reason, count]) => <span key={reason}>{reason}: {count}</span>)}
+              {stats.guardedReplay.items.map((item) => <span key={`${item.createdAt}-${item.iteration}`}>第{item.iteration}轮 · {item.outcome} · {item.reason}{item.toolName ? ` · ${item.toolName}` : ""}</span>)}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <div className="msg-actions">
         <button type="button" className="msg-action-btn" onClick={() => void onCopy()} title={t("复制")}>
           {copied ? t("已复制") : t("复制")}
@@ -146,7 +192,8 @@ export const AssistantBubble = memo(AssistantBubbleImpl, (prev, next) =>
     (prev.turn.id === next.turn.id &&
       prev.turn.content === next.turn.content &&
       prev.turn.isCompressed === next.turn.isCompressed &&
-      prev.turn.originalLength === next.turn.originalLength)) &&
+      prev.turn.originalLength === next.turn.originalLength &&
+      prev.turn.eventStats === next.turn.eventStats)) &&
   prev.canRegenerate === next.canRegenerate &&
   prev.regenerating === next.regenerating &&
   prev.onRegenerate === next.onRegenerate &&

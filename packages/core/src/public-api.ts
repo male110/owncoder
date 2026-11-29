@@ -87,6 +87,16 @@ export {
 } from "./skills.ts";
 export { BUNDLED_SKILLS } from "./skills-bundled.ts";
 export {
+  getSessionEventStats,
+  getTurnEventStats,
+  type GuardedReplayEventStat,
+  type GuardedReplaySavingsStats,
+  type GuardedReplayStats,
+  type SessionEventStats,
+  type SessionEventTurnStats,
+  type TurnEventStats,
+} from "./conversation-stats.ts";
+export {
   WorktreeManager,
   type CreateWorktree,
   type ManagedWorktree,

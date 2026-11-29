@@ -279,7 +279,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // task-driven 模式下，每个子任务独立享有 maxIter 次迭代预算，
   // 因此全局循环上限 = maxIter × 子任务数量。
   const totalIterBound = ctx.taskDriven ? maxIter * Math.max(ctx.tasks.length, 1) : maxIter;
-  const guardedReplayBank = opts.guardedReplay && createGuardedReplayBank(opts.guardedReplay);
+  const guardedReplayBank = opts.guardedReplay !== undefined
+    ? createGuardedReplayBank(opts.guardedReplay)
+    : undefined;
   let learningPredecessor: GuardedReplayReceipt | null = null;
   let guardedReplayReceipt: GuardedReplayReceipt | null = null;
   let guardedReplaySteps = 0;
@@ -332,9 +334,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       : opts.guardedReplay;
     const previousSlowReceipt = learningPredecessor;
     learningPredecessor = null;
-    const guardedReplayDecision: GuardedReplayDecision | { kind: "fallback"; reason: "not_configured" } = replayRecords?.length
+    const guardedReplayDecision: GuardedReplayDecision | { kind: "fallback"; reason: "not_configured" } = opts.guardedReplay !== undefined
       ? selectGuardedReplay({
-        records: replayRecords,
+        records: replayRecords ?? [],
         receipt: guardedReplayReceipt,
         consecutiveSteps: guardedReplaySteps,
         aborted: Boolean(opts.signal?.aborted ?? toolCtx.signal?.aborted),

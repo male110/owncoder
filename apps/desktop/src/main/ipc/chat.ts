@@ -6,7 +6,12 @@
  */
 import { ipcMain } from "electron";
 import { classifyError, serializeError } from "@owncoder/shared";
-import type { SpecTaskRef, TurnEventInput } from "@owncoder/core";
+import {
+  getSessionEventStats,
+  getTurnEventStats,
+  type SpecTaskRef,
+  type TurnEventInput,
+} from "@owncoder/core";
 import { sendToRenderer } from "../renderer-send";
 import type { IpcContext } from "./types";
 import { createChatEventBuffer } from "./chat-event-buffer";
@@ -53,6 +58,30 @@ export function registerChatHandlers(ctx: IpcContext): void {
   ipcMain.handle("chat:history", (_e, sessionId?: string) => session.getHistory(sessionId));
   ipcMain.handle("chat:historyPage", (_e, sessionId: string, beforeSeq?: number, limit?: number) =>
     session.loadHistoryPage(sessionId, beforeSeq, limit));
+
+  ipcMain.handle("chat:turn-stats", (_e, input: { sessionId?: string; turnId?: string }) => {
+    const sessionId = input?.sessionId ?? session.getState().activeSessionId ?? undefined;
+    if (!sessionId || !input?.turnId) return { ok: false as const, error: "缺少会话或回合标识" };
+    try {
+      const workspaceRoot = session.getState(sessionId).workspace?.root;
+      if (!workspaceRoot) return { ok: false as const, error: "会话没有关联工作区" };
+      return { ok: true as const, stats: getTurnEventStats(workspaceRoot, sessionId, input.turnId) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "读取回合统计失败" };
+    }
+  });
+
+  ipcMain.handle("chat:session-stats", (_e, input: { sessionId?: string }) => {
+    const sessionId = input?.sessionId ?? session.getState().activeSessionId ?? undefined;
+    if (!sessionId) return { ok: false as const, error: "缺少会话标识" };
+    try {
+      const workspaceRoot = session.getState(sessionId).workspace?.root;
+      if (!workspaceRoot) return { ok: false as const, error: "会话没有关联工作区" };
+      return { ok: true as const, stats: getSessionEventStats(workspaceRoot, sessionId) };
+    } catch (error) {
+      return { ok: false as const, error: error instanceof Error ? error.message : "读取会话统计失败" };
+    }
+  });
 
   ipcMain.handle("chat:clear", async (_e, sessionId?: string) => {
     session.clearHistory(sessionId);
