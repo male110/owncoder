@@ -297,6 +297,12 @@ OwnCoder 支持 OpenAI 兼容接口：
 
 可连接任何提供 OpenAI Chat Completions 兼容 API 的服务。
 
+### 首次运行会稍慢
+
+第一次在某个项目里发起对话时，OwnCoder 会先探索该项目：读取目录结构（跳过 `node_modules`、`dist`、`.git` 等依赖与产物目录），少量抽样读取源码，生成项目技术文档 `.owncoder/project-information.md`（多子项目仓库还会生成 `.owncoder/projects/<子项目目录>/project-information.md`），内容涵盖技术栈、目录结构、代码风格与工程约束等。
+
+这一步包含一次额外的模型调用，所以首次运行会比平时慢一些，属于正常现象，并非卡死；具体耗时取决于项目规模和所用模型。之后的对话会直接复用这份文档、只做增量维护，速度恢复正常。文档是普通 Markdown，可以手动修改并纳入版本管理；删除后下次运行会重新生成。
+
 ---
 
 ## 🛠️ 开发

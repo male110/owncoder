@@ -36,7 +36,7 @@ function stubDraft(entries: string[]) {
     const round = messages.filter(({ role }) => role === "assistant").length;
     const calls = round === 0 ? [listCall("root", ".")] : round === 1 ? [listCall("apps", "apps/web")] : undefined;
     const message = calls ? { role: "assistant", content: null, tool_calls: calls } : { role: "assistant", content: JSON.stringify({
-      workspace: { name: "demo", overview: entries, stack: entries, layers: entries, style: entries, config: entries },
+      workspace: { name: "demo", overview: entries, stack: entries, layers: entries, style: entries, constraints: entries },
       children: [{ directory: "apps/web", id: "web", responsibility: "前端", profile: { overview: entries } }],
     }) };
     return { choices: [{ message }] } as Awaited<ReturnType<typeof chatCompletionStream>>;
@@ -59,7 +59,7 @@ it.each([false, true])("大草稿的总档和子档完整保存与读取，不�
     ["概览与依赖方向", entries.map((entry) => `- ${entry}`)],
     ["技术栈", entries.map((entry) => `- ${entry}`)],
     ["代码风格 & 命名规范", entries.map((entry) => `- ${entry}`)],
-    ["构建与环境红线", entries.map((entry) => `- ${entry}`)],
+    ["工程约束（源码实测）", entries.map((entry) => `- ${entry}`)],
   ]);
   const workspace = await readWorkspaceProjectInformation(root);
   const child = await readChildProjectInformation(root, "apps/web");

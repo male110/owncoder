@@ -408,7 +408,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
 
   /** 预加载目录树时跳过的产物/状态目录（仅影响展示与递归，不影响 list_dir 工具本身的完整 listing）。 */
   const PRELOAD_IGNORED_DIRECTORY = /^(?:node_modules|dist|out|build|coverage|\.git|\.owncoder)$/iu;
-  const PRELOAD_MAX_DEPTH = 7;
+  const PRELOAD_MAX_DEPTH = 13;
   const PRELOAD_MAX_ENTRIES = 200;
   // 键为预加载时已完整注入（未省略条目、未被排除）的目录路径（根为 .），值为其注入时的完整 listing 快照；
   // list_dir 命中即复用快照不再读盘。被排除、深度到顶未展开、条目被省略的目录不记入，仍走真实 listing。

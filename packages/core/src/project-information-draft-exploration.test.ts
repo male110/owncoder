@@ -155,7 +155,7 @@ it("预加载目录树复用真实 listing：满足 rootListed、记录子目录
 });
 
 it("预加载对深度与条目超限显式标注省略，空工作区仍满足 rootListed", async () => {
-  const deep = join(workspaceRoot, "a", "b", "c", "d", "e", "f", "g");
+  const deep = join(workspaceRoot, "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m");
   await mkdir(deep, { recursive: true });
   await writeFile(join(deep, "leaf.txt"), "x");
   const wide = join(workspaceRoot, "wide");
@@ -185,7 +185,7 @@ it("预加载对深度与条目超限显式标注省略，空工作区仍满足 
 it("已完整注入的目录 list_dir 复用注入快照，被排除/超深/省略目录仍返回真实最新 listing", async () => {
   await mkdir(join(workspaceRoot, "src"), { recursive: true });
   await mkdir(join(workspaceRoot, "node_modules", "pkg"), { recursive: true });
-  const deep = join(workspaceRoot, "a", "b", "c", "d", "e", "f", "g");
+  const deep = join(workspaceRoot, "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m");
   await mkdir(deep, { recursive: true });
   await writeFile(join(deep, "leaf.txt"), "x");
   await writeFile(join(workspaceRoot, "src", "main.ts"), "export {};\n");
@@ -214,7 +214,7 @@ it("已完整注入的目录 list_dir 复用注入快照，被排除/超深/省�
   const excluded = await listDirectory("node_modules/pkg");
   expect(excluded.ok).toBe(true);
   expect(excluded.output).toBe("dep.js (1B)");
-  const beyondDepth = await listDirectory("a/b/c/d/e/f/g");
+  const beyondDepth = await listDirectory("a/b/c/d/e/f/g/h/i/j/k/l/m");
   expect(beyondDepth.ok).toBe(true);
   expect(beyondDepth.output).toBe("leaf.txt (1B)");
   await writeFile(join(wide, "extra.txt"), "x");

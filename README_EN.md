@@ -297,6 +297,12 @@ OwnCoder supports OpenAI-compatible interfaces:
 
 You can connect any service that provides an OpenAI Chat Completions-compatible API.
 
+### First Run Takes Longer
+
+The first time you start a conversation in a project, OwnCoder explores it first: it reads the directory tree (skipping dependency and artifact directories such as `node_modules`, `dist`, and `.git`), samples a few source files, and generates a project technical document at `.owncoder/project-information.md` (multi-subproject repos also get `.owncoder/projects/<subproject-dir>/project-information.md`), covering the tech stack, directory layout, code style, engineering constraints, and more.
+
+This step involves an extra model call, so the first run is noticeably slower than usual — that is expected, not a hang; the exact time depends on project size and the model you use. Later conversations reuse this document and only maintain it incrementally, so speed returns to normal. The document is plain Markdown: you can edit it by hand and commit it to version control; delete it and the next run regenerates it.
+
 ---
 
 ## 🛠️ Development

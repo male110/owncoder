@@ -102,18 +102,18 @@ type AvailableProjectInformation = Readonly<{
   omitted: boolean;
 }>;
 
-/** 总档与子项目档共用的章节骨架：概览、技术栈清单、带注释目录树、分层红线、命名规范、构建红线。 */
-const sharedHeadings = ["概览与依赖方向", "技术栈", "完整目录 & 包说明", "分层职责（团队红线）", "代码风格 & 命名规范", "构建与环境红线"] as const;
+/** 总档与子项目档共用的章节骨架：概览、技术栈清单、带注释目录树、分层红线、命名规范、源码实测的工程约束。 */
+const sharedHeadings = ["概览与依赖方向", "技术栈", "完整目录 & 包说明", "分层职责（团队红线）", "代码风格 & 命名规范", "工程约束（源码实测）"] as const;
 
 /** 起草与维护写入章节时的唯一章节名来源，避免各处重复硬编码字面量。 */
 export const PROJECT_INFORMATION_HEADINGS = Object.freeze({
   workspace: {
     overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
-    style: sharedHeadings[4], config: sharedHeadings[5], index: "子项目索引",
+    style: sharedHeadings[4], constraints: sharedHeadings[5], index: "子项目索引",
   },
   child: {
     overview: sharedHeadings[0], stack: sharedHeadings[1], tree: sharedHeadings[2], layers: sharedHeadings[3],
-    style: sharedHeadings[4], config: sharedHeadings[5],
+    style: sharedHeadings[4], constraints: sharedHeadings[5],
   },
 });
 /** 「拟议：」「冲突待确认：」条目可保存在文件里供人工确认，但不得进入正式注入或工具返回。 */

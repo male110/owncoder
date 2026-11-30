@@ -79,7 +79,7 @@ it("生成新骨架章节与四列索引，归一异常标识和分隔符并跳�
       tree: "demo/\n├── apps/      # 前端应用\n└── packages/  # 通用库",
       layers: ["调用流向：apps → packages，禁止反向依赖"],
       style: ["公开类型使用 PascalCase"],
-      config: ["统一使用 UTF-8"],
+      constraints: ["统一使用 UTF-8"],
     },
     children: [
       { directory: "./apps/", id: "Apps!!", responsibility: "前端 | 界面", profile: { name: "demo-apps", overview: ["Web 入口：web/main.ts"], layers: ["依赖方向：web → packages，禁止反向"], style: ["组件使用 PascalCase"] } },
@@ -98,7 +98,7 @@ it("生成新骨架章节与四列索引，归一异常标识和分隔符并跳�
   const source = await readFile(join(root, PROJECT_INFORMATION_FILE), "utf8");
   expect(source.startsWith(title("demo"))).toBe(true);
   expect(source.match(/^## .+$/gmu)).toEqual([
-    "## 概览与依赖方向", "## 技术栈", "## 代码风格 & 命名规范", "## 构建与环境红线", "## 子项目索引",
+    "## 概览与依赖方向", "## 技术栈", "## 代码风格 & 命名规范", "## 工程约束（源码实测）", "## 子项目索引",
   ]);
   expect(source).not.toMatch(/更新日期|仓库定位：|完整目录 & 包说明|分层职责（团队红线）|调用流向：apps → packages/u);
   expect(source).toContain("## 概览与依赖方向\n\n- 演示仓库\n- 依赖方向：apps → packages");
@@ -354,7 +354,7 @@ it.each([false, true])("维护按序补齐概览与技术栈清单，并追加�
   const originalRow = "- 运行环境：Node 22";
   const stack = hasStack ? `\n## 技术栈\n\n${originalRow}\n` : "";
   const apps = indexRow("apps", "apps", "前端");
-  await writeFile(target, `# 自定义项目标题\n\n保留自定义正文。\n${stack}\n## 构建与环境红线\n\n- UTF-8\n\n${index(apps)}\n`);
+  await writeFile(target, `# 自定义项目标题\n\n保留自定义正文。\n${stack}\n## 工程约束（源码实测）\n\n- UTF-8\n\n${index(apps)}\n`);
   await writeFile(join(root, childProjectInformationPath("packages")!), `${title("库")}\n## 概览与依赖方向\n\n- 通用能力\n`);
   const changes = new ProjectInformationChanges(root);
   await addFiles(changes, ["build.config.ts", "packages/build.config.ts"]);
@@ -367,7 +367,7 @@ it.each([false, true])("维护按序补齐概览与技术栈清单，并追加�
   await maintainProjectInformation({ workspaceRoot: root, sessionId: "s", turnId: "t", askUser: async () => "" },
     {} as ModelRef, "更新构建配置：使用 TypeScript 5", changes);
   const source = await readFile(target, "utf8");
-  expect(source.match(/^## .+$/gmu)).toEqual(["## 概览与依赖方向", "## 技术栈", "## 构建与环境红线", "## 子项目索引"]);
+  expect(source.match(/^## .+$/gmu)).toEqual(["## 概览与依赖方向", "## 技术栈", "## 工程约束（源码实测）", "## 子项目索引"]);
   expect(source).toContain("# 自定义项目标题\n\n保留自定义正文。");
   expect(source).toContain("- build.config.ts：构建配置入口");
   expect(source).not.toContain("仓库定位：");
