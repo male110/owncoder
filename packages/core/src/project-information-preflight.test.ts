@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { chatCompletion } from "@owncoder/llm";
+import { chatCompletionStream } from "@owncoder/llm";
 import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
 import * as projectInformation from "./project-information.ts";
 import {
@@ -16,7 +16,7 @@ import {
 import { prepareTurnProjectInformation } from "./harness/loop/project-information-preflight.ts";
 import type { AgentLoopOpts } from "./harness/loop/types.ts";
 
-vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletion: vi.fn() }));
+vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletionStream: vi.fn() }));
 
 const header = "# demo 架构与代码生成约定\n\n仅保留会影响代码生成正确性的架构约束、技术版本与定位信息。\n";
 const overview = "## 概览与依赖方向\n\n- 演示仓库\n";
@@ -115,10 +115,10 @@ it.each([
   { label: "JSON 顶层为数组", content: "```json\n[]\n```" },
 ])("$label 时仍能生成总档，不发格式或生成失败告警", async ({ content }) => {
   await writeFile(join(root, "main.ts"), "export {};\n");
-  vi.mocked(chatCompletion).mockImplementation(async (_model, messages) => ({ choices: [{ message: messages.some(({ role }) => role === "tool")
+  vi.mocked(chatCompletionStream).mockImplementation(async (_model, messages) => ({ choices: [{ message: messages.some(({ role }) => role === "tool")
     ? { role: "assistant", content }
     : { role: "assistant", tool_calls: [{ id: "root", type: "function", function: { name: "list_dir", arguments: '{"path":"."}' } }] },
-  }] } as Awaited<ReturnType<typeof chatCompletion>>));
+  }] } as Awaited<ReturnType<typeof chatCompletionStream>>));
   const { options, events } = opts();
   options.draftProjectInformation = createProjectInformationDraftCoordinator(options);
   expect(await prepareTurnProjectInformation(options, {} as never, true)).toEqual({ status: "drafted", pending: [] });
@@ -136,7 +136,7 @@ it("模型失败不报错，同一路径在五天内不会重新进入生成阶�
   const clock = vi.spyOn(Date, "now").mockReturnValue(failedAt);
   const statePath = join(root, rootState);
   await writeFile(join(root, "main.ts"), "export {};\n");
-  vi.mocked(chatCompletion).mockRejectedValueOnce(new Error("模型暂不可用"));
+  vi.mocked(chatCompletionStream).mockRejectedValueOnce(new Error("模型暂不可用"));
 
   const first = opts();
   first.options.draftProjectInformation = createProjectInformationDraftCoordinator(first.options);
@@ -152,14 +152,14 @@ it("模型失败不报错，同一路径在五天内不会重新进入生成阶�
   expect(next.events).toEqual([]);
   const draftDirectly = createProjectInformationDraftCoordinator(next.options);
   await expect(draftDirectly({ model: {} as never, effectiveInput: "介绍这个项目" })).resolves.toMatchObject({ status: "skipped" });
-  expect(chatCompletion).toHaveBeenCalledTimes(1);
+  expect(chatCompletionStream).toHaveBeenCalledTimes(1);
   expect(JSON.parse(await readFile(statePath, "utf8"))).toEqual({ lastFailedAt: failedAt });
 
   clock.mockReturnValue(failedAt + fiveDays);
-  vi.mocked(chatCompletion).mockImplementation(async (_model, messages) => ({ choices: [{ message: messages.some(({ role }) => role === "tool")
+  vi.mocked(chatCompletionStream).mockImplementation(async (_model, messages) => ({ choices: [{ message: messages.some(({ role }) => role === "tool")
     ? { role: "assistant", content: '{"workspace":{"overview":["演示仓库"]}}' }
     : { role: "assistant", tool_calls: [{ id: "root", type: "function", function: { name: "list_dir", arguments: '{"path":"."}' } }] },
-  }] } as Awaited<ReturnType<typeof chatCompletion>>));
+  }] } as Awaited<ReturnType<typeof chatCompletionStream>>));
   next.options.draftProjectInformation = createProjectInformationDraftCoordinator(next.options);
   await expect(prepareTurnProjectInformation(next.options, {} as never, true)).resolves.toEqual({ status: "drafted", pending: [] });
   expect(next.options.projectInformationSnapshot?.status).toBe("available");
@@ -199,7 +199,7 @@ it("用户取消不记录生成失败", async () => {
   const { options } = opts();
   const controller = new AbortController();
   options.signal = controller.signal;
-  vi.mocked(chatCompletion).mockImplementationOnce(async () => {
+  vi.mocked(chatCompletionStream).mockImplementationOnce(async () => {
     controller.abort();
     throw new Error("本轮取消");
   });

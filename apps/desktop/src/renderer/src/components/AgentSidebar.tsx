@@ -279,22 +279,7 @@ export function AgentSidebar({
                 const open = openRoot === p.root;
                 const isCurrent = workspace?.root === p.root;
                 const projectSessions = isCurrent ? sessions : (sessionsByProject[p.root] ?? []);
-                // 列表模式下其它项目的会话状态图标不可见，在标题行聚合出一个
-                // 状态小圆点（running > needs_confirmation > completed），避免
-                // 后台活动被手风琴隐藏后完全没有提示。详情模式下行内已有图标。
-                const projectActivity = !open
-                  ? projectSessions.reduce<"running" | "needs_confirmation" | "completed" | null>(
-                      (acc, s) => {
-                        const st = getSessionStatus?.(s.id) ?? "idle";
-                        if (st === "running") return "running";
-                        if (acc === "running") return acc;
-                        if (st === "needs_confirmation") return "needs_confirmation";
-                        if (st === "completed") return acc ?? "completed";
-                        return acc;
-                      },
-                      null,
-                    )
-                  : null;
+                const hasRunning = projectSessions.some((s) => getSessionStatus?.(s.id) === "running");
                 const activeIndex = isCurrent && activeSessionId
                   ? projectSessions.findIndex((s) => s.id === activeSessionId)
                   : -1;
@@ -377,6 +362,7 @@ export function AgentSidebar({
                             );
                           })()}
                         </span>
+                        {hasRunning ? <span className="project-running-spinner" title={t("运行中")} aria-hidden="true" /> : null}
                       </button>
                       <div className="project-view-toggle" role="group" aria-label={t("项目视图切换")}>
                         <button
@@ -422,19 +408,6 @@ export function AgentSidebar({
                           </svg>
                         </button>
                       </div>
-                      {projectActivity ? (
-                        <span
-                          className={`project-status-dot ${projectActivity}`}
-                          title={
-                            projectActivity === "running"
-                              ? t("运行中")
-                              : projectActivity === "needs_confirmation"
-                                ? t("需要确认命令（点击查看）")
-                                : t("任务完成（点击清除）")
-                          }
-                          aria-hidden="true"
-                        />
-                      ) : null}
                       <button
                         type="button"
                         className="project-remove"

@@ -798,3 +798,52 @@ describe("LLM 失败重试提示", () => {
     expect(useChatStore.getState().bySession.s2?.llmRetry).toMatchObject({ attempt: 1, reason: "timeout" });
   });
 });
+
+
+describe("applyChatEvent project_information stage_done", () => {
+  beforeEach(() => resetChat());
+
+  const stage = {
+    sessionId: "s1",
+    id: "project-information-t1",
+    nodeType: "project_information",
+    label: "生成项目信息",
+  } as const;
+
+  function seedDraftProcess() {
+    apply({ type: "stage_start", ...stage });
+    apply({ type: "thinking_delta", sessionId: "s1", text: "分析项目结构" });
+    apply({ type: "tool_start", sessionId: "s1", id: "c1", name: "read_file", args: { path: "package.json" } });
+    apply({ type: "tool_end", sessionId: "s1", id: "c1", name: "read_file", ok: true, output: "{}" });
+    expect(useChatStore.getState().liveEvents.length).toBeGreaterThan(0);
+  }
+
+  it("成功终态（ok: true）清空生成过程与进度态", () => {
+    seedDraftProcess();
+
+    apply({ type: "stage_done", ...stage, ok: true });
+
+    const next = useChatStore.getState();
+    expect(next.liveEvents).toEqual([]);
+    expect(next.liveStatus).toBe("");
+    expect(next.currentStage).toBeNull();
+  });
+
+  it("失败/中止终态（无 ok 字段）保留过程供排查", () => {
+    seedDraftProcess();
+
+    apply({ type: "stage_done", ...stage });
+
+    const next = useChatStore.getState();
+    expect(next.liveEvents.map((e) => e.kind)).toEqual(["thinking", "tool"]);
+    expect(next.currentStage).toBeNull();
+  });
+
+  it("其他阶段的成功终态不清空 live 过程", () => {
+    seedDraftProcess();
+
+    apply({ type: "stage_done", sessionId: "s1", id: "react-t1", nodeType: "react", label: "执行", ok: true });
+
+    expect(useChatStore.getState().liveEvents.length).toBeGreaterThan(0);
+  });
+});

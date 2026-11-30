@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chatCompletion } from "@owncoder/llm";
+import { chatCompletionStream } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW, type ModelRef } from "@owncoder/settings";
 import { beginTurn, closeConversationStore, loadTurn } from "./conversation-store.ts";
 import { runAgentLoop, type AgentLoopOpts } from "./harness/loop.ts";
@@ -13,7 +13,7 @@ import { keepAllChanges, keepChange, undoChange, type PlansHost } from "./sessio
 import { executeAgentTurn, INTERRUPT_MARKER_SOURCE, INTERRUPT_MARKER_TEXT, type AgentTurnContext } from "./turn-execution.ts";
 
 vi.mock("./harness/loop.ts", () => ({ runAgentLoop: vi.fn() }));
-vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletion: vi.fn() }));
+vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletionStream: vi.fn() }));
 
 const sid = "abort-session";
 let root: string;
@@ -92,16 +92,16 @@ it("将本轮工作区绑定的惰性资料快照传入代理循环", async () =
 
 it("agent 回合在普通目录下传入的起草器真实落盘 project-information.md，并可被快照读到", async () => {
   await writeFile(join(root, "config.ts"), "export {};\n");
-  vi.mocked(chatCompletion).mockImplementation(async (_model, messages, config) => {
+  vi.mocked(chatCompletionStream).mockImplementation(async (_model, messages, config) => {
     if (config?.purpose === "project_information_draft") {
       const round = messages.filter(({ role }) => role === "assistant").length;
       return {
         choices: [{ message: round === 0
           ? { role: "assistant", content: null, tool_calls: [{ id: "root", type: "function", function: { name: "list_dir", arguments: JSON.stringify({ path: "." }) } }] }
           : { role: "assistant", content: JSON.stringify({ workspace: { overview: ["介绍这个项目"] } }) } }],
-      } as Awaited<ReturnType<typeof chatCompletion>>;
+      } as Awaited<ReturnType<typeof chatCompletionStream>>;
     }
-    return { choices: [{ message: { role: "assistant", content: "已完成。" } }] } as Awaited<ReturnType<typeof chatCompletion>>;
+    return { choices: [{ message: { role: "assistant", content: "已完成。" } }] } as Awaited<ReturnType<typeof chatCompletionStream>>;
   });
   await runTurn(false, async ({ workspaceRoot, draftProjectInformation, loadProjectInformationSnapshot, mode }) => {
     expect(mode).toBe("agent");
@@ -158,9 +158,9 @@ async function runModifiedTurn(review: boolean, checkpointEnabled = true) {
   const factFiles = { "ledger.ts": "export const ledger = [];\n", "account.ts": "export const account = [];\n" };
   // 维护为全自动落盘，askUser 只作守卫，不应被调用。
   const askUser = vi.fn<NonNullable<AgentTurnContext["askUser"]>>(() => new Promise(() => {}));
-  vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
+  vi.mocked(chatCompletionStream).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
     updates: [{ directory: "", locations: ["ledger.ts：离线账本数据入口", "account.ts：账目入口"] }],
-  }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
+  }) } }] } as Awaited<ReturnType<typeof chatCompletionStream>>);
   vi.mocked(runAgentLoop).mockImplementationOnce(async (opts) => {
     for (const path of ["ledger.ts", "account.ts"]) {
       opts.fileSnapshots?.push({ path, existed: false });
@@ -196,24 +196,24 @@ it("自动保留时先交付回合，随后全自动落盘维护，不询问用�
 
 it("人工保留全部后才起草，重复保留不会重复请求；校验通过后自动落盘", async () => {
   const { host, file, askUser } = await runModifiedTurn(true);
-  expect(chatCompletion).not.toHaveBeenCalled();
+  expect(chatCompletionStream).not.toHaveBeenCalled();
   await keepAllChanges(host, sid);
   await keepAllChanges(host, sid);
   await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("account.ts：账目入口"));
-  expect(chatCompletion).toHaveBeenCalledOnce();
+  expect(chatCompletionStream).toHaveBeenCalledOnce();
   expect(askUser).not.toHaveBeenCalled();
 });
 
 it("人工审阅先保留一项、再撤销另一项，只用最终保留的证据", async () => {
   const { host, file, askUser } = await runModifiedTurn(true);
-  vi.mocked(chatCompletion).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
+  vi.mocked(chatCompletionStream).mockResolvedValue({ choices: [{ message: { content: JSON.stringify({
     updates: [{ directory: "", locations: ["ledger.ts：离线账本数据入口"] }],
-  }) } }] } as Awaited<ReturnType<typeof chatCompletion>>);
+  }) } }] } as Awaited<ReturnType<typeof chatCompletionStream>>);
   await keepChange(host, "ledger.ts", sid);
-  expect(chatCompletion).not.toHaveBeenCalled();
+  expect(chatCompletionStream).not.toHaveBeenCalled();
   await undoChange(host, "account.ts", sid);
-  await vi.waitFor(() => expect(chatCompletion).toHaveBeenCalledOnce());
-  const input = vi.mocked(chatCompletion).mock.calls[0]![1][1]?.content;
+  await vi.waitFor(() => expect(chatCompletionStream).toHaveBeenCalledOnce());
+  const input = vi.mocked(chatCompletionStream).mock.calls[0]![1][1]?.content;
   expect(input).toContain("ledger.ts");
   expect(input).not.toContain("account.ts");
   await vi.waitFor(async () => expect(await readFile(file, "utf8")).toContain("ledger.ts：离线账本数据入口"));

@@ -745,6 +745,8 @@ export interface ChatCompletionOpts {
   /** 思考配置。不传则使用模型默认行为 */
   thinking?: ThinkingConfig;
   timeout?: number;
+  /** 失败重试次数上限（不含首次尝试）。不传默认 3；有总时限预算的调用方可调低，避免重试吃光预算。 */
+  maxRetries?: number;
   /** 调用目的标签 (例如 "task_decompose" / "react_loop")，写入日志便于排查 */
   purpose?: string;
   /** 任务ID，用于多工作区场景确保日志写入正确的工作区 */
@@ -858,7 +860,7 @@ export async function chatCompletion(
 
   const startTime = Date.now();
   const seq = ++logSeq;
-  const maxRetries = 3;
+  const maxRetries = opts?.maxRetries ?? 3;
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -1092,7 +1094,7 @@ export async function chatCompletionStream(
   const startTime = Date.now();
   const seq = ++logSeq;
   const streamTimeoutMs = opts?.timeout ?? LLM_TIMEOUT_MS;
-  const maxRetries = 3;
+  const maxRetries = opts?.maxRetries ?? 3;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const cs = combinedSignal(opts?.signal, streamTimeoutMs);

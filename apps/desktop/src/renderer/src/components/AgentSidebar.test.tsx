@@ -258,20 +258,25 @@ describe("项目标题栏拖动", () => {
     expect(onToggleExpand).not.toHaveBeenCalled();
   });
 
-  it("列表模式下折叠项目行聚合显示会话状态点", async () => {
-    const tree = AgentSidebar({
+  it("列表模式下仅为运行中的项目渲染 spinner", async () => {
+    const renderWithStatus = (status: "running" | "completed") => AgentSidebar({
       projects: [{ root: "a", name: "a" }, { root: "b", name: "b" }],
       sessions: [],
       sessionsByProject: { b: [{ id: "s1", title: "s1", projectRoot: "b", updatedAt: "2026-01-01" }] } as never,
       workspace: { root: "a" }, activeSessionId: null, expanded: { a: false },
-      getSessionStatus: (id: string) => (id === "s1" ? "running" : "idle"),
+      getSessionStatus: (id: string) => (id === "s1" ? status : "idle"),
       onNewSession: vi.fn(), onAddProject: vi.fn(), onOpenSettings: vi.fn(),
       onSelectProject: vi.fn(async () => {}), onRemoveProject: vi.fn(async () => {}),
       onMoveProject: vi.fn(async () => {}),
       onSwitchSession: vi.fn(async () => {}), onDeleteSession: vi.fn(),
     });
-    const dots = find(tree, "project-status-dot");
-    expect(dots).toHaveLength(1);
-    expect(dots[0].props.className).toContain("running");
+
+    const runningTree = renderWithStatus("running");
+    expect(find(runningTree, "project-running-spinner")).toHaveLength(1);
+    expect(find(runningTree, "project-status-dot")).toHaveLength(0);
+
+    const completedTree = renderWithStatus("completed");
+    expect(find(completedTree, "project-running-spinner")).toHaveLength(0);
+    expect(find(completedTree, "project-status-dot")).toHaveLength(0);
   });
 });

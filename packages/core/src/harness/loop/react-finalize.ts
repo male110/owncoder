@@ -15,6 +15,7 @@ import {
 } from "../../task-run.ts";
 import { taskProgress, type TaskItem } from "../../plans.ts";
 import type { ReactDecisionSummary } from "./types.ts";
+import { aggregateTaskReports } from "./task-report-aggregate.ts";
 import type {
   FinalizeSuccessInput,
   FinalizeTerminalInput,
@@ -140,7 +141,11 @@ export function finalizeTerminal(
 export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActReturn> {
   await persistTaskUpdate(ctx, null);
   const { done, total } = taskProgress(ctx.tasks);
-  const lastAssistant = ctx.taskReports.at(-1)?.report ?? "";
+  // 多任务：追加一次无历史、关闭思考的 LLM 聚合调用生成最终报告；
+  // 单任务保持原行为（直接取该任务的报告）。
+  const lastAssistant = ctx.taskReports.length > 1
+    ? await aggregateTaskReports(ctx)
+    : ctx.taskReports.at(-1)?.report ?? "";
   writeEventLog({
     category: "react_loop",
     message: `ReAct loop 退出: 无可执行任务 (${done}/${total})`,

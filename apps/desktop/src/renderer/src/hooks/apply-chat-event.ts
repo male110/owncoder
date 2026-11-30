@@ -205,6 +205,13 @@ export function applyChatEvent(
     if (ev.nodeType === "task_decompose" && ev.ok === false) notifyDecomposeFailure(chat, sid);
     chat.setLiveStatus("", sid);
     chat.patchLiveState(() => ({ currentStage: null }), sid);
+    // 项目信息生成成功（ok === true）：清掉起草期间的思考/工具过程卡片，
+    // 界面不再显示生成过程。成功收尾时 core 不会把起草工具写入已提交历史，
+    // 因此清空 live 流后过程不会在历史区重现。失败/中止（无 ok 字段）保留
+    // 过程供排查。preflight 是本轮首个阶段，此前只有 decompose 卡片需要保留。
+    if (ev.nodeType === "project_information" && ev.ok === true) {
+      chat.setLiveEvents(sealLiveEventsAfterTurn, sid);
+    }
     // 子智能体阶段结束：终态由节点成败（stage_done.ok）决定并附带文字报告；
     // 单个工具失败不作为组失败依据（LLM 下一步会自行修正重试）。
     if (ev.nodeType === "subagent") {

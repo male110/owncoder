@@ -159,7 +159,7 @@ function sameFile(a: Stats, b: Stats): boolean {
     && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-async function resolveDraftEvidencePath(root: DraftPath, workspaceRoot: string, key: string, signal?: AbortSignal) {
+async function resolveDraftEvidencePath(root: DraftPath, workspaceRoot: string, key: string, signal?: AbortSignal, realpathCache?: Map<string, { resolved: string; info: Stats }>) {
   signal?.throwIfAborted();
   const rootNow = await lstat(root.target);
   signal?.throwIfAborted();
@@ -175,11 +175,20 @@ async function resolveDraftEvidencePath(root: DraftPath, workspaceRoot: string, 
   if (isAbsolute(rel) || rel.split(/[/\\]/u).includes("..")) throw new EvidenceError(`路径超出工作区：${key}`);
   const parts = rel ? rel.split(/[/\\]/u) : [];
   for (const [index, part] of parts.entries()) {
-    target = await realpath(join(target, part));
+    // 会话内缓存逐级 realpath 结果（键为绝对输入路径）；命中时先核对该路径段身份未变，
+    // 目录被替换为链接等身份变化会使缓存失效并重新 realpath，逃逸校验与身份 stat 仍每次执行，安全边界不放宽。
+    const input = join(target, part);
+    const cached = realpathCache?.get(input);
+    let resolved: string | undefined;
+    if (cached && sameIdentity(cached.info, await lstat(input))) resolved = cached.resolved;
+    if (resolved === undefined) {
+      resolved = await realpath(input);
+      realpathCache?.set(input, { resolved, info: await lstat(input) });
+    }
+    target = resolved;
     const actualRel = relative(root.target, target);
     if (isAbsolute(actualRel) || actualRel.split(/[/\\]/u).includes("..")) throw new EvidenceError(`路径超出工作区（链接目标）：${key}`);
     info = await stat(target);
-    signal?.throwIfAborted();
     signal?.throwIfAborted();
     if (index < parts.length - 1) {
       if (!info.isDirectory()) throw new EvidenceError("父路径不是目录");
@@ -201,6 +210,8 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   let root: DraftPath | undefined;
   // 键为成功列出的目录路径（根为 .），值为其身份与已回送的直接子项证据。
   const listed = new Map<string, DraftDirectoryEvidence>();
+  // 键为逐级解析的绝对输入路径，值为其 realpath 结果与该路径段 lstat 身份；命中须身份未变，不替代逃逸与身份校验。
+  const realpathCache = new Map<string, { resolved: string; info: Stats }>();
 
   async function ensureRoot(): Promise<DraftPath> {
     if (root) return root;
@@ -211,7 +222,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   }
 
   async function locate(currentRoot: DraftPath, key: string) {
-    return resolveDraftEvidencePath(currentRoot, workspaceRoot, key, signal);
+    return resolveDraftEvidencePath(currentRoot, workspaceRoot, key, signal, realpathCache);
   }
 
   async function listDirectory(key: string) {
@@ -301,25 +312,27 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
     return formatWithLines(slice.join("\n"), offset);
   }
 
+  /** grep 保守跳过阈值：超过 2MB 的文件不做全文搜索（read_file 仍可完整读取）。 */
+  const GREP_MAX_FILE_BYTES = 2 * 1024 * 1024;
+  const GREP_READ_CONCURRENCY = 8;
+
   async function grep(key: string, pattern: string, limit: number, ignoreCase: boolean): Promise<string> {
     const currentRoot = await ensureRoot();
     const expression = new RegExp(pattern, ignoreCase ? "iu" : "u");
-    const matches: string[] = [];
+    // 按遍历顺序收集文件键与跳过标注，读取并发执行但命中仍按原顺序回填，输出与串行版一致。
+    const fileKeys: string[] = [];
+    const skipped: string[] = [];
 
-    async function searchFile(fileKey: string) {
-      const text = await readFile(fileKey, 1, undefined);
-      for (const line of text.split("\n")) {
-        const match = /^\s*(\d+)\|(.*)$/u.exec(line);
-        if (!match || !expression.test(match[2]!)) continue;
-        matches.push(`${fileKey}:${match[1]}:${match[2]}`);
-        if (limit > 0 && matches.length >= limit) return true;
-      }
-      return false;
-    }
-
-    async function searchDirectory(directoryKey: string): Promise<boolean> {
+    async function collect(directoryKey: string): Promise<void> {
       const directory = await locate(currentRoot, directoryKey);
-      if (!directory.info.isDirectory()) return searchFile(directoryKey);
+      if (!directory.info.isDirectory()) {
+        if (directory.info.size > GREP_MAX_FILE_BYTES) {
+          skipped.push(`${directoryKey}（超过 ${GREP_MAX_FILE_BYTES} 字节，grep 已跳过；可用 read_file 读取）`);
+          return;
+        }
+        fileKeys.push(directoryKey);
+        return;
+      }
       const dir = await opendir(directory.target);
       try {
         while (true) {
@@ -328,8 +341,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
           signal?.throwIfAborted();
           if (!entry) break;
           if (!visibleComponent(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
-          const childKey = normalizeRel(currentRoot.target, join(directory.target, entry.name));
-          if (await searchDirectory(childKey)) break;
+          await collect(normalizeRel(currentRoot.target, join(directory.target, entry.name)));
         }
       } finally {
         await dir.close();
@@ -338,14 +350,120 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
       if (!sameDirectory(directory.info, after.info) || !sameAncestors(directory.ancestors, after.ancestors)) {
         throw new EvidenceError("搜索目录期间路径或内容已变化");
       }
-      return limit > 0 && matches.length >= limit;
     }
 
-    await searchDirectory(key);
-    return matches.join("\n") || "No matches";
+    await collect(key);
+    // 键为文件在遍历序中的下标，值为该文件的命中或跳过标注；组装时按序截断到 limit，与串行版输出一致。
+    const perFile = new Map<number, { found?: string[]; skip?: string }>();
+    let cursor = 0;
+    let collected = 0;
+    const reached = () => limit > 0 && collected >= limit;
+    async function worker(): Promise<void> {
+      while (!reached()) {
+        signal?.throwIfAborted();
+        const index = cursor++;
+        if (index >= fileKeys.length) return;
+        const fileKey = fileKeys[index]!;
+        let text: string;
+        try {
+          text = await readFile(fileKey, 1, undefined);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          // 非 UTF-8（二进制）文件无法按文本搜索：显式标注跳过，避免被误读为无命中。
+          if (error instanceof TypeError) {
+            perFile.set(index, { skip: `${fileKey}（非 UTF-8 文本，grep 已跳过）` });
+            continue;
+          }
+          throw error;
+        }
+        if (text.includes("\u0000")) {
+          perFile.set(index, { skip: `${fileKey}（含 NUL 字节，疑似二进制，grep 已跳过）` });
+          continue;
+        }
+        const found: string[] = [];
+        for (const line of text.split("\n")) {
+          const match = /^\s*(\d+)\|(.*)$/u.exec(line);
+          if (!match || !expression.test(match[2]!)) continue;
+          found.push(`${fileKey}:${match[1]}:${match[2]}`);
+          if (limit > 0 && found.length >= limit) break;
+        }
+        perFile.set(index, { found });
+        collected += found.length;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(GREP_READ_CONCURRENCY, fileKeys.length) }, () => worker()));
+    const matches: string[] = [];
+    for (let index = 0; index < fileKeys.length; index++) {
+      const entry = perFile.get(index);
+      if (!entry) break;
+      if (entry.skip) { skipped.push(entry.skip); continue; }
+      const found = entry.found ?? [];
+      const remaining = limit > 0 ? limit - matches.length : found.length;
+      matches.push(...found.slice(0, remaining));
+      if (limit > 0 && matches.length >= limit) break;
+    }
+    const output = matches.join("\n") || "No matches";
+    return skipped.length ? `${output}\n[已跳过的文件]\n${skipped.join("\n")}` : output;
   }
 
-  async function execute(name: string, rawArguments: string): Promise<DraftResult> {
+  /** 预加载目录树时跳过的产物/状态目录（仅影响展示与递归，不影响 list_dir 工具本身的完整 listing）。 */
+  const PRELOAD_IGNORED_DIRECTORY = /^(?:node_modules|dist|out|build|coverage|\.git|\.owncoder)$/iu;
+  const PRELOAD_MAX_DEPTH = 7;
+  const PRELOAD_MAX_ENTRIES = 200;
+  // 键为预加载时已完整注入（未省略条目、未被排除）的目录路径（根为 .），值为其注入时的完整 listing 快照；
+  // list_dir 命中即复用快照不再读盘。被排除、深度到顶未展开、条目被省略的目录不记入，仍走真实 listing。
+  const injectedListings = new Map<string, Awaited<ReturnType<typeof listDirectory>>>();
+
+  /**
+   * 起草前确定性预生成目录树：复用 listDirectory 的真实 listing 与安全校验，
+   * 成功列出的目录同样记入证据（rootListed 门禁随之满足）。深度/条目超限处显式标注，供模型补查。
+   * 根目录列出失败时返回 undefined，回退为模型自行探索。
+   */
+  async function preloadDirectoryTree(): Promise<string | undefined> {
+    const lines: string[] = ["."];
+    const record = (key: string, result: Awaited<ReturnType<typeof listDirectory>>) => {
+      listed.set(key, { directory: key, identity: result.identity, facts: result.shown.map(({ label }) => label), hasProject: result.hasProject });
+    };
+    const render = async (key: string, result: Awaited<ReturnType<typeof listDirectory>>, prefix: string, depth: number): Promise<void> => {
+      const entries = result.shown.filter((entry) => entry.kind !== "directory" || !PRELOAD_IGNORED_DIRECTORY.test(entry.label.replace(/\/+$/u, "")));
+      const shown = entries.slice(0, PRELOAD_MAX_ENTRIES);
+      const omitted = entries.length - shown.length;
+      // 仅缓存自身 listing 完整（无条目省略）的目录；其子目录是否被排除/超深不影响本层 listing 的完整性。
+      if (omitted === 0) injectedListings.set(key, result);
+      for (const [index, entry] of shown.entries()) {
+        signal?.throwIfAborted();
+        const last = index === shown.length - 1 && omitted === 0;
+        lines.push(`${prefix}${last ? "└──" : "├──"} ${entry.label}`);
+        if (entry.kind !== "directory") continue;
+        const childPrefix = prefix + (last ? "    " : "│   ");
+        if (depth + 1 >= PRELOAD_MAX_DEPTH) {
+          lines.push(`${childPrefix}└── …（达到深度上限未展开，可用 list_dir 补查）`);
+          continue;
+        }
+        try {
+          const child = await listDirectory(entry.key);
+          record(entry.key, child);
+          await render(entry.key, child, childPrefix, depth + 1);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          lines.push(`${childPrefix}└── …（列出失败，可用 list_dir 补查）`);
+        }
+      }
+      if (omitted > 0) lines.push(`${prefix}└── …（其余 ${omitted} 条已省略，可用 list_dir 补查）`);
+    };
+    try {
+      const rootListing = await listDirectory(".");
+      record(".", rootListing);
+      await render(".", rootListing, "", 0);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return undefined;
+    }
+    return lines.join("\n");
+  }
+
+  /** deferEvidence 供轮内并发执行使用：list_dir 证据不立即提交，由调用方按原调用顺序回放 commit。 */
+  async function execute(name: string, rawArguments: string, deferEvidence = false): Promise<DraftResult & { commit?: () => void }> {
     signal?.throwIfAborted();
     let receivedKeys = "(参数尚未解析)";
     const emit = (text: string, ok: boolean): DraftResult => {
@@ -394,9 +512,21 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
         }
         return emit(await grep(key, pattern, limit, rawIgnoreCase ?? true), true);
       }
-      const result = await listDirectory(key);
+      // 已完整注入的目录直接复用预加载快照，不再读盘；locate 的逃逸/符号链接/身份安全校验仍每次照常执行。
+      const cached = injectedListings.get(key);
+      let result: Awaited<ReturnType<typeof listDirectory>>;
+      if (cached) {
+        const currentRoot = await ensureRoot();
+        const checked = await locate(currentRoot, key);
+        if (!checked.info.isDirectory()) throw new EvidenceError(`目标不是普通目录：${key}`);
+        result = cached;
+      } else {
+        result = await listDirectory(key);
+      }
       const message = emit(result.output, true);
-      listed.set(key, { directory: key, identity: result.identity, facts: result.shown.map(({ label }) => label), hasProject: result.hasProject });
+      const commit = () => listed.set(key, { directory: key, identity: result.identity, facts: result.shown.map(({ label }) => label), hasProject: result.hasProject });
+      if (deferEvidence) return { ...message, commit };
+      commit();
       return message;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -408,6 +538,7 @@ export function createDraftExplorationSession({ workspaceRoot, signal, scrub }: 
   return {
     tools,
     execute,
+    preloadDirectoryTree,
     get rootListed() { return listed.has("."); },
     get exhausted() { return false; },
     getEvidence() {

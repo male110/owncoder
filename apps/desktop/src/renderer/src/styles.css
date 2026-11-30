@@ -703,6 +703,17 @@ body,
   margin-left: 2px;
 }
 
+.project-running-spinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  flex-shrink: 0;
+  pointer-events: none;
+  animation: toolSpin 0.8s linear infinite;
+}
+
 .project-view-toggle {
   position: absolute;
   top: 50%;
@@ -778,36 +789,6 @@ body,
 .project-remove:hover {
   background: var(--danger-bg);
   color: var(--danger-text);
-}
-
-/* 手风琴列表模式：折叠项目行上的聚合状态点。定位在悬停时视图切换按钮
-   所在的右侧槽位，悬停时由按钮覆盖，不产生布局跳动。 */
-.project-status-dot {
-  position: absolute;
-  top: 50%;
-  right: 30px;
-  transform: translateY(-50%);
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  pointer-events: none;
-}
-
-.project-status-dot.running {
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid var(--accent);
-  border-top-color: transparent;
-  background: transparent;
-  animation: toolSpin 0.7s linear infinite;
-}
-
-.project-status-dot.completed {
-  background: var(--success);
-}
-
-.project-status-dot.needs_confirmation {
-  background: var(--error);
 }
 
 .file-tree-wrap {
