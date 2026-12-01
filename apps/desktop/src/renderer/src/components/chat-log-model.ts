@@ -255,11 +255,19 @@ export function buildChatItems(blocks: LogBlock[]): ChatItem[] {
     const b = blocks[i]!;
     if (b.kind === "process") {
       const firstId = b.items[0]?.id;
-      items.push({ kind: "block", block: b, key: firstId ? `process-${firstId}` : `process-${i}` });
+      // key 不能依赖下标：加载更早消息会在列表头部插入行，下标全部左移，
+      // 虚拟列表会把已有行当成新行重新渲染。优先用工具 id，其次所属轮 turnId。
+      const ownerTurnId = b.items.find((item) => item.turnId)?.turnId;
+      items.push({
+        kind: "block",
+        block: b,
+        key: firstId ? `process-${firstId}` : ownerTurnId ? `process-${ownerTurnId}` : `process-${i}`,
+      });
       continue;
     }
     if (b.kind !== "user" && b.kind !== "assistant" && b.kind !== "decompose") continue;
-    const key = b.turn.id ?? `b-${b.kind}-${i}-${b.turn.content.slice(0, 24)}`;
+    // 同理，无 id 的行退回 turnId（durable 轮 id）而不是下标，保证 prepend 后 key 稳定。
+    const key = b.turn.id ?? (b.turn.turnId ? `${b.kind}-${b.turn.turnId}` : `b-${b.kind}-${b.turn.content.slice(0, 24)}`);
     items.push({ kind: "block", block: b, key });
   }
   return items;

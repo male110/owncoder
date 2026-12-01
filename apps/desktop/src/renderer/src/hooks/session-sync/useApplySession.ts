@@ -181,9 +181,10 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         if (!canApplyPage()) return;
         const runtime = useChatStore.getState().bySession[sid];
         if (page.turns.length || !runtime?.history.length) {
-          applyHistory(page.turns, sid);
-          ctx.chat.setHistoryPageState(
-            { historyBeforeSeq: page.beforeSeq, historyHasMore: page.hasMore, historyLoading: false },
+          ctx.chat.replaceHistoryPage(
+            page.turns,
+            page.beforeSeq,
+            page.hasMore,
             sid,
           );
         }

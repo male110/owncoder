@@ -279,25 +279,16 @@ export function useChatActions(deps: {
     void window.owncoder.getChatHistoryPage(sid, undefined, 10).then((page) => {
       const rt = useChatStore.getState().bySession[sid];
       // User may have already scrolled up and loaded older pages; never move
-      // the cursor forward or clear hasMore in that case. If the UI still only
-      // has about one page, a new turn may have crossed the page boundary and
-      // should reveal "加载更早消息". If older turns are already prepended,
-      // keep the existing hasMore flag (already-loaded-all stays hidden).
+      // the cursor forward or clear hasMore in that case.
       if (rt?.historyBeforeSeq != null && page.beforeSeq != null && rt.historyBeforeSeq < page.beforeSeq) {
-        const uiHasOlderPages = (rt.history?.length ?? 0) > page.turns.length + 2;
-        if (!rt.historyHasMore && page.hasMore && !uiHasOlderPages) {
+        if (!rt.historyHasMore && page.hasMore) {
           useChatStore.getState().setHistoryPageState({ historyHasMore: true }, sid);
         }
         return;
       }
-      useChatStore.getState().setHistoryPageState(
-        {
-          historyBeforeSeq: rt?.historyBeforeSeq ?? page.beforeSeq,
-          historyHasMore: Boolean(rt?.historyHasMore) || page.hasMore,
-          historyLoading: false,
-        },
-        sid,
-      );
+      // 首页与界面历史同源：用页面替换尾部 runtime 历史，游标随之对齐，
+      // 不再出现「history 是 runtime 尾部、游标却是另一页边界」的错配。
+      useChatStore.getState().replaceHistoryPage(page.turns, page.beforeSeq, page.hasMore, sid);
     }).catch((error) => {
       console.warn("[applyChatResult] 刷新历史分页状态失败", error);
     });
