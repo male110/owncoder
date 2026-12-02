@@ -10,6 +10,8 @@ export interface GuardedReplayEventStat {
   consecutiveSteps: number;
   toolName?: string;
   recordId?: string;
+  /** 本次回放跳过的模型请求的正文规模估算（token）；旧事件可能缺失。 */
+  skippedRequestTokens?: number;
   createdAt: string;
 }
 
@@ -65,7 +67,8 @@ export interface SessionEventStats {
   invalidPayloadCount: number;
 }
 
-// Estimated tokens for one model request avoided by a guarded replay; this is not recorded usage or billing data.
+// Fallback estimate for one avoided model request when the event carries no
+// skippedRequestTokens (legacy events); not recorded usage or billing data.
 const ESTIMATED_SAVED_TOKENS_PER_GUARDED_REPLAY = 512;
 
 type EventRow = {
@@ -84,6 +87,8 @@ type MutableStats = {
   toolStartCount: number;
   toolEndCount: number;
   guardedReplay: GuardedReplayStats;
+  /** 各 executed 事件按请求正文估算的节省 token 之和（缺字段的旧事件按 512/次回退）。 */
+  estimatedSavedTokens: number;
   eventTypeCounts: Record<string, number>;
   invalidPayloadCount: number;
 };
@@ -99,6 +104,7 @@ function emptyMutable(): MutableStats {
     toolStartCount: 0,
     toolEndCount: 0,
     guardedReplay: emptyReplay(),
+    estimatedSavedTokens: 0,
     eventTypeCounts: {},
     invalidPayloadCount: 0,
   };
@@ -141,6 +147,12 @@ function recordEvent(stats: MutableStats, event: EventRow): void {
   stats.guardedReplay.total += 1;
   stats.guardedReplay[item.outcome] += 1;
   stats.guardedReplay.byReason[item.reason] = (stats.guardedReplay.byReason[item.reason] ?? 0) + 1;
+  const skippedRequestTokens = typeof item.skippedRequestTokens === "number" && Number.isFinite(item.skippedRequestTokens) && item.skippedRequestTokens >= 0
+    ? Math.floor(item.skippedRequestTokens)
+    : undefined;
+  if (item.outcome === "executed") {
+    stats.estimatedSavedTokens += skippedRequestTokens ?? ESTIMATED_SAVED_TOKENS_PER_GUARDED_REPLAY;
+  }
   stats.guardedReplay.items.push({
     iteration: item.iteration,
     outcome: item.outcome,
@@ -148,6 +160,7 @@ function recordEvent(stats: MutableStats, event: EventRow): void {
     consecutiveSteps: item.consecutiveSteps,
     toolName: typeof item.toolName === "string" ? item.toolName : undefined,
     recordId: typeof item.recordId === "string" ? item.recordId : undefined,
+    skippedRequestTokens,
     createdAt: event.created_at,
   });
 }
@@ -169,7 +182,7 @@ function turnStats(sessionId: string, turn: TurnRow | undefined, events: EventRo
       hitCount,
       savedTokens: null,
       basis: "unavailable",
-      estimatedSavedTokens: hitCount * ESTIMATED_SAVED_TOKENS_PER_GUARDED_REPLAY,
+      estimatedSavedTokens: stats.estimatedSavedTokens,
       estimatedBasis: "estimate",
     },
     eventTypeCounts: stats.eventTypeCounts,

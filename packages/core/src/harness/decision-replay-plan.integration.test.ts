@@ -198,6 +198,34 @@ describe("CHISEL_PLAN 供给侧集成", () => {
     expect(executeTool).toHaveBeenCalledTimes(3);
     expect(chatCompletionStream).toHaveBeenCalledTimes(1);
   });
+
+  it("声明轮同批多个合法调用：按声明前首个调用锚定 root，下一轮命中回放（hit≥1）", async () => {
+    // 真实宿主最常见形态：模型声明 CHISEL_PLAN 后同批发起多个并行 read_file。
+    // 此前该形态整声明作废（invalid_bank），后续轮全部 no_matching_record。
+    const multiNative = {
+      usage: undefined,
+      choices: [{
+        message: {
+          role: "assistant",
+          content: `计划如下。\n<CHISEL_PLAN>${PLAN_BODY}</CHISEL_PLAN>`,
+          tool_calls: [
+            { id: "call_root", type: "function", function: { name: "read_file", arguments: JSON.stringify({ file_path: "src/root.ts" }) } },
+            { id: "call_sibling", type: "function", function: { name: "read_file", arguments: JSON.stringify({ file_path: "src/sibling.ts" }) } },
+          ],
+        },
+        finish_reason: "tool_calls",
+      }],
+    } as Awaited<ReturnType<typeof chatCompletionStream>>;
+    const { events } = await runLoop("", {}, 3, { firstResponse: multiNative, sessionId: "s-multi-native" });
+    const executed = executedEvents(events);
+    expect(executed.length).toBeGreaterThanOrEqual(1);
+    expect(executed[0]!.recordId).toMatch(/^chisel_[0-9a-f]{24}_A$/);
+    expect(executed[1]!.recordId).toMatch(/^chisel_[0-9a-f]{24}_B$/);
+    expect(events.some((ev) => ev.type === "guarded_replay" && ev.outcome === "fallback" && ev.reason === "invalid_bank")).toBe(false);
+    // root+同批调用 2 次慢执行 + A/B 两次回放 = 4 次工具执行，仅 1 次模型请求。
+    expect(executeTool).toHaveBeenCalledTimes(4);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("reasoning 双通道与 objective 联合字节门接线（controller.mjs:L323-326 / L513-519）", () => {

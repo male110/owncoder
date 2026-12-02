@@ -222,6 +222,12 @@ export function parseChiselPlan(
   maxCandidates: number = PLAN_MAX_CANDIDATES,
   reasoning: string = "",
   rootCallId?: string,
+  /**
+   * 多调用批次的 root 锚定提示：协议要求声明写在 root 调用之前，批次首个
+   * 幸存调用即声明所绑定的 root。仅在 rootCallId 未给出且批次多于一个调用
+   * 时生效；锚定不到仍 fail-closed，绝不猜测。
+   */
+  firstCallId?: string,
 ): ChiselPlan | null {
   const bodies = extractPlanBodies(withoutFencedBlocks(text));
   if (!bodies.length && reasoning) {
@@ -239,7 +245,11 @@ export function parseChiselPlan(
   // fail-closed 拒绝整个声明，绝不猜测。
   const root = rootCallId !== undefined
     ? toolCalls.find((call) => call.id === rootCallId)
-    : toolCalls.length === 1 ? toolCalls[0] : undefined;
+    : toolCalls.length === 1
+      ? toolCalls[0]
+      : firstCallId !== undefined
+        ? toolCalls.find((call) => call.id === firstCallId)
+        : undefined;
   if (!root || typeof root.id !== "string" || !root.id) {
     throw new PlanContractError("An action bank requires exactly one native root call");
   }

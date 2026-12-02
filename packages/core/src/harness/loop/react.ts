@@ -73,6 +73,7 @@ import {
   type GuardedReplayReceipt,
 } from "../decision-replay.ts";
 import { createGuardedReplayBank } from "../decision-replay-bank.ts";
+import { estimateTokens } from "../observability.ts";
 import { assertPublicBytesWithinBudget, buildGuardedReplayEvidence, hasPlanDeclaration, isForgedChiselDispatch, parseChiselPlan, planRecordsAtPosition, type ChiselPlan } from "../decision-replay-plan.ts";
 import {
   appendGuardedReplayJournal,
@@ -391,6 +392,13 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       // 滞后一拍（事件 payload 字段不变，向后兼容；结算时机对齐上游
       // tools/result 证书结算，index.js:L360-L418）。
       const issuedCounters = recordGuardedReplayStatus(replaySession, "substitution-issued", guardedReplayDecision.reason);
+      // 被跳过请求的正文规模估算：按回放时点的消息转录 + 工具定义估算 token
+      // （estimateTokens：CJK≈1/字，拉丁≈0.25/字符）。不含 currentTask/迭代
+      // 提示等少量注入，属估算而非 provider 实测；随 executed 事件持久化，
+      // 供 conversation-stats 按请求正文累加节省量（替代固定 512/次）。
+      const skippedRequestTokens = estimateTokens(
+        ctx.messages.map((m) => String(m.content ?? "")).join("\n") + JSON.stringify(ctx.toolsFinal),
+      );
       // 回放命中注记（上游 "HarnessMM replay: frozen candidate ... matched its
       // receipt guard" 文案）：随本次工具调用写入消息历史，使对话流可见。
       const replayNote = `HarnessMM replay: frozen candidate ${guardedReplayDecision.record.id} matched its receipt guard; ${replayCall.name} runs without a new model decision.`;
@@ -452,6 +460,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         consecutiveSteps: guardedReplaySteps,
         recordId: guardedReplayDecision.record.id,
         toolName: replayCall.name,
+        skippedRequestTokens,
         counters: replayCounters,
         evidence: buildGuardedReplayEvidence({
           recordId: guardedReplayDecision.record.id,
@@ -600,8 +609,11 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         const planCalls = calls.map((c, idx) => ({
           id: c.id || `call_${stageId}_${i}_${idx}`, name: c.name, arguments: c.arguments,
         }));
+        // 多调用批次：协议要求声明写在其 root 调用之前，批次首个幸存调用即
+        // 声明绑定的 root（firstCallId 锚定）；锚定不到仍 fail-closed 拒绝。
         const declared = parseChiselPlan(content, planCalls, known, undefined, llmOutcome.reasoning,
-          planCalls.length === 1 ? planCalls[0]!.id : undefined);
+          planCalls.length === 1 ? planCalls[0]!.id : undefined,
+          planCalls.length > 1 ? planCalls[0]!.id : undefined);
         if (declared) {
           // objective+candidates 联合字节门（controller.mjs:L513-L519）：超限
           // 整 plan 作废（PlanContractError→invalid_bank），绝不截断。

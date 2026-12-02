@@ -128,7 +128,7 @@ function SubagentGroupCardImpl({ group }: { group: SubagentGroup }) {
         <span className="subagent-card-title">{group.agentType}</span>
         <HeadPrompt text={group.task} />
         <span className={`subagent-card-status ${group.status}`}>
-          {statusText} · {group.tools.length}
+          {statusText}
         </span>
         <span className="activity-chev">{open ? "▾" : "▸"}</span>
       </div>

@@ -2,7 +2,7 @@ import { useEffect, useState, memo } from "react";
 import type { ChatTurnDto, TurnEventStatsDto } from "../../../../preload/index";
 import { Markdown } from "../Markdown";
 import { useI18n } from "../../i18n";
-import { stripToolCallBlocks } from "./tool-call-display";
+import { stripChiselPlanBlocks, stripToolCallBlocks } from "./tool-call-display";
 
 /** 旧会话正文末尾可能残留 plan_saved 标记，渲染前剥离（不再展示任何计划 UI）。 */
 const LEGACY_PLAN_MARKER = /\n*<!--plan_saved:[\s\S]*?-->\s*$/;
@@ -43,7 +43,7 @@ function AssistantBubbleImpl({
     return () => { cancelled = true; };
   }, [sessionId, turn.eventStats, turn.turnId]);
 
-  const displayContent = stripToolCallBlocks(turn.content).replace(LEGACY_PLAN_MARKER, "").trimEnd();
+  const displayContent = stripChiselPlanBlocks(stripToolCallBlocks(turn.content)).replace(LEGACY_PLAN_MARKER, "").trimEnd();
   const primaryFallbackReason = Object.entries(stats?.guardedReplay.byReason ?? {})
     .sort(([, left], [, right]) => right - left)[0]?.[0];
   const replaySavings = stats?.guardedReplaySavings;
@@ -56,8 +56,10 @@ function AssistantBubbleImpl({
   const replaySavingsDetail = replaySavings?.basis === "derived_from_recorded_usage" && replaySavings.savedTokens !== null
     ? "节省量按本轮已记录的模型用量推算，非实测账单。"
     : replaySavings?.estimatedBasis === "estimate"
-      ? "估算 = 命中数 × 单次估算 token，非实测账单。"
+      ? "估算 = 各次被跳过请求的正文规模（消息转录 + 工具定义）折算 token 之和；无记录的旧事件按 512 token/次回退，非实测账单。"
       : "节省 token 未记录。";
+  // pnpm dev（开发模式）保留完整统计展示；生产构建只展示精简摘要行。
+  const showFullStats = import.meta.env.DEV;
 
   // 压缩相关信息
   const isCompressed = turn.isCompressed === true;
@@ -112,11 +114,13 @@ function AssistantBubbleImpl({
       {stats ? (
         <div className="turn-stats">
           <button type="button" className="turn-stats-summary" onClick={() => setExpandedStats((value) => !value)} aria-expanded={expandedStats}>
-            {stats.guardedReplay.total > 0
-              ? `回放 命中${replayHitCount}次 / 回退${stats.guardedReplay.fallback}${primaryFallbackReason ? `（主要原因：${primaryFallbackReason}）` : ""} · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`
-              : `命中 ${replayHitCount} 次 · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`}
+            {showFullStats
+              ? (stats.guardedReplay.total > 0
+                ? `回放 命中${replayHitCount}次 / 回退${stats.guardedReplay.fallback}${primaryFallbackReason ? `（主要原因：${primaryFallbackReason}）` : ""} · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`
+                : `命中 ${replayHitCount} 次 · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`)
+              : `HarnessMM缓存命中${replayHitCount}次 · ${replaySavingsSummary} · 迭代${stats.iterationCount} · 工具${stats.toolCalls} · 事件${stats.eventCount}`}
           </button>
-          <span className="turn-stats-unrecorded">Token/成本：未记录</span>
+          {showFullStats ? <span className="turn-stats-unrecorded">Token/成本：未记录</span> : null}
           {expandedStats ? (
             <div className="turn-stats-detail">
               <span>事件：{stats.eventCount}</span>

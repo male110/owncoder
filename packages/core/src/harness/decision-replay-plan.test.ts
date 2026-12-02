@@ -66,6 +66,19 @@ describe("parseChiselPlan：合法声明", () => {
     expect(parseChiselPlan(text, [ROOT], KNOWN)!.candidates).toHaveLength(1);
   });
 
+  it("多调用批次按 firstCallId 锚定声明前紧邻的首个调用为 root", () => {
+    const second = { ...ROOT, id: "call_second", arguments: { file_path: "src/other.ts" } };
+    const plan = parseChiselPlan(planText([node()]), [ROOT, second], KNOWN, undefined, "", undefined, ROOT.id)!;
+    expect(plan.root).toEqual(ROOT);
+    expect(plan.candidates).toHaveLength(1);
+  });
+
+  it("firstCallId 锚定不到任何调用时仍 fail-closed，绝不猜测", () => {
+    const second = { ...ROOT, id: "call_second" };
+    expect(() => parseChiselPlan(planText([node()]), [ROOT, second], KNOWN, undefined, "", undefined, "call_missing"))
+      .toThrow(PlanContractError);
+  });
+
   it("接受 return_code 别名与全部五类守卫字段", () => {
     const text = planText([node({
       tool: "bash",
@@ -81,7 +94,7 @@ describe("parseChiselPlan：契约违规 fail-closed", () => {
   const invalid: Array<[string, string, typeof ROOT[]]> = [
     ["两份不同声明", planText([node()]) + planText([node({ candidate_id: "B" })]), [ROOT]],
     ["缺少 root 调用", planText([node()]), []],
-    ["多个 root 调用", planText([node()]), [ROOT, { ...ROOT, id: "second" }]],
+    ["多个 root 调用且无锚定提示", planText([node()]), [ROOT, { ...ROOT, id: "second" }]],
     ["root 工具不在目录", planText([node()]), [{ ...ROOT, name: "unknown_tool" }]],
     ["顶层多余键", `<CHISEL_PLAN>${JSON.stringify({ candidates: [node()], extra: 1 })}</CHISEL_PLAN>`, [ROOT]],
     ["空候选数组", planText([]), [ROOT]],

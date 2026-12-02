@@ -26,7 +26,7 @@ async function createStore(): Promise<{ root: string; sessionId: string }> {
   db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?)").run("turn-2", 2, "2026-01-01T00:02:00.000Z", null);
   const add = db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)");
   add.run(1, "turn-1", 1, "tool_start", "{}", "2026-01-01T00:00:01.000Z");
-  add.run(2, "turn-1", 2, "guarded_replay", JSON.stringify({ iteration: 2, outcome: "executed", reason: "guard_matched", consecutiveSteps: 1, toolName: "read_file", recordId: "r1" }), "2026-01-01T00:00:02.000Z");
+  add.run(2, "turn-1", 2, "guarded_replay", JSON.stringify({ iteration: 2, outcome: "executed", reason: "guard_matched", consecutiveSteps: 1, toolName: "read_file", recordId: "r1", skippedRequestTokens: 1200 }), "2026-01-01T00:00:02.000Z");
   add.run(3, "turn-1", 3, "tool_end", "{}", "2026-01-01T00:00:03.000Z");
   add.run(4, "turn-2", 4, "guarded_replay", JSON.stringify({ iteration: 4, outcome: "fallback", reason: "not_configured", consecutiveSteps: 0 }), "2026-01-01T00:02:01.000Z");
   add.run(5, "turn-2", 5, "guarded_replay", "not-json", "2026-01-01T00:02:02.000Z");
@@ -45,10 +45,23 @@ describe("会话事件统计", () => {
       hitCount: 1,
       savedTokens: null,
       basis: "unavailable",
-      estimatedSavedTokens: 512,
+      estimatedSavedTokens: 1200,
       estimatedBasis: "estimate",
     });
-    expect(result.guardedReplay.items[0]).toMatchObject({ iteration: 2, toolName: "read_file", recordId: "r1" });
+    expect(result.guardedReplay.items[0]).toMatchObject({ iteration: 2, toolName: "read_file", recordId: "r1", skippedRequestTokens: 1200 });
+  });
+
+  it("节省估算按各次请求正文累加；缺字段的旧事件按 512/次回退", async () => {
+    const { root, sessionId } = await createStore();
+    const db = new Database(join(root, ".owncoder", "sessions", `${sessionId}.conversation.sqlite`));
+    const add = db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)");
+    add.run(6, "turn-1", 4, "guarded_replay", JSON.stringify({ iteration: 4, outcome: "executed", reason: "guard_matched", consecutiveSteps: 2, skippedRequestTokens: 300 }), "2026-01-01T00:00:04.000Z");
+    add.run(7, "turn-1", 5, "guarded_replay", JSON.stringify({ iteration: 5, outcome: "executed", reason: "guard_matched", consecutiveSteps: 3 }), "2026-01-01T00:00:05.000Z");
+    add.run(8, "turn-1", 6, "guarded_replay", JSON.stringify({ iteration: 6, outcome: "executed", reason: "guard_matched", consecutiveSteps: 4, skippedRequestTokens: -5 }), "2026-01-01T00:00:06.000Z");
+    db.close();
+    const result = getTurnEventStats(root, sessionId, "turn-1");
+    expect(result.guardedReplaySavings).toMatchObject({ hitCount: 4, estimatedSavedTokens: 1200 + 300 + 512 + 512, estimatedBasis: "estimate" });
+    expect(result.guardedReplay.items.map((item) => item.skippedRequestTokens)).toEqual([1200, 300, undefined, undefined]);
   });
 
   it("按 session 汇总回合、原因和无效 payload", async () => {

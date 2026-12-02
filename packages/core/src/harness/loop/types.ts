@@ -111,6 +111,11 @@ type TurnEventFields =
       counters?: import("../decision-replay-store.ts").GuardedReplayStatusCounters;
       /** Short factual replay annotation; never private model reasoning. */
       note?: string;
+      /**
+       * 本次回放跳过的模型请求的正文规模估算（token）：按当时消息转录 +
+       * 工具定义估算，非 provider 实测；仅 executed 事件携带，供节省统计累加。
+       */
+      skippedRequestTokens?: number;
       /** 证书证据摘要（上游 makeCertificate 等价字段；可选，向后兼容）。 */
       evidence?: import("../decision-replay-plan.ts").GuardedReplayEvidence;
     }
