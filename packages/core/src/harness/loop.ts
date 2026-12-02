@@ -856,8 +856,14 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   // 验证门禁拒绝成功时，只在 LLM 正文区提示失败文件，不再弹顶部错误条。
   if (state.blocked && !state.successRejected) {
     const blockedMessage = state.blockedReason ?? "Exploration is blocked; additional user guidance is required.";
+    // 用户已取消：blocked 原因（如取消与 LLM HTTP 413 竞态到达）视为正常
+    // 终止，不弹顶部错误条。
     // 自动修复达上限 / 导出移除类警告只进正文，不弹顶部错误条。
-    if (!blockedMessage.includes("自动修复达到上限") && !blockedMessage.includes("移除了导出")) {
+    if (
+      !opts.signal?.aborted &&
+      !blockedMessage.includes("自动修复达到上限") &&
+      !blockedMessage.includes("移除了导出")
+    ) {
       opts.onEvent?.({
         type: "warning",
         message: blockedMessage,

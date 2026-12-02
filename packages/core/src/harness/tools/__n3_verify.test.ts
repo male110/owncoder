@@ -109,7 +109,7 @@ test("n3-verify: readdirSync 无 withFileTypes 选项（返回字符串数组）
   const ctx = ctxFor(root);
   const code = `
     const fs = require('fs');
-    const names = fs.readdirSync('.');
+    const names = fs.readdirSync(${JSON.stringify(root)});
     console.log('names=' + names.sort().join(','));
   `;
   const result = await toolRunScript(ctx, code);
@@ -119,18 +119,18 @@ test("n3-verify: readdirSync 无 withFileTypes 选项（返回字符串数组）
   assert.match(result.output, /names=a\.txt,src/);
 });
 
-test("n3-verify: 写操作仍被拒绝（fs.writeFileSync 不改写）", async () => {
+test("n3-verify: fs 可直接加载（require('fs') 返回真实模块）", async () => {
   const root = join(tmpdir(), "owncoder-n3-verify-write-" + Date.now().toString(36));
   await mkdir(root, { recursive: true });
   const ctx = ctxFor(root);
   const code = `
     const fs = require('fs');
-    fs.writeFileSync('b.txt', 'data');
+    fs.writeFileSync(${JSON.stringify(join(root, "b.txt"))}, 'data');
+    console.log('written=' + fs.readFileSync(${JSON.stringify(join(root, "b.txt"))}, 'utf8'));
   `;
   const result = await toolRunScript(ctx, code);
   console.log("=== RESULT ok:", result.ok);
   console.log("=== OUTPUT (first 400):", result.output.slice(0, 400));
-  assert.equal(result.ok, false, result.output);
-  // 写操作不被改写，require('fs') 的 Proxy 直接抛禁止加载错误。
-  assert.match(result.output, /禁止直接加载 fs/);
+  assert.equal(result.ok, true, result.output);
+  assert.match(result.output, /written=data/);
 });

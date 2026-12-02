@@ -651,7 +651,29 @@ function httpError(ref: ModelRef, status: number, text: string, apiKey?: string 
   }
   // 完整保留响应体：网关 400/422 的 InvalidParameter 错误 JSON 通常只有
   // 几百字节，截断会把关键的非法参数名切掉，导致无法定位根因。
+  if (status === 413) {
+    return new Error(
+      `LLM HTTP 413: 请求体超过服务端上限（16MB）。会话历史累积过长，` +
+        `请压缩历史（/compact）或开启新会话后重试。原始响应：${text}`,
+    );
+  }
   return new Error(`LLM HTTP ${status}: ${text}`);
+}
+
+/** 常见网关请求体上限为 16MB（16777216 字节）。发送前预检并预留余量，
+ * 避免把超过上限的整包上传后才收到 HTTP 413。 */
+const MAX_REQUEST_BODY_BYTES = 15 * 1024 * 1024;
+
+/** 请求体大小预检：超限时在发起 fetch 前直接抛错（含 HTTP 413 字样，
+ * 使上层重试逻辑按不可重试状态处理，不再无谓重发同一超大请求体）。 */
+function assertRequestBodySize(payload: string): void {
+  const bytes = new TextEncoder().encode(payload).length;
+  if (bytes > MAX_REQUEST_BODY_BYTES) {
+    throw new Error(
+      `LLM HTTP 413（发送前预检）: 请求体 ${(bytes / (1024 * 1024)).toFixed(1)}MB ` +
+        `超过服务端 16MB 上限。会话历史累积过长，请压缩历史（/compact）或开启新会话后重试。`,
+    );
+  }
 }
 
 /**
@@ -863,6 +885,11 @@ export async function chatCompletion(
   const maxRetries = opts?.maxRetries ?? 3;
   let lastError: Error | null = null;
 
+  // 请求体在各次重试间不变：超限是确定性失败，发送前一次性预检，
+  // 不进入退避重试（避免同一超大请求体被无谓重发）。
+  const payload = JSON.stringify(body);
+  assertRequestBodySize(payload);
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const cs = combinedSignal(opts?.signal, opts?.timeout ?? LLM_NONSTREAM_TIMEOUT_MS);
     try {
@@ -871,7 +898,7 @@ export async function chatCompletion(
         const res = await fetch(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, false),
-          body: JSON.stringify(body),
+          body: payload,
           signal: cs.signal,
         });
         cs.signal.throwIfAborted();
@@ -1096,6 +1123,11 @@ export async function chatCompletionStream(
   const streamTimeoutMs = opts?.timeout ?? LLM_TIMEOUT_MS;
   const maxRetries = opts?.maxRetries ?? 3;
 
+  // 请求体在各次重试间不变：超限是确定性失败，发送前一次性预检，
+  // 不进入退避重试（避免同一超大请求体被无谓重发）。
+  const payload = JSON.stringify(body);
+  assertRequestBodySize(payload);
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const cs = combinedSignal(opts?.signal, streamTimeoutMs);
     try {
@@ -1106,7 +1138,7 @@ export async function chatCompletionStream(
         res = await fetch(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, true),
-          body: JSON.stringify(body),
+          body: payload,
           signal: cs.signal,
         });
         cs.signal.throwIfAborted();

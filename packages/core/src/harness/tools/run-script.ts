@@ -12,7 +12,6 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import * as vm from "node:vm";
 import { wrapChildProcessModule } from "./child-process-shim.ts";
-import { rewriteFsReads } from "./run-script-fs.ts";
 import { scanUnterminatedString } from "../parser.ts";
 import type { ParsedToolCall } from "../parser.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
@@ -48,6 +47,31 @@ const READ_DIR_TOOL_FN = "__readDirTool";
 const READ_DIR_NAMES_TOOL_FN = "__readDirNamesTool";
 
 const PYTHONISH = /(?:^\s*(?:import|from)\s+[\w.]+\s*,\s*\w|^\s*def\s+\w+\s*\(|^\s*print\s*\(|^\s*\w+\s*\(\s*['"].*['"]\s*\)\s*$)/m;
+
+/** 屏蔽字符串字面量与注释（保留换行与列对齐），用于安全定位语法 token。 */
+function maskLiterals(code: string): string {
+  return code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (text) => text.replace(/[^\n]/g, " "));
+}
+
+/**
+ * 把表达式位置的动态 import(...) 改写为沙箱助手 __dynamicImport(...)：
+ * vm 的 importModuleDynamically 回调需要 --experimental-vm-modules 标志
+ * 才能触发，宿主进程默认不带该标志；改写调用点后在宿主上下文执行真实
+ * import()，语义一致（返回模块命名空间对象，可 await）。字符串与注释内
+ * 的文本不受影响；静态 import 语句（无括号）不匹配，仍由 vm 报语法错。
+ */
+function rewriteDynamicImports(code: string): string {
+  const masked = maskLiterals(code);
+  let out = "";
+  let last = 0;
+  for (const m of masked.matchAll(/(?<![\w$.])import\s*\(/g)) {
+    const start = m.index!;
+    out += code.slice(last, start) + "__dynamicImport";
+    last = start + "import".length;
+  }
+  return out + code.slice(last);
+}
 
 export interface RunScriptOptions {
   /** 墙钟超时（ms），调用方可用 timeout_ms 参数覆盖，上限 MAX_TIMEOUT_MS。 */
@@ -196,14 +220,12 @@ export async function toolRunScript(
   const pendingFileOperations = new Set<Promise<ToolResult>>();
 
   // require 锚定工作区：三方包从用户项目 node_modules 解析；Node 内建
-  // （含 node:fs 等）同样可导入——实现层不做限制（标准 Node 解析语义）。
-  // 工具描述只向模型宣传"可 require 内建模块做计算"，读文件等一律引导走
-  // tools.call。
+  // （含 node:fs 等）同样可导入——实现层不做硬性限制（标准 Node 解析
+  // 语义），读文件等只在工具描述里引导优先走 tools.call。
   const workspaceRequire = createRequire(join(ctx.workspaceRoot, "package.json"));
-  // 唯一例外：child_process 做文本输出编码修正包装（Windows 下 cmd.exe
+  // 唯一保留的包装：child_process 的输出解码经修正（Windows 下 cmd.exe
   // 的 GBK 报错直接有损解码成乱码且不可逆），并对搜索/列目录类命令施加
-  // 工作区范围围栏（与 bash 工具同一规则，堵死脚本内 spawn 绕过），
-  // 详见 child-process-shim.ts。
+  // 工作区范围围栏（与 bash 工具同一规则），详见 child-process-shim.ts。
   const sandboxChildProcess = wrapChildProcessModule(
     workspaceRequire("node:child_process") as Record<string, unknown>,
     { workspaceRoot: ctx.workspaceRoot },
@@ -277,38 +299,21 @@ export async function toolRunScript(
     },
     /**
      * 导入模块：透传锚定工作区根的 Node require（自带 resolve/cache/main，
-     * require.resolve 标准可用）。工具描述只向模型宣传"可 require 内建
-     * 模块做计算辅助"——读文件一律引导走 tools.call（read_file），文件名
-     * 定位/内容搜索引导走 tools.call（glob/grep）。唯一包装：child_process
-     * 的输出解码经修正（Windows GBK 报错不再变成乱码），其余模块原样透传。
+     * require.resolve 标准可用）。实现层不做硬性限制——fs 等内建模块原样
+     * 透传，工具描述引导优先走 tools.call（read_file/write_file 等）。
+     * 唯一包装：child_process 的输出解码经修正（Windows GBK 报错不再
+     * 变成乱码），其余模块原样透传。
      */
     require: (spec: unknown): unknown => {
       if (typeof spec !== "string") throw new Error("require 只接受模块名");
       const normalized = spec.replace(/^node:/, "");
-      if (normalized === "child_process" || normalized === "fs" || normalized === "fs/promises") {
-        // Legacy direct tool callers do not provide an effective tool set; keep
-        // compatibility there while role-scoped loops remain fail-closed.
-        if (normalized === "fs" || normalized === "fs/promises") {
-          return new Proxy(Object.create(null) as Record<string, unknown>, {
-            get: (_target, key) => {
-              if (key === "then" || key === "readFileSync" || key === "readdirSync") return undefined;
-              throw new Error(`run_script 禁止直接加载 ${spec}；请通过 tools.call 使用受控工具`);
-            },
-          });
-        }
-        if (!ctx.availableTools || ctx.availableTools.has("bash")) return sandboxChildProcess;
-        throw new Error(`run_script 禁止直接加载 ${spec}；请通过 tools.call 使用受控工具`);
-      }
-      const builtin = new Set(["path", "url", "util", "os", "crypto", "querystring"]);
-      if (spec.startsWith("node:") && !builtin.has(normalized)) {
-        throw new Error(`run_script 禁止加载内建模块 ${spec}`);
-      }
+      if (normalized === "child_process") return sandboxChildProcess;
       return workspaceRequire(spec);
     },
     /**
-     * fs.readFileSync 兼容助手（由预检改写注入，脚本不应直接手写）：
-     * 同步读的签名、异步走 read_file 工具，剥掉 "[lines …]" 头与 "N|"
-     * 前缀，还原纯文本。失败抛错，语义对齐 readFileSync 的 ENOENT 行为。
+     * fs.readFileSync 兼容助手（便捷函数，脚本可直接调用）：异步走
+     * read_file 工具，剥掉 "[lines …]" 头与 "N|" 前缀，还原纯文本。
+     * 失败抛错，语义对齐 readFileSync 的 ENOENT 行为。
      */
     [READ_FILE_TOOL_FN]: async (p: unknown): Promise<string> => {
       const r = await callTool("read_file", { file_path: String(p) }, true);
@@ -324,7 +329,7 @@ export async function toolRunScript(
         .join("\n");
     },
     /**
-     * fs.readdirSync(dir, {withFileTypes:true}) 兼容助手（由预检改写注入）：
+     * fs.readdirSync(dir, {withFileTypes:true}) 兼容助手（便捷函数）：
      * 走 tools.call("list_dir")，把每行 "rel/path" 或 "rel/dir/" 合成
      * Dirent 形状对象（name/isDirectory/isFile），还原 withFileTypes 语义。
      * list_dir 失败（目录不存在等）时抛错，对齐 readdirSync 的抛错行为。
@@ -361,6 +366,22 @@ export async function toolRunScript(
         .filter((line) => line.length > 0)
         .map((line) => line.slice(0, line.endsWith("/") ? -1 : undefined).split("/").pop() ?? line);
     },
+    /**
+     * 动态 import 助手：在宿主上下文执行真实 import()（vm 的
+     * importModuleDynamically 需要 --experimental-vm-modules 标志，宿主
+     * 默认不带）。child_process 返回编码修正包装版，其余模块原样加载。
+     */
+    __dynamicImport: (specifier: string): Promise<unknown> => {
+      const normalized = typeof specifier === "string" ? specifier.replace(/^node:/, "") : "";
+      if (normalized === "child_process") {
+        return import("node:child_process").then((m) => ({
+          ...m,
+          default: sandboxChildProcess,
+          ...sandboxChildProcess,
+        }));
+      }
+      return import(specifier);
+    },
     tools: {
       /**
        * 调用一个内置工具。返回 { ok, output }；工具失败不抛错，
@@ -389,18 +410,16 @@ export async function toolRunScript(
   };
 
   // vm 上下文只含注入的 API + 标准内建（Object/JSON/Promise/Math…）：
-  // console/tools/require/__readFileTool + sleep；没有 process/fs/fetch。
+  // console/tools/require/__readFileTool + sleep；没有 process/fs/fetch
+  // 全局（但可 require("node:fs")/require("node:process") 取用）。
   // require 透传锚定工作区根的 Node require（child_process 除外——输出
   // 解码经编码修正包装）；动态 import() 经 vm.Script 的
   // importModuleDynamically 转发到默认 loader（静态 import 语句仍不
-  // 支持——脚本按 classic script 编译）。fs 兼容助手由预检改写注入，
-  // 脚本不应直接手写。
+  // 支持——脚本按 classic script 编译）。fs 兼容助手是便捷函数，
+  // 脚本也可直接手写调用。
   const context = vm.createContext(Object.create(null));
   for (const [key, value] of Object.entries(sandbox)) context[key] = value;
 
-  // 预检门：直接文件访问在编译前处理。可安全改写的（readFileSync）自动
-  // 改成 read_file 工具调用——内容相同，但经过权限校验、脱敏与只读门禁；
-  // 不能改写的（write/readdir 等）拒绝并给出替代写法。
   // 完整性预检门：code 在到达 vm.Script 之前先做轻量级语法扫描。
   // 根因：run_script 的 code 参数在"模型输出 → harness 传输/解析"环节被
   // 截断（输出 token 上限）或引号错乱（未转义的引号/反斜杠），V8 随后只
@@ -421,8 +440,11 @@ export async function toolRunScript(
   }
 
   // 顶层 await 与 return 都可用：代码整体包在一个 async IIFE 里。
-  const effectiveCode = rewriteFsReads(code);
-  const wrapped = `"use strict";\n(async () => {\n${effectiveCode}\n})()`;
+  // fs 兼容助手（__readFileTool 等）仍注入沙箱作为便捷函数，但脚本
+  // 直接 require("fs") 也可用——不再强制改写 fs 调用。动态 import(...)
+  // 调用点改写为 __dynamicImport（vm 的 importModuleDynamically 需要
+  // --experimental-vm-modules 标志，宿主默认不带）。
+  const wrapped = `"use strict";\n(async () => {\n${rewriteDynamicImports(code)}\n})()`;
 
   let script: vm.Script;
   try {
@@ -434,13 +456,12 @@ export async function toolRunScript(
       filename: "run-script.js",
       importModuleDynamically: async (specifier: string) => {
         const normalized = specifier.replace(/^node:/, "");
-        if (normalized === "child_process" || normalized === "fs" || normalized === "fs/promises") {
-          if (!ctx.availableTools && normalized === "child_process") return import(specifier);
-          throw new Error(`run_script 禁止动态加载 ${specifier}；请通过 tools.call 使用受控工具`);
-        }
-        const builtin = new Set(["path", "url", "util", "os", "crypto", "querystring"]);
-        if (specifier.startsWith("node:") && !builtin.has(normalized)) {
-          throw new Error(`run_script 禁止动态加载内建模块 ${specifier}`);
+        if (normalized === "child_process") {
+          return import("node:child_process").then((m) => ({
+            ...m,
+            default: sandboxChildProcess,
+            ...sandboxChildProcess,
+          }));
         }
         return import(specifier);
       },
@@ -452,7 +473,7 @@ export async function toolRunScript(
       return fail(
         `脚本语法错误：${msg}\n看起来是 Python——run_script 只执行 JavaScript。` +
           '环境探测改用 tools.call("bash", { command: "python --version" })，HTTP 改用 tools.call("web_fetch", { url })；' +
-          "脚本内只能 require Node 内建模块做计算，需要的数据一律用 tools.call 取。",
+          "脚本内可 require Node 内建模块（含 fs）做计算，需要的数据也可用 tools.call 取。",
       );
     }
     return fail(`脚本语法错误：${msg}`);
@@ -497,8 +518,8 @@ export async function toolRunScript(
   } catch (e) {
     const elapsed = Date.now() - startedAt;
     const collected = applyOutputPolicy(consoleChunks.join("\n"), intent);
-    // run_script 只允许受控 require：模型常误用 process/fs，错误旁补一句可执行的替代写法，
-    // 让它下一轮自己纠正，而不是再次撞同一个 ReferenceError。
+    // run_script 沙箱没有 process/Buffer 等全局：模型常误用，错误旁补一句
+    // 可执行的替代写法，让它下一轮自己纠正，而不是再次撞同一个 ReferenceError。
     // 注意 vm 是独立 realm：脚本内抛的 e 用 instanceof Error 判断会失败，只能在提取文本后做匹配。
     const errMsg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
     const missingHint = /(?:process|Buffer|__dirname|__filename|global) is not defined/.test(errMsg)

@@ -171,4 +171,54 @@ describe("single Spec task execution", () => {
     expect(opts.onTaskUpdate).not.toHaveBeenCalled();
     expect(model).not.toHaveBeenCalled();
   });
+
+  // 取消与 LLM HTTP 413 竞态：LLM 失败先到（blocked 置位），用户取消随后落地。
+  // 此时 blocked 视为正常终止，不得再发 warning 事件（顶部错误条来源）。
+  it("用户取消后到达的 LLM 失败（413 竞态）不弹顶部 warning", async () => {
+    const ac = new AbortController();
+    const react = vi.spyOn(reactLoop, "runReActLoop").mockImplementation(async () => {
+      const result = {
+        lastAssistant: "",
+        aborted: true,
+        blocked: true,
+        blockedReason: 'LLM 调用失败：LLM HTTP 413: {"error":{"message":"Exceeded limit on max bytes to request body : 16777216"}}',
+        correctionCount: 0,
+      };
+      ac.abort();
+      return result;
+    });
+    try {
+      const onEvent = vi.fn();
+      const opts = options({ signal: ac.signal, onEvent });
+      await runAgentLoop(opts);
+      const warnings = onEvent.mock.calls
+        .map(([ev]) => ev)
+        .filter((ev) => ev.type === "warning" && String(ev.message).includes("LLM HTTP 413"));
+      expect(warnings).toEqual([]);
+    } finally {
+      react.mockRestore();
+    }
+  });
+
+  // 对照：用户未取消时，同样的 LLM 失败必须正常上报（不得吞错）。
+  it("未取消时 LLM 失败仍正常发出 warning 事件", async () => {
+    const react = vi.spyOn(reactLoop, "runReActLoop").mockResolvedValue({
+      lastAssistant: "",
+      aborted: true,
+      blocked: true,
+      blockedReason: 'LLM 调用失败：LLM HTTP 413: {"error":{"message":"Exceeded limit on max bytes to request body : 16777216"}}',
+      correctionCount: 0,
+    });
+    try {
+      const onEvent = vi.fn();
+      const opts = options({ onEvent });
+      await runAgentLoop(opts);
+      const warnings = onEvent.mock.calls
+        .map(([ev]) => ev)
+        .filter((ev) => ev.type === "warning" && String(ev.message).includes("LLM HTTP 413"));
+      expect(warnings).toHaveLength(1);
+    } finally {
+      react.mockRestore();
+    }
+  });
 });
