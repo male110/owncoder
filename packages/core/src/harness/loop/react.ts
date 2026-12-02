@@ -68,11 +68,17 @@ import { executeIterationTools, recordSkippedCall } from "./react-tool-exec.ts";
 import { forcedFinalReport, forcedFinalReportWithStatus } from "./react-forced-report.ts";
 import { appendGeneratedFileLinks, formatGeneratedFileLinks } from "./generated-files.ts";
 import {
-  selectGuardedReplay,
+  selectGuardedReplayWithSelector,
   type GuardedReplayDecision,
   type GuardedReplayReceipt,
 } from "../decision-replay.ts";
 import { createGuardedReplayBank } from "../decision-replay-bank.ts";
+import { assertPublicBytesWithinBudget, buildGuardedReplayEvidence, hasPlanDeclaration, isForgedChiselDispatch, parseChiselPlan, planRecordsAtPosition, type ChiselPlan } from "../decision-replay-plan.ts";
+import {
+  appendGuardedReplayJournal,
+  loadGuardedReplaySession,
+  recordGuardedReplayStatus,
+} from "../decision-replay-store.ts";
 import type { ParsedToolCall } from "../parser.ts";
 
 // ── ReAct Loop (Enhanced Tool-Calling Stage) ───────────────
@@ -279,14 +285,31 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   // task-driven 模式下，每个子任务独立享有 maxIter 次迭代预算，
   // 因此全局循环上限 = maxIter × 子任务数量。
   const totalIterBound = ctx.taskDriven ? maxIter * Math.max(ctx.tasks.length, 1) : maxIter;
+  // 会话级生存期（projectTurn 等价物，index.js:L465,L483-L516）：首次触达时
+  // 从收据 journal（重启恢复）+ 会话转录重建 bank/计划/前驱回执，跨请求、跨
+  // runReActLoop 存活；之后复用 store 内的活状态。Explore 子代理循环不参与。
+  const replayWorkspaceRoot = opts.workspaceRoot ?? toolCtx.workspaceRoot;
+  const knownToolNames = new Set(toolsFinal.map((t) => t.function.name));
+  const replaySession = opts.guardedReplay !== undefined && opts.exploreLoop !== true
+    ? await loadGuardedReplaySession(replayWorkspaceRoot, opts.sessionId, history, knownToolNames)
+    : null;
+  const explicitReplayRecordIds = new Set((opts.guardedReplay ?? []).map((record) => record.id));
   const guardedReplayBank = opts.guardedReplay !== undefined
-    ? createGuardedReplayBank(opts.guardedReplay)
+    ? createGuardedReplayBank([...opts.guardedReplay, ...(replaySession?.learnedRecords ?? [])])
     : undefined;
+  // 学习保持运行内语义（只观察本次 loop 的相邻慢调用）；跨请求恢复的是回放
+  // 回执与已登记记录，不用上一请求的尾回执做跨请求学习，避免 A↔B 乒乓转移。
   let learningPredecessor: GuardedReplayReceipt | null = null;
-  let guardedReplayReceipt: GuardedReplayReceipt | null = null;
+  let guardedReplayReceipt: GuardedReplayReceipt | null = replaySession?.lastReceipt ?? null;
   let guardedReplaySteps = 0;
-  const completedGuardedReplayRecordIds = new Set<string>();
+  const completedGuardedReplayRecordIds = replaySession?.completedRecordIds ?? new Set<string>();
   let guardedReplaySlowModelUsage: import("../observability.ts").NormalizedUsage | undefined;
+  // CHISEL_PLAN 供给侧：模型在慢轮预声明的动作库（DAG），root 回执到达后按
+  // predecessor_id 位置推进，不要求参数重复（controller.mjs:L489-L499）。
+  let chiselPlan: ChiselPlan | null = replaySession?.plan ?? null;
+  let chiselPosition = replaySession?.position ?? "root";
+  const completedChiselLabels = replaySession?.completedLabels ?? new Set<string>();
+  let pendingPlanInvalid = replaySession?.planInvalid ?? false;
   for (let i = 0; i < totalIterBound; i++) {
     // ═══════════════════════════════════════════════════════════════════════════
     // New Termination Check (在迭代开始时检查)
@@ -329,21 +352,31 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       timestamp: Date.now(),
     });
 
-    const replayRecords = learningPredecessor || guardedReplaySteps > 0
+    const replayRecords = learningPredecessor || guardedReplaySteps > 0 || replaySession
       ? guardedReplayBank?.records
       : opts.guardedReplay;
     const previousSlowReceipt = learningPredecessor;
     learningPredecessor = null;
+    // DAG 路径优先：计划候选的守卫已对当前前驱回执逐字段判定（fail-closed），
+    // 与既有「前驱参数 digest 相等」路径并存。
+    const planRecords = chiselPlan && guardedReplayReceipt
+      ? planRecordsAtPosition(chiselPlan, chiselPosition, guardedReplayReceipt, completedChiselLabels)
+      : [];
     const guardedReplayDecision: GuardedReplayDecision | { kind: "fallback"; reason: "not_configured" } = opts.guardedReplay !== undefined
-      ? selectGuardedReplay({
-        records: replayRecords ?? [],
-        receipt: guardedReplayReceipt,
-        consecutiveSteps: guardedReplaySteps,
-        aborted: Boolean(opts.signal?.aborted ?? toolCtx.signal?.aborted),
-        completedRecordIds: completedGuardedReplayRecordIds,
-        slowModelUsage: guardedReplaySlowModelUsage,
-      })
+      ? pendingPlanInvalid
+        ? { kind: "fallback" as const, reason: "invalid_bank" as const }
+        : await selectGuardedReplayWithSelector({
+          records: replayRecords ?? [],
+          planRecords,
+          receipt: guardedReplayReceipt,
+          consecutiveSteps: guardedReplaySteps,
+          aborted: Boolean(opts.signal?.aborted ?? toolCtx.signal?.aborted),
+          completedRecordIds: completedGuardedReplayRecordIds,
+          slowModelUsage: guardedReplaySlowModelUsage,
+          selector: opts.guardedReplaySelector,
+        })
       : { kind: "fallback" as const, reason: "not_configured" };
+    pendingPlanInvalid = false;
 
     if (guardedReplayDecision.kind === "execute") {
       const replayCall: ParsedToolCall = {
@@ -353,15 +386,14 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         rawArguments: JSON.stringify(guardedReplayDecision.record.nextArguments),
       };
       guardedReplaySteps++;
-      ctx.opts.onEvent?.({
-        type: "guarded_replay",
-        iteration: i,
-        outcome: "executed",
-        reason: guardedReplayDecision.reason,
-        consecutiveSteps: guardedReplaySteps,
-        recordId: guardedReplayDecision.record.id,
-        toolName: replayCall.name,
-      });
+      // substitution-issued 于派发前入账；公共回放事件延后至原生结果之后发
+      // 一次，使 counters 快照包含 substitution（certified）自增——修正快照
+      // 滞后一拍（事件 payload 字段不变，向后兼容；结算时机对齐上游
+      // tools/result 证书结算，index.js:L360-L418）。
+      const issuedCounters = recordGuardedReplayStatus(replaySession, "substitution-issued", guardedReplayDecision.reason);
+      // 回放命中注记（上游 "HarnessMM replay: frozen candidate ... matched its
+      // receipt guard" 文案）：随本次工具调用写入消息历史，使对话流可见。
+      const replayNote = `HarnessMM replay: frozen candidate ${guardedReplayDecision.record.id} matched its receipt guard; ${replayCall.name} runs without a new model decision.`;
       recordDecision(ctx, {
         iteration: i,
         goal: ctx.currentTask?.executionGuidance ?? ctx.currentStep?.description ?? opts.userMessage.slice(0, 200),
@@ -371,7 +403,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         timestamp: Date.now(),
       });
       // 回放不发起模型请求；上一轮用量只用于回放准入，不重复记账。
-      const toolOutcome = await executeIterationTools(ctx, i, [replayCall], "", "tool_calls", {
+      // content 传 replayNote：注记随本次工具调用写入 messages/history
+      // （executeIterationTools :438-448），使对话流可见回放命中。
+      const toolOutcome = await executeIterationTools(ctx, i, [replayCall], replayNote, "tool_calls", {
         promptTokens: 0,
         completionTokens: 0,
         totalTokens: 0,
@@ -392,28 +426,99 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       if (toolOutcome.executedToolResults.length > 0) {
         updateStateAfterTools(ctx.loopState, toolOutcome.executedToolResults);
       }
+      let replayCounters = issuedCounters;
       if (guardedReplayReceipt?.result.ok) {
+        // certification 于原生结果后入账（上游 tools/result 证书结算，
+        // index.js:L360-L418）；公共回放事件延后到此处之后发，携带含 certified
+        // 的 counters 快照，修正此前快照滞后一拍（payload 字段不变）。
+        replayCounters = recordGuardedReplayStatus(replaySession, "substitution", guardedReplayDecision.reason);
         completedGuardedReplayRecordIds.add(guardedReplayDecision.record.id);
+        // 计划候选执行成功后顺 DAG 推进位置（controller.mjs:L499 position=candidate_id）。
+        const committed = chiselPlan?.candidates.find(
+          (node) => `chisel_${chiselPlan!.sha256.slice(0, 24)}_${node.candidate_id}` === guardedReplayDecision.record.id,
+        );
+        if (committed) {
+          chiselPosition = committed.candidate_id;
+          completedChiselLabels.add(committed.candidate_id);
+        }
+      }
+      // 公共回放事件（每次派发一次）：等价上游 "HarnessMM replay: frozen
+      // candidate ... matched its receipt guard" 注记 + 证书证据摘要。
+      ctx.opts.onEvent?.({
+        type: "guarded_replay",
+        iteration: i,
+        outcome: "executed",
+        reason: guardedReplayDecision.reason,
+        consecutiveSteps: guardedReplaySteps,
+        recordId: guardedReplayDecision.record.id,
+        toolName: replayCall.name,
+        counters: replayCounters,
+        evidence: buildGuardedReplayEvidence({
+          recordId: guardedReplayDecision.record.id,
+          plan: chiselPlan,
+          receipt: guardedReplayReceipt,
+          usage: guardedReplaySlowModelUsage,
+        }),
+        note: replayNote,
+      });
+      if (replaySession && guardedReplayReceipt) {
+        replaySession.lastReceipt = guardedReplayReceipt;
+        replaySession.receiptsByCallId.set(replayCall.id, guardedReplayReceipt);
+        replaySession.plan = chiselPlan;
+        replaySession.position = chiselPosition;
+        // 收据落盘（index.js:L237-L254）：写盘失败吞掉，绝不中断模型轮。
+        await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+          kind: "receipt", sessionId: opts.sessionId, callId: replayCall.id,
+          tool: guardedReplayReceipt.tool, arguments: guardedReplayReceipt.arguments,
+          result: guardedReplayReceipt.result, at: Date.now(),
+          evidence: buildGuardedReplayEvidence({
+            recordId: guardedReplayDecision.record.id,
+            plan: chiselPlan,
+            receipt: guardedReplayReceipt,
+            usage: guardedReplaySlowModelUsage,
+          }),
+        });
+        await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+          kind: "plan_state", sessionId: opts.sessionId,
+          planInvalid: false, position: chiselPosition,
+          completedLabels: [...completedChiselLabels],
+          completedRecordIds: [...completedGuardedReplayRecordIds], at: Date.now(),
+        });
       }
       if (!guardedReplayReceipt) {
         guardedReplaySteps = 0;
+        const rejectedCounters = recordGuardedReplayStatus(replaySession, "dispatch-rejected", "no_execution_result");
         ctx.opts.onEvent?.({
           type: "guarded_replay",
           iteration: i,
           outcome: "fallback",
           reason: "no_execution_result",
           consecutiveSteps: guardedReplaySteps,
+          counters: rejectedCounters,
+          evidence: buildGuardedReplayEvidence({
+            recordId: guardedReplayDecision.record.id,
+            plan: chiselPlan,
+            receipt: null,
+            usage: guardedReplaySlowModelUsage,
+          }),
+          note: "Guarded replay dispatch produced no native tool result; the next action returns to the model.",
         });
       }
       continue;
     }
     if (guardedReplayBank && (guardedReplayReceipt || guardedReplayDecision.reason !== "not_configured")) {
+      const boundaryType = guardedReplayDecision.reason === "dangerous_command" || guardedReplayDecision.reason === "tool_not_allowlisted"
+        ? "dispatch-rejected"
+        : "boundary-error";
+      const fallbackCounters = recordGuardedReplayStatus(replaySession, boundaryType, guardedReplayDecision.reason);
       ctx.opts.onEvent?.({
         type: "guarded_replay",
         iteration: i,
         outcome: "fallback",
         reason: guardedReplayDecision.reason,
         consecutiveSteps: guardedReplaySteps,
+        counters: fallbackCounters,
+        note: `Guarded replay boundary declined this candidate (${guardedReplayDecision.reason}); the model will decide the next action.`,
       });
     }
     guardedReplayReceipt = null;
@@ -449,16 +554,95 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
       name: normalizeToolName(c.name),
     }));
 
+    // violateDispatch 等价（上游 index.js:L338-L356 tools/execute 拦截、
+    // controller.mjs:L599）：chisel_ 前缀冻结调度由控制器派发（guarded_replay_
+    // 前缀 id），模型自发的 chisel_ 前缀调用一律 fail-closed 拒绝执行并记
+    // dispatch-rejected，绝不放行。
+    const forgedDispatches = normalized.filter((c) => isForgedChiselDispatch(c));
+    for (const uc of forgedDispatches) {
+      recordGuardedReplayStatus(replaySession, "dispatch-rejected", "forged_dispatch");
+      const msg = `Dispatch rejected: "${uc.name}" carries a chisel_ dispatch id/name, but frozen candidates are controller-owned; the model must not re-issue them.`;
+      ctx.messages.push({
+        role: "tool",
+        tool_call_id: uc.id,
+        name: uc.name,
+        content: `Error: ${msg}`,
+      });
+      ctx.history.push({ role: "tool", id: uc.id, content: `Error: ${msg}`, toolName: uc.name, toolArgs: uc.arguments, ok: false });
+    }
+
     // Collect calls whose name, even after normalization, does not match any
     // known tool — surface them as a synthetic tool-result error so the model
     // learns the correct name instead of repeating the mistake.
-    const unknownCalls = normalized.filter((c) => !known.has(c.name));
-    const calls = normalized.filter((c) => known.has(c.name)
+    const unknownCalls = normalized.filter((c) => !known.has(c.name) && !isForgedChiselDispatch(c));
+    const calls = normalized.filter((c) => known.has(c.name) && !isForgedChiselDispatch(c)
       && (!opts.singleSpecTask || (
       !SPEC_TASK_WORKFLOW_TOOLS.has(c.name) &&
       // A prose example of a terminal call is not a task outcome.
       ((c.name !== SPEC_TASK_OUTCOME_TOOL && c.name !== "report_blocker") || Boolean(choice.tool_calls?.length))
     )));
+
+    // ── CHISEL_PLAN 供给侧解析（严格当前轮校验，fail-closed）──
+    // 解析失败只作废动作库并发 invalid_bank 事件，绝不影响已交付的模型响应
+    // （上游 index.js:L590-L619 gate='invalid-bank' 不重生成响应）。
+    // 解析在过滤之后：root 锚定到过滤后仍会执行的调用（OpenAI 形态一条消息
+    // 可带多个 tool_calls，未知/伪造/spec 调用会被剔除；上游 pi 形态按
+    // expected.id 精确锚定 root 回执，controller.mjs:L477-L484）。
+    if (guardedReplayBank && opts.guardedReplayPlan !== false) {
+      // objective = 会话中最近的用户目标文本（controller.mjs:L513-L518：bank
+      // 声明前最后一条用户消息的 text 片段，不含历史转录）。history 无用户行
+      // 时退回 opts.userMessage（本轮请求的用户输入）。
+      const lastUserTurn = [...history].reverse().find((turn) => turn.role === "user");
+      const planObjective = lastUserTurn ? [lastUserTurn.content] : opts.userMessage ? [opts.userMessage] : [];
+      try {
+        // 与 executeIterationTools 的 openaiCalls 同一 id 生成规则（c.id ||
+        // call_<stageId>_<i>_<idx>），保证 root.id 与真实执行/history 行一致。
+        const planCalls = calls.map((c, idx) => ({
+          id: c.id || `call_${stageId}_${i}_${idx}`, name: c.name, arguments: c.arguments,
+        }));
+        const declared = parseChiselPlan(content, planCalls, known, undefined, llmOutcome.reasoning,
+          planCalls.length === 1 ? planCalls[0]!.id : undefined);
+        if (declared) {
+          // objective+candidates 联合字节门（controller.mjs:L513-L519）：超限
+          // 整 plan 作废（PlanContractError→invalid_bank），绝不截断。
+          assertPublicBytesWithinBudget(planObjective, declared.candidates);
+          // 白名单外的候选在准入层仍会被拒；这里保留声明原样以便事件可观测。
+          recordGuardedReplayStatus(replaySession, "bank");
+          chiselPlan = declared;
+          chiselPosition = "root";
+          completedChiselLabels.clear();
+          if (replaySession) {
+            replaySession.plan = declared;
+            replaySession.position = "root";
+            replaySession.completedLabels.clear();
+            replaySession.planInvalid = false;
+            // journal 记录承载声明的通道（content 优先，与 parseChiselPlan 一致）：
+            // 声明在 reasoning_content 时落 reasoning 文本，保证宿主重启后仍可从
+            // journal 重建该 plan；content 仅含围栏引用等无效标签的极端情形下水合
+            // 宽松解析返回 null（fail-closed，不回放），不影响安全语义。
+            // 通道判定与解析入口同口径（hasPlanDeclaration 剥离围栏后判定），
+            // 避免 content 仅含围栏引用而真实声明在 reasoning 时落错通道丢 plan。
+            const planJournalText = hasPlanDeclaration(content) ? content : llmOutcome.reasoning;
+            await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+              kind: "plan", sessionId: opts.sessionId, text: planJournalText,
+              root: declared.root, at: Date.now(),
+            });
+          }
+        }
+      } catch {
+        chiselPlan = null;
+        pendingPlanInvalid = true;
+        recordGuardedReplayStatus(replaySession, "boundary-error", "invalid_bank");
+        if (replaySession) {
+          replaySession.plan = null;
+          replaySession.planInvalid = true;
+          await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+            kind: "plan_state", sessionId: opts.sessionId,
+            planInvalid: true, position: "root", completedLabels: [], completedRecordIds: [], at: Date.now(),
+          });
+        }
+      }
+    }
 
     // If there were unknown tool names, inject their errors as tool results
     // so the model sees the feedback in the same turn.
@@ -474,7 +658,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
           name: uc.name,
           content: `Error: ${msg}`,
         });
-        ctx.history.push({ role: "tool", id: uc.id, content: `Error: ${msg}`, toolName: uc.name, toolArgs: uc.arguments });
+        ctx.history.push({ role: "tool", id: uc.id, content: `Error: ${msg}`, toolName: uc.name, toolArgs: uc.arguments, ok: false });
       }
     }
 
@@ -531,14 +715,44 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     if (executedToolResults.length > 0) {
       updateStateAfterTools(ctx.loopState, executedToolResults);
     }
-    guardedReplayReceipt = executedToolResults.length === 1
+    // CHISEL_PLAN 锚定 root 回执（controller.mjs:L477-L484：root 结果按 call id
+    // 精确匹配，与同批其余调用无关）：声明轮 root 与唯一调用同轮，即使该调用被
+    // 过滤/跳过（批次残余）或与其他调用同批，root 的原生回执仍是合法前驱；
+    // 无声明时保持「单结果批次才构成前驱」的原语义（fail-closed 不放宽）。
+    const anchoredRoot = chiselPlan
+      ? executedToolResults.find((executed) => executed.id === chiselPlan!.root.id)
+      : undefined;
+    const predecessor = anchoredRoot ?? (executedToolResults.length === 1 ? executedToolResults[0] : undefined);
+    guardedReplayReceipt = predecessor
       ? {
-        tool: executedToolResults[0]!.name,
-        arguments: executedToolResults[0]!.arguments,
-        result: executedToolResults[0]!.toolResult,
+        tool: predecessor.name,
+        arguments: predecessor.arguments,
+        result: predecessor.toolResult,
       }
       : null;
     guardedReplaySteps = 0;
+    if (replaySession) {
+      replaySession.lastReceipt = guardedReplayReceipt;
+      // Like the upstream ledger's receipt loop, persist every native result by
+      // its matching call id（按 executed.id 关联：跳过/过滤造成的下标错位曾把
+      // 回执记到别的 callId 上，导致跨请求恢复 missing_receipt）。
+      for (const executed of executedToolResults) {
+        const callId = executed.id;
+        if (!callId) continue;
+        const receipt = { tool: executed.name, arguments: executed.arguments, result: executed.toolResult };
+        replaySession.receiptsByCallId.set(callId, receipt);
+        await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+          kind: "receipt", sessionId: opts.sessionId, callId,
+          tool: receipt.tool, arguments: receipt.arguments, result: receipt.result, at: Date.now(),
+          evidence: buildGuardedReplayEvidence({
+            recordId: null,
+            plan: chiselPlan,
+            receipt,
+            usage: guardedReplaySlowModelUsage,
+          }),
+        });
+      }
+    }
 
     // ── 交还用户：report_blocker 已调用，本轮正常结束 ──
     // 放在 auto-fix 之前：auto-fix 会把模型重新拉回自主循环，而 handoff 的整个目的
@@ -715,8 +929,22 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
 
     // 只学习相邻的慢模型单调用；过滤后的残余批次和验证/修复轮不成为学习证据。
     if (guardedReplayBank && guardedReplayReceipt && parsed.length === 1 && calls.length === 1 && dirtyFiles.length === 0) {
+      const learnedBefore = guardedReplayBank.records.length;
       guardedReplayBank.observe(previousSlowReceipt, [guardedReplayReceipt], completedGuardedReplayRecordIds);
       learningPredecessor = guardedReplayReceipt;
+      if (replaySession && previousSlowReceipt && guardedReplayBank.records.length > learnedBefore) {
+        // learned 记录随会话 store 存活（ledger 语义），转移原样落盘，
+        // 恢复时重跑 observe 门槛而不是信任序列化记录。
+        const learned = guardedReplayBank.records.at(-1)!;
+        if (!explicitReplayRecordIds.has(learned.id)) {
+          replaySession.learnedRecords.push(learned);
+          await appendGuardedReplayJournal(replayWorkspaceRoot, opts.sessionId, {
+            kind: "learned", sessionId: opts.sessionId,
+            predecessor: previousSlowReceipt, next: guardedReplayReceipt,
+            completedRecordIds: [...completedGuardedReplayRecordIds], at: Date.now(),
+          });
+        }
+      }
     }
 
     logReasoningStep(ctx.reasoningTrace, {

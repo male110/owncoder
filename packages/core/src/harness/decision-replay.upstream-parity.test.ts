@@ -101,34 +101,46 @@ describe("与上游对应的守卫和准入场景", () => {
     })).toEqual(fallback("guard_not_matched"));
   });
 
-  // pi-harnessmm/tests/guard.test.ts:30–42；tools/types.ts:236–244 的回执不含独立命令流或结构化 JSON。
-  it.fails("已知差异：上游 stdout 包含守卫应匹配输出文本", () => {
-    const candidate = record({ guard: { kind: "stdout_contains", value: "example" } as unknown as GuardedReplayGuard });
+  // pi-harnessmm/tests/guard.test.ts:30–42；非命令回执把整个 output 视作 stdout。
+  it("上游 stdout 包含守卫应匹配输出文本", () => {
+    const candidate = record({ guard: { kind: "stdout_contains", value: "example" } });
     expect(decide({ records: [candidate] })).toEqual(execute(candidate));
   });
 
-  it.fails("已知差异：上游 stdout 相等守卫应匹配完整输出文本", () => {
-    const candidate = record({ guard: { kind: "stdout_equals", value: "example" } as unknown as GuardedReplayGuard });
+  it("上游 stdout 相等守卫应匹配完整输出文本", () => {
+    const candidate = record({ guard: { kind: "stdout_equals", value: "example" } });
     expect(decide({ records: [candidate] })).toEqual(execute(candidate));
   });
 
-  it("独立 stderr 不可用时，即使正文为空且退出码为 0，也不能据此准入", () => {
-    const candidate = record({ guard: { kind: "stderr_empty" } as unknown as GuardedReplayGuard });
+  it("合并 bash 回执未包含 stderr 段时按空 stderr 准入", () => {
+    const candidate = record({ guard: { kind: "stderr_empty", value: true } });
     expect(decide({ records: [candidate], receipt: { ...receipt, result: { ok: true, output: "", metadata: zeroExit } } }))
-      .toEqual(fallback("guard_not_matched"));
+      .toEqual(execute(candidate));
   });
 
-  it.fails("已知差异：上游 JSON 路径相等守卫应解析并匹配输出字段", () => {
-    const candidate = record({ guard: { kind: "json_equals", path: ["count"], value: 3 } as unknown as GuardedReplayGuard });
+  it("上游 JSON 路径相等守卫应解析并匹配输出字段", () => {
+    const candidate = record({ guard: { kind: "json_equals", path: ["count"], value: 3 } });
     expect(decide({ records: [candidate], receipt: { ...receipt, result: { ok: true, output: '{"count":3}' } } }))
       .toEqual(execute(candidate));
   });
 
   // pi-harnessmm/tests/admission.test.ts:64；pi-harnessmm/src/admission.ts:83–92
+  // 阈值门只对非单候选生效（controller.mjs:L253-L261 single 豁免），因此用一条
+  // 高成本陪跑候选保持多候选形态，验证阈值本身。
   it.each([1023, 1024, 1025])("净节约 %i token 时只允许严格超过 1024 的候选", (saving) => {
     const candidate = record({ expectedReplayCostTokens: 100 });
-    expect(decide({ records: [candidate], slowModelUsage: providerUsage(saving + 100) }))
+    const expensive = record({ id: "expensive", expectedReplayCostTokens: 100_000 });
+    expect(decide({ records: [candidate, expensive], slowModelUsage: providerUsage(saving + 100) }))
       .toEqual(saving > 1024 ? execute(candidate) : fallback("net_saving_below_threshold"));
+  });
+
+  // controller.mjs:L253-L261：单候选确定性提交完全豁免用量与阈值（fastUpper=0）。
+  it("单候选在缺少 provider 用量时仍确定性提交并报告豁免原因", () => {
+    const candidate = record();
+    expect(decide({ records: [candidate], slowModelUsage: undefined }))
+      .toEqual({ kind: "execute", record: candidate, reason: "single_candidate_exempt" });
+    expect(decide({ records: [candidate], slowModelUsage: providerUsage(1) }))
+      .toEqual({ kind: "execute", record: candidate, reason: "single_candidate_exempt" });
   });
 
   // 保留上游门槛的拒绝语义；上游成本由准入层计算，TS 拒绝缺成本的运行时记录。
@@ -144,8 +156,11 @@ describe("与上游对应的守卫和准入场景", () => {
       .toEqual(fallback("dangerous_command"));
   });
 
-  it("拒绝不危险的 shell 命令，因为 bash 不在自动续跑白名单", () => {
-    expect(decide({ records: [record({ nextTool: "bash", nextArguments: { command: "echo OK" } })] }))
+  // admission.ts:L108-L110：echo 属于 edit_or_build；不属于三类的命令才拒绝。
+  it("允许上游 edit_or_build 命令，并拒绝不属于三类的 shell 命令", () => {
+    const echoCandidate = record({ nextTool: "bash", nextArguments: { command: "echo OK" } });
+    expect(decide({ records: [echoCandidate] })).toEqual(execute(echoCandidate));
+    expect(decide({ records: [record({ nextTool: "bash", nextArguments: { command: "whoami" } })] }))
       .toEqual(fallback("tool_not_allowlisted"));
   });
 
@@ -192,10 +207,12 @@ describe("TS 移植版边界", () => {
     expect(decide({ records: [capped, waiting] })).toEqual(fallback("step_limit_reached"));
   });
 
-  it("有成本字段但缺少用量数据时拒绝准入", () => {
-    expect(decide({ slowModelUsage: undefined })).toEqual(fallback("usage_not_provider"));
+  it("有成本字段但缺少用量数据时拒绝多候选准入（单候选豁免另测）", () => {
+    expect(decide({ records: [record(), record({ id: "alt" })], slowModelUsage: undefined }))
+      .toEqual(fallback("usage_not_provider"));
   });
 
+  // 非法成本属于不可豁免的完整性检查，单候选也拒绝。
   it.each([-1, NaN, Infinity])("拒绝非法候选成本 %s", (cost) => {
     expect(decide({ records: [record({ expectedReplayCostTokens: cost })] }))
       .toEqual(fallback("net_saving_below_threshold"));
@@ -218,8 +235,8 @@ describe("TS 移植版边界", () => {
     expect(decide({ consecutiveSteps })).toEqual(fallback("step_limit_reached"));
   });
 
-  it.each([NaN, Infinity])("非有限 provider 用量 %s 应拒绝准入", (totalTokens) => {
-    expect(decide({ slowModelUsage: providerUsage(totalTokens) }))
+  it.each([NaN, Infinity])("非有限 provider 用量 %s 应拒绝多候选准入", (totalTokens) => {
+    expect(decide({ records: [record(), record({ id: "alt" })], slowModelUsage: providerUsage(totalTokens) }))
       .toEqual(fallback("net_saving_below_threshold"));
   });
 });

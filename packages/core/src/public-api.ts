@@ -87,6 +87,11 @@ export {
 } from "./skills.ts";
 export { BUNDLED_SKILLS } from "./skills-bundled.ts";
 export {
+  getGuardedReplayStatus,
+  type GuardedReplayStatus,
+  type GuardedReplayStatusCounters,
+} from "./harness/decision-replay-store.ts";
+export {
   getSessionEventStats,
   getTurnEventStats,
   type GuardedReplayEventStat,

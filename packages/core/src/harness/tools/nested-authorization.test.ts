@@ -28,7 +28,7 @@ test("nested scripts cannot widen an Explore tool allowlist", async () => {
       'const r = await tools.call("bash", { command: "printf nope" }); console.log(r.output);',
     );
     assert.equal(result.ok, true);
-    assert.match(result.output, /Tool not allowed in this role: bash/);
+    assert.match(result.output, /bash 执行失败.*Tool not allowed in this role.*可用工具：run_script, read_file/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

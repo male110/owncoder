@@ -53,6 +53,8 @@ const STOPPED_TOOL_RESULT = { ok: false, output: "操作已停止" };
 
 /** 单轮工具执行的临时状态（替代原循环体内的闭包变量）。 */
 export interface ExecutedToolResult {
+  /** 与 openaiCalls / history tool 行同一调用 id：收据按 id 关联，不靠数组下标。 */
+  id: string;
   name: string;
   arguments: Record<string, unknown>;
   result: string;
@@ -201,6 +203,8 @@ function recordResult(
     toolName: r.call.name,
     // 任务结束后界面改用 history，必须保留与 tool_start 同一调用的参数。
     toolArgs: r.call.arguments,
+    // 真实执行结果标记：收据重建只在显式 ok===true 时可信（fail-closed）。
+    ok: r.result.ok,
   });
   // 取消时只保留已启动工具的历史，不再用结果推进循环或工作流。
   if ((ctx.opts.signal ?? ctx.toolCtx.signal)?.aborted) return;
@@ -228,6 +232,7 @@ function recordResult(
 
   const resultMetadata = r.result.metadata;
   exec.executedToolResults.push({
+    id: r.id,
     name: r.call.name,
     arguments: r.call.arguments ?? {},
     result: r.result.output,
@@ -309,7 +314,7 @@ export function recordSkippedCall(ctx: ReActLoopContext, call: ParsedToolCall, i
       : `Skipped: the final deliverable was submitted via ${ctx.submittedToolName}; the loop ends here.`;
   ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
   ctx.messages.push({ role: "tool", tool_call_id: id, name: call.name, content: output });
-  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments });
+  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments, ok: false });
   ctx.opts.onEvent?.({ type: "tool_end", id, name: call.name, ok: true, skipped: true, output });
 }
 
@@ -317,7 +322,7 @@ function recordExplorationSkippedCall(ctx: ReActLoopContext, call: ParsedToolCal
   const output = "Skipped: verified information evidence satisfies every exploration stop criterion; proceed with an edit, verification, blocker, or final result.";
   ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
   ctx.messages.push({ role: "tool", tool_call_id: id, name: call.name, content: output });
-  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments });
+  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments, ok: false });
   ctx.opts.onEvent?.({ type: "tool_end", id, name: call.name, ok: true, skipped: true, output });
 }
 
@@ -332,7 +337,7 @@ function recordReadonlyCapSkippedCall(ctx: ReActLoopContext, call: ParsedToolCal
     "This is a loop-safety limit, not a file-read cap. Do not read, search, or list again. Act on the evidence already in context: apply the edit, run the specified verification, or report the result.";
   ctx.opts.onEvent?.({ type: "tool_start", id, name: call.name, args: call.arguments });
   ctx.messages.push({ role: "tool", tool_call_id: id, name: call.name, content: output });
-  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments });
+  ctx.history.push({ role: "tool", id, content: output, toolName: call.name, toolArgs: call.arguments, ok: false });
   ctx.opts.onEvent?.({ type: "tool_end", id, name: call.name, ok: true, skipped: true, output });
 }
 

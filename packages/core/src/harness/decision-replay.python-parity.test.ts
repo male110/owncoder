@@ -155,13 +155,15 @@ describe("上游 Python 用例：续跑边界与中止", () => {
 
 describe("上游 Python 用例：准入与候选选择", () => {
   // .owncoder/tmp/HarnessMM-main/tests/test_codex_chisel.py:1146–1161 test_unknown_usage_remains_unknown_and_cannot_manufacture_a_routing_advantage
-  it("缺少用量时不能判定重放有净节约", () => {
-    expect(decide({ slowModelUsage: undefined })).toEqual(fallback("usage_not_provider"));
+  // 单候选按 controller.mjs:L253-L261 豁免用量门；此处用多候选保持原拒绝语义。
+  it("缺少用量时不能判定多候选重放有净节约", () => {
+    expect(decide({ records: [record(), record({ id: "alt" })], slowModelUsage: undefined }))
+      .toEqual(fallback("usage_not_provider"));
   });
 
   // .owncoder/tmp/HarnessMM-main/tests/test_codex_chisel.py:1146–1161 test_unknown_usage_remains_unknown_and_cannot_manufacture_a_routing_advantage
-  it("估算用量再高也不作为净节约证据", () => {
-    expect(decide({ slowModelUsage: { ...providerUsage(2000), source: "estimated" } }))
+  it("估算用量再高也不作为多候选净节约证据", () => {
+    expect(decide({ records: [record(), record({ id: "alt" })], slowModelUsage: { ...providerUsage(2000), source: "estimated" } }))
       .toEqual(fallback("usage_not_provider"));
   });
 

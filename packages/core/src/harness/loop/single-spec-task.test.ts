@@ -6,6 +6,7 @@ import { chatCompletionStream, type ToolCall } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import type { VerificationResult } from "../../task-run.ts";
 import { runAgentLoop } from "../loop.ts";
+import { flushGuardedReplayStatusJournal } from "../decision-replay-store.ts";
 import * as reactLoop from "./react.ts";
 import { SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
 import type { AgentLoopOpts } from "./types.ts";
@@ -59,7 +60,12 @@ describe("single Spec task execution", () => {
     snapshot.mockResolvedValue({ ok: false, reason: "not_repo" });
     dispatch.mockResolvedValue({ ok: true, output: "OK" });
   });
-  afterEach(async () => fs.rm(root, { recursive: true, force: true }));
+  afterEach(async () => {
+    // status journal 为 fire-and-forget 落盘：先等写入完成再删临时目录，
+    // 否则 Windows 上 appendFile 与 rmdir 竞态（EBUSY）。
+    await flushGuardedReplayStatusJournal();
+    await fs.rm(root, { recursive: true, force: true });
+  });
 
   it("runs only the selected task, exposes only the scoped outcome, and leaves terminal persistence to the caller", async () => {
     model.mockResolvedValueOnce(respond("", [submission(), tool("write_file", { path: "unexpected" })]));

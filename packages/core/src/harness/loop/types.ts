@@ -103,10 +103,16 @@ type TurnEventFields =
       type: "guarded_replay";
       iteration: number;
       outcome: "executed" | "fallback";
-      reason: GuardedReplayFallbackReason | "guard_matched" | "not_configured" | "no_execution_result";
+      reason: GuardedReplayFallbackReason | import("../decision-replay.ts").GuardedReplayExecuteReason | "not_configured" | "no_execution_result";
       consecutiveSteps: number;
       recordId?: string;
       toolName?: string;
+      /** Upstream harnessmm_status-compatible snapshot after this boundary event. */
+      counters?: import("../decision-replay-store.ts").GuardedReplayStatusCounters;
+      /** Short factual replay annotation; never private model reasoning. */
+      note?: string;
+      /** 证书证据摘要（上游 makeCertificate 等价字段；可选，向后兼容）。 */
+      evidence?: import("../decision-replay-plan.ts").GuardedReplayEvidence;
     }
   | { type: "trace_report"; summary: string }
   | { type: "semantic_search"; results: number }
@@ -279,7 +285,11 @@ export interface ChatTurn {
   toolName?: string;
   /** 工具调用参数，用于历史执行过程回放。 */
   toolArgs?: Record<string, unknown>;
-  /** 工具执行结果标记（仅 tool 行）；false 表示失败，供历史回放判定失败并展示原因。 */
+  /**
+   * 工具执行结果标记（仅 tool 行）：true 成功、false 失败/跳过/未知工具。
+   * 供历史回放判定失败并展示原因；guarded replay 收据重建仅在显式 ok===true
+   * 时可信（缺失视为旧转录、不可信证据，fail-closed 不重建）。
+   */
   ok?: boolean;
   
   /**
@@ -379,11 +389,29 @@ export interface AgentLoopOpts {
   signal?: AbortSignal;
   onEvent?: (ev: TurnEventInput) => void;
   /**
-   * 受守卫回放的初始记录；空数组表示只使用运行内登记。
+   * 受守卫回放的初始记录；空数组表示只使用运行内登记与会话恢复。
    * runAgentLoop 默认传空数组；OWNCODER_GUARDED_REPLAY=0 时不向 ReAct 提供记录，关闭回放。
-   * 运行内只登记相邻慢模型单工具调用，不读取历史，也不持久化记录。
+   * 供给通道：① 调用方显式记录；② 运行内登记相邻慢模型单工具调用；
+   * ③ 模型在慢轮以 <CHISEL_PLAN> 预声明的动作库（见 guardedReplayPlan）。
+   * 生存期（decision-replay-store.ts，对齐上游 projectTurn/ledger）：learned 记录
+   * 与计划按 sessionId 存活于会话 store（上限 64，LRU），首次触达时从会话转录
+   * 重建并可选从收据 jsonl 恢复（OWNCODER_GUARDED_REPLAY_RECEIPTS_FILE 可改路径，
+   * 默认 .owncoder/sessions/<sid>.replay-receipts.jsonl，写盘失败不中断模型轮）。
    */
   guardedReplay?: readonly GuardedReplayRecord[];
+  /**
+   * CHISEL_PLAN 预声明供给开关（对齐上游 index.js:L108 planSection 默认 true）：
+   * 默认开启——runAgentLoop 注入创作提示段落，ReAct 解析模型声明的动作库并按
+   * predecessor_id DAG 推进；false 或 OWNCODER_GUARDED_REPLAY_PLAN=0 时关闭。
+   * 解析失败 fail-closed（invalid_bank），不影响已交付的模型响应。
+   */
+  guardedReplayPlan?: boolean;
+  /**
+   * 可选的 one-token 裁决回调（对齐上游 controller.ts:L184-L196）：仅当多个候选
+   * 通过全部准入仍存歧义时调用；未注入时保持 ambiguous_record 回退。
+   * 返回记录 id；"?"、无法映射、超时或异常一律 fail-closed 回退慢路径。
+   */
+  guardedReplaySelector?: import("../decision-replay.ts").GuardedReplaySelector;
   maxIterations?: number;
   /** 可选的经验持久化实现；未提供时使用循环默认的 persistExperiences()。 */
   persistExperiencesOverride?: (

@@ -54,7 +54,7 @@ describe("READONLY_TOOLS 由工具定义派生", () => {
       expect(READONLY_TOOLS.has(name)).toBe(true);
     }
     expect(READONLY_TOOLS.has("read_child_project_information")).toBe(true);
-    expect(READONLY_TOOLS.size).toBe(21);
+    expect(READONLY_TOOLS.size).toBe(22);
   });
 });
 

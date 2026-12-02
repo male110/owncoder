@@ -6,7 +6,7 @@ import { conversationStorePath } from "./conversation-store.ts";
 export interface GuardedReplayEventStat {
   iteration: number;
   outcome: "executed" | "fallback";
-  reason: GuardedReplayFallbackReason | "guard_matched" | "not_configured" | "no_execution_result" | string;
+  reason: GuardedReplayFallbackReason | import("./harness/decision-replay.ts").GuardedReplayExecuteReason | "not_configured" | "no_execution_result" | string;
   consecutiveSteps: number;
   toolName?: string;
   recordId?: string;

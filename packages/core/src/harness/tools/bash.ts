@@ -130,5 +130,12 @@ export async function toolBash(ctx: ToolContext, command: string): Promise<ToolR
     .filter(Boolean)
     .join("\n");
   const safeBody = body || "(no output)";
-  return { ...ok(safeBody), metadata: { kind: "command_exit", exitCode: code, foreground } };
+  return {
+    ...ok(safeBody),
+    metadata: {
+      kind: "command_exit",
+      exitCode: code,
+      foreground,
+    },
+  };
 }

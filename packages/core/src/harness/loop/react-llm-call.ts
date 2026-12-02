@@ -18,6 +18,11 @@ export interface CallModelOk {
   kind: "ok";
   response: Awaited<ReturnType<typeof chatCompletionStream>>;
   content: string;
+  /**
+   * reasoning_content 文本通道（独立于 content，不并入助手输出/历史）。
+   * CHISEL_PLAN 双通道解析用（上游 controller.mjs:L323-L326 的 reasoning parts）。
+   */
+  reasoning: string;
   finishReason: string | null;
   responseUsage: NormalizedUsage;
 }
@@ -208,6 +213,7 @@ export async function callModelForIteration(
   const choice = response.choices[0]!.message;
   const finishReason = response.choices[0]?.finish_reason ?? null;
   const content = choice.content ?? "";
+  const reasoning = choice.reasoning_content ?? "";
   const responseUsage = normalizeUsage(
     response.usage,
     messagesForCall.map((message) => String(message.content ?? "")).join("\n"),
@@ -215,5 +221,5 @@ export async function callModelForIteration(
   );
   ctx.tracer.recordTokenUsage(responseUsage.promptTokens, responseUsage.completionTokens);
   ctx.lastAssistant = content;
-  return { kind: "ok", response, content, finishReason, responseUsage };
+  return { kind: "ok", response, content, reasoning, finishReason, responseUsage };
 }

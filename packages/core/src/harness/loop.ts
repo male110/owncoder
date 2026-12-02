@@ -284,7 +284,20 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       opts = { ...opts, currentFeature: feature, specReviewGuidance: guidance };
     }
   }
-  const systemPrompt = [opts.systemPromptOverride ?? basePrompt, opts.specReviewGuidance].filter(Boolean).join("\n\n");
+  // CHISEL_PLAN 创作提示（对齐上游 index.js:L307-L317 systemPrompt.section，
+  // 仅 policy.enabled 时注入）：默认开启，环境变量或选项可关；Explore-only
+  // 沙箱不注入（其工具面与回放白名单不同）。
+  const chiselPlanEnabled = process.env.OWNCODER_GUARDED_REPLAY !== "0"
+    && process.env.OWNCODER_GUARDED_REPLAY_PLAN !== "0"
+    && opts.guardedReplayPlan !== false
+    && !(hasExplore && !hasExecute);
+  const chiselPlanGuidance = chiselPlanEnabled
+    ? (await import("./decision-replay-plan.js")).chiselPlanPromptSection(
+      toolsFinal.map((t) => t.function.name).filter((name) =>
+        name === "bash" || ["read_file", "glob", "grep", "read_child_project_information", "semantic_diff"].includes(name)),
+    )
+    : undefined;
+  const systemPrompt = [opts.systemPromptOverride ?? basePrompt, opts.specReviewGuidance, chiselPlanGuidance].filter(Boolean).join("\n\n");
 
   // Wrap system prompt with semantic tag to clearly mark it as core instructions
   const { tagSystemInstructions, tagUserInput } = await import("./message-tags.js");
@@ -684,11 +697,23 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     successRejected: false,
   };
 
+  const { createGuardedReplaySelector } = await import("./decision-replay-selector.js");
   const schedulerCtx: SchedulerContext = {
     opts: {
       ...opts,
-      // 正常宿主默认只使用运行内登记；环境变量可显式关闭（包括调用方提供的记录）。
+      // 供给通道：调用方记录 + 运行内登记 + CHISEL_PLAN 预声明（默认开，
+      // 对齐上游 cordis.patch.yml 出厂 enabled:true / planSection:true）。
+      // OWNCODER_GUARDED_REPLAY=0 关闭全部回放；OWNCODER_GUARDED_REPLAY_PLAN=0 只关预声明供给。
       guardedReplay: process.env.OWNCODER_GUARDED_REPLAY === "0" ? undefined : opts.guardedReplay ?? [],
+      guardedReplayPlan: process.env.OWNCODER_GUARDED_REPLAY !== "0"
+        && process.env.OWNCODER_GUARDED_REPLAY_PLAN !== "0"
+        && opts.guardedReplayPlan !== false,
+      // one-token selector judge（上游 controller.ts:L184-L196）：默认注入，
+      // OWNCODER_GUARDED_REPLAY_SELECTOR=0 关闭；调用方显式注入优先。
+      guardedReplaySelector: opts.guardedReplaySelector
+        ?? (process.env.OWNCODER_GUARDED_REPLAY !== "0" && process.env.OWNCODER_GUARDED_REPLAY_SELECTOR !== "0"
+          ? createGuardedReplaySelector({ model, apiKey: opts.llmApiKey ?? undefined })
+          : undefined),
     },
     originalUserMessage: opts.userMessage,
     messages,

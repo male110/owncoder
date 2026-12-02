@@ -138,7 +138,7 @@ type ChatEventFields =
   | { type: "tool_start"; id: string; name: string; args: Record<string, unknown>; subagent?: SubagentProvenanceDto }
   | { type: "tool_end"; id: string; name: string; ok: boolean; output: string; metadata?: ToolEndMetadataDto; skipped?: boolean; subagent?: SubagentProvenanceDto }
   | { type: "turn_complete"; parts: MessagePartDto[]; metadata: MessageMetadataDto }
-  | { type: "guarded_replay"; turnId?: string; iteration: number; outcome: "executed" | "fallback"; reason: string; consecutiveSteps: number; toolName?: string; recordId?: string; createdAt: string }
+  | { type: "guarded_replay"; turnId?: string; iteration: number; outcome: "executed" | "fallback"; reason: string; consecutiveSteps: number; toolName?: string; recordId?: string; counters?: { banks_authored: number; substitutions_issued: number; substitutions_certified: number; boundary_errors: number; dispatch_rejections: number }; note?: string; createdAt: string }
   | { type: "terminal"; entry: TerminalEntryDto }
   | { type: "stage_start"; id: string; nodeType: string; label: string; subagentInput?: { userMessage: string; systemPromptOverride: string } }
   | { type: "stage_done"; id: string; nodeType: string; label: string; ok?: boolean; report?: string }

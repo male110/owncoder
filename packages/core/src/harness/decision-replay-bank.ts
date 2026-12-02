@@ -40,7 +40,7 @@ export function createGuardedReplayBank(explicitRecords: readonly GuardedReplayR
     ): void {
       if (records.length - explicitRecords.length >= MAX_LEARNED_RECORDS || !predecessor || nextBatch.length !== 1) return;
       const next = nextBatch[0]!;
-      if (!isGuardedReplayToolAllowlisted(next.tool) || isDangerousCommand(next.tool, next.arguments)) return;
+      if (!isGuardedReplayToolAllowlisted(next.tool, next.arguments) || isDangerousCommand(next.tool, next.arguments)) return;
       if (predecessor.result.ok !== true || next.result.ok !== true || isDangerousCommand(predecessor.tool, predecessor.arguments)) return;
       const commandExit = predecessor.result.metadata;
       const isCommand = predecessor.tool === "bash";

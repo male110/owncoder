@@ -1,8 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultReactSteps } from "@owncoder/settings";
 import { chatCompletionStream } from "@owncoder/llm";
 import { executeTool } from "../execute.ts";
 import { createGuardedReplayArgumentsDigest } from "../decision-replay.ts";
+import { clearGuardedReplaySessions } from "../decision-replay-store.ts";
 import { runReActLoop } from "./react.ts";
 import * as toolExecution from "./react-tool-exec.ts";
 import type { ChatTurn, ReActLoopArgs, TurnEvent } from "./types.ts";
@@ -51,7 +55,7 @@ async function runCalls(
     toolsFinal: calls.filter((call) => call.name !== "unknown_tool").map((call) => ({
       type: "function", function: { name: call.name, parameters: { type: "object", properties: {} } },
     })),
-    toolCtx: { workspaceRoot: process.cwd() },
+    toolCtx: { workspaceRoot: mkdtempSync(join(tmpdir(), "replay-args-")) },
     maxIter: 1,
     stageId: "react",
     reasoningTrace: { steps: [] },
@@ -69,6 +73,7 @@ async function runCalls(
 describe("ReAct 工具历史参数", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearGuardedReplaySessions();
     vi.mocked(executeTool).mockResolvedValue({ ok: true, output: "完成" });
   });
 

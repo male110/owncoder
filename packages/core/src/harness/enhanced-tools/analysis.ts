@@ -30,6 +30,20 @@ export const SEMANTIC_DIFF_TOOL_DEF: ToolDef = {
 
 // ── Verification Tool ─────────────────────────────────────
 
+export const GUARDED_REPLAY_STATUS_TOOL_DEF: ToolDef = {
+  type: "function",
+  readOnly: true,
+  function: {
+    name: "harnessmm_status",
+    description: "Read guarded replay activity counters for the current session.",
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+};
+
 export const TYPE_CHECK_TOOL_DEF: ToolDef = {
   type: "function",
   function: {

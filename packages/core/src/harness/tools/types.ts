@@ -234,7 +234,11 @@ export interface FileMutationResultMetadata {
 }
 
 export type ToolResultMetadata = ReadFileResultMetadata | ReadOutlineResultMetadata | FileMutationResultMetadata
-  | { kind: "command_exit"; exitCode: number; foreground: boolean };
+  | {
+    kind: "command_exit";
+    exitCode: number;
+    foreground: boolean;
+  };
 
 export interface ToolResult {
   ok: boolean;

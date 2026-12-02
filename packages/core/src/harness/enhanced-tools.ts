@@ -14,6 +14,7 @@ import { LSP_TOOL_DEFS } from "./enhanced-tools/lsp.ts";
 import { WEB_SEARCH_TOOL_DEF, WEB_FETCH_TOOL_DEF } from "./enhanced-tools/web.ts";
 import {
   SEMANTIC_DIFF_TOOL_DEF,
+  GUARDED_REPLAY_STATUS_TOOL_DEF,
   TYPE_CHECK_TOOL_DEF,
   ANALYZE_ISSUE_TOOL_DEF,
 } from "./enhanced-tools/analysis.ts";
@@ -53,6 +54,7 @@ import { RUN_SCRIPT_TOOL_DEF } from "./enhanced-tools/sandbox.ts";
 
 export {
   SEMANTIC_DIFF_TOOL_DEF,
+  GUARDED_REPLAY_STATUS_TOOL_DEF,
   TYPE_CHECK_TOOL_DEF,
 } from "./enhanced-tools/analysis.ts";
 export {
@@ -99,6 +101,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   "web_fetch",
   "lsp_diagnostics",
   "semantic_diff",
+  "harnessmm_status",
   "list_memories",
   "list_session_changes",
   "use_skill",
@@ -120,6 +123,7 @@ export const READONLY_TOOLS: ReadonlySet<string> = new Set(
     WEB_SEARCH_TOOL_DEF,
     WEB_FETCH_TOOL_DEF,
     SEMANTIC_DIFF_TOOL_DEF,
+    GUARDED_REPLAY_STATUS_TOOL_DEF,
     LIST_MEMORIES_TOOL_DEF,
     LIST_SESSION_CHANGES_TOOL_DEF,
     LIST_SPECS_TOOL_DEF,
@@ -223,7 +227,7 @@ export function allEnhancedTools(opts?: {
   if (!noDiscovery && opts?.enableWebSearch !== false) {
     push(WEB_SEARCH_TOOL_DEF);
   }
-  push(read("recall_history"), SEMANTIC_DIFF_TOOL_DEF);
+  push(read("recall_history"), SEMANTIC_DIFF_TOOL_DEF, GUARDED_REPLAY_STATUS_TOOL_DEF);
   if (!noDiscovery) {
     push(read("repo_map"), read("graph_search"));
   }

@@ -36,6 +36,7 @@ import {
 import { toolLspDiagnostics } from "./tools/lsp.ts";
 import { toolTypeCheck } from "./tools/verify.ts";
 import { toolAskUser, toolReportBlocker, toolSemanticDiff, toolSubmitReport, toolWebFetch, toolWebSearch } from "./tools/misc.ts";
+import { getGuardedReplayStatus } from "./decision-replay-store.ts";
 import {
   toolForgetMemory,
   toolListMemories,
@@ -426,6 +427,17 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
       // ── NEW: Semantic diff ──
       case "semantic_diff":
         return await toolSemanticDiff(ctx, str(args.filePath), str(args.against ?? "HEAD"));
+
+      // ── Guarded replay status (upstream harnessmm_status equivalent) ──
+      case "harnessmm_status": {
+        if (Object.keys(args).length !== 0) return fail("harnessmm_status 不接受参数。");
+        const status = getGuardedReplayStatus(
+          ctx.workspaceRoot,
+          ctx.sessionId,
+          process.env.OWNCODER_GUARDED_REPLAY !== "0",
+        );
+        return ok(JSON.stringify({ enabled: status.enabled, ...status.counters }));
+      }
 
       // ── Handoff: end the turn and return control to the user ──
       case "report_blocker":
