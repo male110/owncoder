@@ -9,6 +9,7 @@ import type { DocumentMetadata, DocumentWorkflowState, DocumentType } from "./ty
 const PHASE_OF_TOOL: Record<string, DocumentType> = {
   save_spec: "spec",
   save_design: "design",
+  save_tasks: "tasks",
 };
 
 export function specPhaseOfTool(toolName: string): DocumentType | undefined {
@@ -35,9 +36,8 @@ export function documentIntentContext(state: DocumentWorkflowState): string {
 }
 
 /**
- * Build the workflow state update for a save_spec / save_design tool call,
- * preserving previous documents and recording the one just saved.
- * The tasks phase mapping is kept for legacy persisted states.
+ * Build the workflow state update for a save_spec / save_design / save_tasks
+ * tool call, preserving previous documents and recording the one just saved.
  */
 export function buildSpecWorkflowUpdate(
   document: { feature: string; path: string; phase: DocumentType },

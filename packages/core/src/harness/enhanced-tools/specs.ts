@@ -1,6 +1,6 @@
 import type { ToolDef } from "@owncoder/llm";
 
-// ── Spec workflow tools (Kiro-style spec → design) ─
+// ── Spec workflow tools (Kiro-style spec → design → tasks) ─
 
 export const SAVE_SPEC_TOOL_DEF: ToolDef = {
   type: "function",
@@ -8,7 +8,7 @@ export const SAVE_SPEC_TOOL_DEF: ToolDef = {
     name: "save_spec",
     description:
       "Save the requirements document (WHAT to build) to docs/<feature>-requirement.md and PAUSE for review. " +
-      "Use first in the spec → design chain. Do not write design.md in the same turn.",
+      "Use first in the spec → design → tasks chain. Do not write design.md or tasks.md in the same turn.",
     parameters: {
       type: "object",
       properties: {
@@ -17,7 +17,7 @@ export const SAVE_SPEC_TOOL_DEF: ToolDef = {
           type: "string",
           description:
             "Requirements markdown ONLY: goals, scope, user stories, requirements with optional R1/FR1 identifiers (EARS format is recommended, not required), acceptance criteria, constraints. " +
-            "NO technical design — architecture, interfaces, data models, file layouts and task lists belong in design.md and will be rejected",
+            "NO technical design — architecture, interfaces, data models, file layouts and task lists belong in design.md/tasks.md and will be rejected",
         },
       },
       required: ["feature", "content"],
@@ -42,6 +42,31 @@ export const SAVE_DESIGN_TOOL_DEF: ToolDef = {
             "Explain module boundaries, key flows, interfaces, data models, error handling, implementation order and verification. " +
             "Include all remaining implementation-relevant open questions in this same document (假设与待确认), with their impact, proposed defaults if any, and when confirmation is needed. Do not leave them only in research notes or chat, and do not treat unanswered questions as decisions. " +
             "Organize the document with Markdown headings or another clear structure. It must contain a concrete technical design covering architecture and module boundaries, key flows, interfaces, data models, error handling, implementation order, and verification; equivalent Chinese or English headings are acceptable, and do not omit these details even if the document uses a different section layout. If the requirements define R/FR identifiers, trace each in the design (unknown or missing references are rejected).",
+        },
+      },
+      required: ["feature", "content"],
+    },
+  },
+};
+
+export const SAVE_TASKS_TOOL_DEF: ToolDef = {
+  type: "function",
+  function: {
+    name: "save_tasks",
+    description:
+      "Save the implementation task list to the session-private .owncoder/specs/.../tasks.md and PAUSE for review. Execution starts only through the 执行 or 全部执行 buttons in the preview. " +
+      "Draft it from the saved design. Numbered markdown checkboxes; each task references the design.",
+    parameters: {
+      type: "object",
+      properties: {
+        feature: { type: "string", description: "Feature name" },
+        content: {
+          type: "string",
+          description:
+            "Kiro-style tasks markdown: checkbox list (\"- [ ]\" or \"N. [ ]\"), ordered by dependency. " +
+            "Each task must include: 依赖: (dependencies), 文件: (files/modules), 实现: (implementation requirements), 验收: (verification), 需求: R…/FR… (requirement references). " +
+            "Use the recommended design as the baseline. For an unresolved decision with no reasonable default, list a clarification task rather than scheduling the dependent implementation. " +
+            "Tasks must cover every requirement traced in the design; unknown references are rejected.",
         },
       },
       required: ["feature", "content"],

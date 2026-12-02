@@ -86,7 +86,8 @@ describe("Spec task turn persistence", () => {
     const pending = (await getSpecTaskDocument(host, path, sid))!;
     expect(pending.approvedAt).toBeNull();
     expect(pending.tasks.map((task) => task.sourceLine)).toEqual([3, 10, 17]);
-    expect(await getSpecTaskDocument(host, path, "other-session")).toBeNull();
+    // 路径不参与判定：其它会话也能只读看到这份清单，但没有审批批次。
+    expect(await getSpecTaskDocument(host, path, "other-session")).toMatchObject({ path, approvedAt: null });
     await prepareSpecTaskExecution(host, path, pending.version, sid);
     expect(vi.mocked(runAgentLoop)).not.toHaveBeenCalled();
     await expect(run("task_2", "too-soon")).rejects.toThrow(/前置任务/);

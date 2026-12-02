@@ -7,9 +7,11 @@ import { assertSessionArtifactPath, readActiveMeta, readPlanFile, sessionArtifac
 import { featureDirRel, getSpecStatus, listSpecs, phaseFileName, publicPhaseRel, readFeatureState, readSpecPhase, saveSpec, saveTasks, stageForPhase, writeFeatureState } from "./specs.ts";
 import { toolSaveDesign } from "./harness/tools/save-design.ts";
 import { toolSaveSpec } from "./harness/tools/save-spec.ts";
+import { toolSaveTasks } from "./harness/tools/save-tasks.ts";
 import { executeTool } from "./harness/execute.ts";
 import { buildSpecWorkflowUpdate } from "./harness/loop/document-workflow.ts";
 import { prepareSpecTaskExecution } from "./session-specs.ts";
+import { readSpecTaskDocument } from "./spec-task-document.ts";
 import { readSpecDesignSnapshot, readSpecRequirementsSnapshot } from "./harness/loop/spec-design-intent.ts";
 import { createSessionRuntime } from "./session-runtime.ts";
 import type { ToolContext } from "./harness/tools/types.ts";
@@ -107,14 +109,43 @@ describe("会话产物隔离", () => {
     await expect(readSpecPhase(root, feature, "tasks", "a")).rejects.toThrow();
 
     await fs.appendFile(join(root, publicPhaseRel(feature, "design")), "\nUpdate design.\n");
-    await saveTasks(root, feature, taskList("A"), "a");
-    await writeFeatureState(root, feature, stageForPhase("tasks"), "a");
+    // save_tasks 工具：落盘 tasks.md 并写入 awaiting_tasks_approval，预览才能显示 执行/全部执行。
+    expect((await toolSaveTasks(context("a"), feature, taskList("A"))).ok).toBe(true);
     expect((await readFeatureState(root, feature, "a"))?.stage).toBe("awaiting_tasks_approval");
+    expect(await readSpecTaskDocument(root, path, "a", null)).toMatchObject({ path, approvedAt: null });
+    // .state.json 缺失或会话不一致时仍返回待批准文档，否则渲染层拿不到 specTaskDocument、执行按钮不出现。
+    await fs.rm(join(root, featureDirRel(feature, "a"), ".state.json"));
+    expect(await readSpecTaskDocument(root, path, "a", null)).toMatchObject({ path, approvedAt: null, tasks: expect.arrayContaining([expect.objectContaining({ status: "pending" })]) });
+    await fs.writeFile(join(root, featureDirRel(feature, "a"), ".state.json"), JSON.stringify({ sessionId: "stale", feature, stage: "approved", updatedAt: "" }));
+    expect(await readSpecTaskDocument(root, path, "a", null)).toMatchObject({ path, approvedAt: null });
+    // 明确处于需求/设计评审阶段时才拦截。
+    await writeFeatureState(root, feature, "awaiting_design_approval", "a");
+    expect(await readSpecTaskDocument(root, path, "a", null)).toBeNull();
     await saveTasks(root, "other", taskList("Other"), "a");
     await expect(readSpecPhase(root, feature, "tasks", "b")).rejects.toThrow();
     await saveTasks(root, feature, taskList("B"), "b");
     expect(await readSpecPhase(root, feature, "tasks", "a")).toContain("# A 任务");
     expect(await readSpecPhase(root, feature, "tasks", "b")).toContain("# B 任务");
+  });
+
+  it("会话目录之外、以 tasks.md 结尾的文档按待批准清单展示，其它文档不识别", async () => {
+    const path = "docs/codex-plus-ai-coding-tool-tasks.md";
+    await fs.mkdir(join(root, "docs"), { recursive: true });
+    await fs.writeFile(join(root, path), taskList("外部"));
+    const document = await readSpecTaskDocument(root, path, "a", null);
+    expect(document).not.toBeNull();
+    expect(document?.tasks.length).toBeGreaterThan(0);
+    expect(document?.tasks.every((task) => task.status === "pending")).toBe(true);
+    // 文件不存在、越出工作区或文件名不以 tasks.md 结尾时都视为没有任务清单。
+    expect(await readSpecTaskDocument(root, "docs/missing-tasks.md", "a", null)).toBeNull();
+    expect(await readSpecTaskDocument(root, "docs/design.md", "a", null)).toBeNull();
+    await fs.writeFile(join(root, "docs/design.md"), "# 设计");
+    expect(await readSpecTaskDocument(root, "docs/design.md", "a", null)).toBeNull();
+    // 路径不参与判定：其它会话目录下的 tasks.md 同样识别（只读展示），design.md 仍不识别。
+    const foreign = `${sessionArtifactDir("specs", "b")}/login/tasks.md`;
+    await saveTasks(root, "login", taskList("B"), "b");
+    expect(await readSpecTaskDocument(root, foreign, "a", null)).toMatchObject({ path: foreign, approvedAt: null });
+    expect(await readSpecTaskDocument(root, `${sessionArtifactDir("specs", "b")}/login/design.md`, "a", null)).toBeNull();
   });
 
   it("两个保存工具在写开关关闭时仍接受空正文", async () => {
