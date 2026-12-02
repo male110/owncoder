@@ -192,6 +192,102 @@ function dedupeHistoryTurns(turns: ChatTurnDto[]): ChatTurnDto[] {
   });
 }
 
+/**
+ * 把每轮 user 行的 turnId 传播到本轮后续行。runtime 尾部历史只有 user 行带
+ * turnId（assistant/tool 行不带），而 SQLite 分页投影会给每行都盖上 turnId；
+ * 两种来源混在同一数组时，必须先归一才能按「轮」去重。
+ */
+function stampRoundTurnIds(turns: ChatTurnDto[]): ChatTurnDto[] {
+  let current: string | undefined;
+  return turns.map((turn) => {
+    if (turn.role === "user") current = turn.turnId;
+    if (turn.turnId || !current) return turn;
+    return { ...turn, turnId: current };
+  });
+}
+
+export type HistoryPageMode = "older" | "latest";
+
+export interface MergedHistoryPage {
+  turns: ChatTurnDto[];
+  /** 合并后历史里是否仍保留着页面之外的更早轮（已加载的更早页）。 */
+  hasOlderPages: boolean;
+}
+
+/**
+ * 把一页 SQLite 分页结果合并进当前历史（分页单位是「轮」，同一轮的
+ * user/assistant/tool 行共享 turnId）。
+ * - "older"：游标之前的一页，整页放到最前；当前历史里若已存在同一轮
+ *   （history 来自 runtime 尾部或被 applyChatResult 重写过），按 turnId 整轮去重。
+ * - "latest"：最近一页（首页）。当前历史中属于这些轮的行全部换成页面版本；
+ *   已加载的更早页保留在前，页面之外的行（正在执行的轮、尚无 turnId 的
+ *   乐观行）保留在后。
+ */
+export function mergeHistoryPage(
+  current: ChatTurnDto[],
+  page: ChatTurnDto[],
+  mode: HistoryPageMode,
+): MergedHistoryPage {
+  if (page.length === 0) return { turns: current, hasOlderPages: false };
+  const base = stampRoundTurnIds(current);
+  const incoming = stampRoundTurnIds(page);
+  const pageTurns = new Set(incoming.map((t) => t.turnId).filter(Boolean));
+  const inPage = (t: ChatTurnDto) => t.turnId != null && pageTurns.has(t.turnId);
+  const overlaps = base.some(inPage);
+
+  if (mode === "older") {
+    if (!overlaps) return { turns: [...incoming, ...base], hasOlderPages: true };
+    // 页面与已有历史重叠时原地替换：在第一处重叠轮的位置插入整页，
+    // 之后的重叠轮全部丢弃，保证顺序是 旧页 → 当前页 → 更新的轮。
+    const out: ChatTurnDto[] = [];
+    let inserted = false;
+    for (const t of base) {
+      if (inPage(t)) {
+        if (!inserted) {
+          out.push(...incoming);
+          inserted = true;
+        }
+        continue;
+      }
+      out.push(t);
+    }
+    return { turns: out, hasOlderPages: true };
+  }
+
+  // 首页与当前历史无重叠（例如只剩乐观行，或首页轮次已全部更新）：
+  // base 里有 turnId 的行只能是已加载的更早页，必须排在首页之前；
+  // 没有 turnId 的是尚未落盘的乐观行，排在最后。
+  if (mode === "latest" && !overlaps) {
+    const older = base.filter((t) => t.turnId != null);
+    const pending = base.filter((t) => t.turnId == null);
+    return { turns: [...older, ...incoming, ...pending], hasOlderPages: older.length > 0 };
+  }
+
+  // 页面与已有历史重叠：在第一处重叠轮的位置插入整页，之后的重叠轮全部丢弃。
+  const firstMatch = base.findIndex(inPage);
+  const out: ChatTurnDto[] = [];
+  let hasOlderPages = false;
+  let inserted = false;
+  for (let i = 0; i < base.length; i++) {
+    const t = base[i]!;
+    if (inPage(t)) {
+      if (!inserted) {
+        out.push(...incoming);
+        inserted = true;
+      }
+      continue;
+    }
+    if (mode === "latest" && i < firstMatch) {
+      // 页面之前的行：有 turnId 的是已加载的更早页，保留；
+      // 没有 turnId 的只能是 legacy 投影（首页已含其完整版本），丢弃避免重复。
+      if (!t.turnId) continue;
+      hasOlderPages = true;
+    }
+    out.push(t);
+  }
+  return { turns: out, hasOlderPages };
+}
+
 function emptyRuntime(): ChatSessionRuntime {
   return {
     history: [],
@@ -460,6 +556,8 @@ export interface ChatActions {
   /** Remove every ChatTurn row belonging to one durable turn (user input + reply pair). */
   removeTurnFromHistory: (turnId: string, sessionId?: string) => void;
   prependHistory: (turns: ChatTurnDto[], beforeSeq: number | null, hasMore: boolean, sessionId?: string) => void;
+  /** 用最近一页替换历史并重置分页游标（会话切换 / applyOpened 使用）。 */
+  replaceHistoryPage: (turns: ChatTurnDto[], beforeSeq: number | null, hasMore: boolean, sessionId?: string) => void;
   setHistoryPageState: (patch: Partial<Pick<ChatSessionRuntime, "historyBeforeSeq" | "historyHasMore" | "historyLoading">>, sessionId?: string) => void;
   setSending: (v: boolean, sessionId?: string) => void;
   /** 标记「正在停止…」窗口：此窗口内允许删除尚无 turnId 的乐观用户行。 */
@@ -706,15 +804,39 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
       return applyRuntime(s, sid, { history });
     }),
 
+  /**
+   * 把「加载更早」拿到的一页合并进历史：分页单位是轮，同一轮的行共享
+   * turnId；当前历史里已有同一轮（history 来自 runtime 尾部或被
+   * applyChatResult 重写过）时按 turnId 整轮去重，再把页面放到最前。
+   * 旧实现是纯 prepend + `role:id:content` 去重，页面与已有历史重叠时
+   * 同一轮会因投影差异被复制一份塞到顶部，造成重复/错位。
+   */
   prependHistory: (turns, beforeSeq, hasMore, sid) =>
     set((s) => {
       const rt = readRuntime(s, sid);
-      const existing = new Set(rt.history.map((t) => `${t.role}:${t.id ?? ""}:${t.content}`));
-      const unique = turns.filter((t) => !existing.has(`${t.role}:${t.id ?? ""}:${t.content}`));
       return applyRuntime(s, sid, {
-        history: [...unique, ...rt.history],
+        history: mergeHistoryPage(rt.history, turns, "older").turns,
         historyBeforeSeq: beforeSeq,
         historyHasMore: hasMore,
+        historyLoading: false,
+      });
+    }),
+
+  /**
+   * 用首页（最近 N 轮）替换当前历史并重置游标。会话切换 / applyOpened
+   * 走这里，保证 history 与 historyBeforeSeq 始终同源；已经加载的更早页
+   * 保留在前，正在执行或尚未落盘的行保留在后。
+   */
+  replaceHistoryPage: (turns, beforeSeq, hasMore, sid) =>
+    set((s) => {
+      const rt = readRuntime(s, sid);
+      const merged = mergeHistoryPage(rt.history, turns, "latest");
+      const keepOlderCursor = merged.hasOlderPages && rt.historyBeforeSeq != null && beforeSeq != null
+        && rt.historyBeforeSeq < beforeSeq;
+      return applyRuntime(s, sid, {
+        history: merged.turns,
+        historyBeforeSeq: keepOlderCursor ? rt.historyBeforeSeq : beforeSeq,
+        historyHasMore: keepOlderCursor ? rt.historyHasMore : hasMore,
         historyLoading: false,
       });
     }),

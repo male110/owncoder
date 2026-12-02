@@ -13,9 +13,9 @@ import {
   taskRunPhaseLabel,
   taskRunTotalDurationMs,
 } from "../../task-run.ts";
-import { allPlanTasksCompleted, taskProgress, type TaskItem } from "../../plans.ts";
-import { formatFinalTaskReports } from "./task-reports.ts";
+import { taskProgress, type TaskItem } from "../../plans.ts";
 import type { ReactDecisionSummary } from "./types.ts";
+import { aggregateTaskReports } from "./task-report-aggregate.ts";
 import type {
   FinalizeSuccessInput,
   FinalizeTerminalInput,
@@ -73,11 +73,7 @@ export function syncLoopTask(ctx: ReActLoopContext): void {
 }
 
 function withRunState(ctx: ReActLoopContext, result: Omit<ReActReturn, "taskRunState">): ReActReturn {
-  // 如果自动修复耗尽，在最终报告末尾追加失败提示（不中断流程）。
-  let out = { ...result, taskRunState: ctx.taskRunState, decisionSummaries: ctx.decisionSummaries };
-  if (ctx.autoFixFailureSummary && out.lastAssistant) {
-    out = { ...out, lastAssistant: `${out.lastAssistant}\n\n⚠️ ${ctx.autoFixFailureSummary}` };
-  }
+  const out = { ...result, taskRunState: ctx.taskRunState, decisionSummaries: ctx.decisionSummaries };
   // turn 的 git 快照锚点：ctx 优先（loop 内建立），调用方传入的次之。
   if (ctx.turnSnapshot) {
     out.snapshotRef = ctx.turnSnapshot;
@@ -88,16 +84,6 @@ function withRunState(ctx: ReActLoopContext, result: Omit<ReActReturn, "taskRunS
 /** 最终成功路径：必须通过 canReportSuccess / sealTaskRunSuccess 门禁。 */
 export function finalizeSuccess(ctx: ReActLoopContext, result: FinalizeSuccessInput): ReActReturn {
   const originalAssistant = result.lastAssistant ?? "";
-  // 清单存在失败/未执行任务：只追加非错误的警告汇总，不再 blocked/failed 中断收尾。
-  const warning = planWarningSummary(ctx);
-  if (warning) {
-    const lastAssistant = [originalAssistant, warning].filter(Boolean).join("\n\n");
-    const last = ctx.history[ctx.history.length - 1];
-    if (last?.role === "assistant" && last.content === originalAssistant) last.content = lastAssistant;
-    else ctx.history.push({ role: "assistant", content: lastAssistant });
-    ctx.opts.onEvent?.({ type: "assistant_delta", text: originalAssistant ? `\n\n${warning}` : warning });
-    result = { ...result, lastAssistant };
-  }
   const finalized = finalizeTaskSuccess({
     taskRunState: ctx.taskRunState,
     result,
@@ -151,36 +137,15 @@ export function finalizeTerminal(
     return withRunState(ctx, result);
 }
 
-/**
- * 清单存在失败或未执行任务时的非错误警告汇总（仅进正文，不置 blocked/failed）。
- * 失败任务已放行后继并继续执行，这里只如实给出一句极简进度提示。
- */
-export function planWarningSummary(ctx: ReActLoopContext): string | undefined {
-  if (!ctx.taskDriven || ctx.opts.singleSpecTask) return undefined;
-  // 已落盘但验证未通过的任务记为 completed，仍需在此提示待修复。
-  const pendingFix = ctx.taskReports.filter((report) => report.verificationWarning);
-  if (allPlanTasksCompleted(ctx.tasks) && pendingFix.length === 0) return undefined;
-  const failedTasks = ctx.tasks.filter((task) => task.status === "failed");
-  const remaining = ctx.tasks.filter((task) => task.status !== "completed" && task.status !== "skipped" && task.status !== "failed");
-  const parts: string[] = [];
-  if (failedTasks.length) parts.push(`失败 ${failedTasks.length}`);
-  if (pendingFix.length) parts.push(`待修复 ${pendingFix.length}`);
-  if (remaining.length) parts.push(`未执行 ${remaining.length}`);
-  // 一句极短提示：不带完成计数与任务 id 清单，失败明细由逐任务报告给出。
-  return `⚠️ 任务清单未全部完成${parts.length ? `：${parts.join("、")}` : ""}。`;
-}
-
-/** 没有下一项可以执行时收尾：失败/未执行项以警告汇总进正文，不再作为错误中断。 */
+/** 没有下一项可以执行时收尾。 */
 export async function exitNoPendingTasks(ctx: ReActLoopContext): Promise<ReActReturn> {
   await persistTaskUpdate(ctx, null);
   const { done, total } = taskProgress(ctx.tasks);
-  const finalReport = formatFinalTaskReports(ctx.taskReports);
-  const warning = planWarningSummary(ctx);
-  const lastAssistant = [finalReport.trim(), warning].filter(Boolean).join("\n\n");
-  if (lastAssistant) {
-    ctx.history.push({ role: "assistant", content: lastAssistant });
-    ctx.opts.onEvent?.({ type: "assistant_delta", text: lastAssistant });
-  }
+  // 多任务：追加一次无历史、关闭思考的 LLM 聚合调用生成最终报告；
+  // 单任务保持原行为（直接取该任务的报告）。
+  const lastAssistant = ctx.taskReports.length > 1
+    ? await aggregateTaskReports(ctx)
+    : ctx.taskReports.at(-1)?.report ?? "";
   writeEventLog({
     category: "react_loop",
     message: `ReAct loop 退出: 无可执行任务 (${done}/${total})`,

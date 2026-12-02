@@ -303,9 +303,9 @@ async function loadSource(props: Parameters<typeof EditorPane>[0]) {
 
 // UI tests use the same hook harness as the Monaco lifecycle tests above.
 describe("Spec task document preview", () => {
-  it("fetches only session-scoped tasks in normal editor mode", async () => {
+  it("fetches tasks for any document named tasks.md, but not for other markdown", async () => {
     const { getSpecTaskDocument } = setupTasks();
-    for (const path of ["docs/tasks.md", ".owncoder/specs/login/tasks.md", ".owncoder/specs/sessions/scope/login/design.md"]) {
+    for (const path of ["docs/design.md", ".owncoder/specs/sessions/scope/login/design.md", "src/tasks.ts"]) {
       await loadSource({ path, sessionId: "session-a" });
       runTaskEffect();
     }
@@ -320,6 +320,26 @@ describe("Spec task document preview", () => {
     await flushTasks();
     expect(getSpecTaskDocument).toHaveBeenCalledExactlyOnceWith(scopedPath, "session-a");
     expect(findMarkdown(render(specProps))?.props.specTasksStale).toBe(false);
+  });
+
+  it("fetches tasks for a tasks.md outside the session directory", async () => {
+    const { getSpecTaskDocument } = setupTasks();
+    const path = "docs/codex-plus-ai-coding-tool-tasks.md";
+    const props = { path, sessionId: "session-a" };
+    await loadSource(props);
+    runTaskEffect();
+    await flushTasks();
+    expect(getSpecTaskDocument).toHaveBeenCalledExactlyOnceWith(path, "session-a");
+  });
+
+  it("fetches tasks for a tasks.md inside another session directory", async () => {
+    const { getSpecTaskDocument } = setupTasks();
+    const path = ".owncoder/specs/sessions/other/login/tasks.md";
+    const props = { path, sessionId: "session-a" };
+    await loadSource(props);
+    runTaskEffect();
+    await flushTasks();
+    expect(getSpecTaskDocument).toHaveBeenCalledExactlyOnceWith(path, "session-a");
   });
 
   it("refreshes on live metadata changes, reload, and successful save, and rejects a mismatched saved version", async () => {

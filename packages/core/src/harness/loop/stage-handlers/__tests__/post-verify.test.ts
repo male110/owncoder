@@ -185,6 +185,7 @@ describe("runPostVerify → TaskRunState / 成功门禁", () => {
     expect(state.taskRunState?.phase).toBe("completed");
     expect(state.taskRunState?.verification.status).toBe("failed");
     expect(state.taskRunState?.metrics.terminalReason).toMatch(/验证未通过（改动已落盘，待修复）/);
+    expect(state.lastAssistant).toBe("看起来完成了");
     expect(messages.some((m) => String(m.content).includes("Final Verification Report"))).toBe(true);
     expect(memory.addError).toHaveBeenCalled();
     expect(opts.onEvent).toHaveBeenCalledWith(

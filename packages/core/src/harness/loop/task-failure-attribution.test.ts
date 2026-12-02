@@ -86,7 +86,7 @@ describe("advanceTask — 无关验证失败不判 failed、不级联阻塞下�
     expect(ctx.tasks[0]!.status).toBe("completed");
     expect(ctx.tasks[0]!.failureKind).toBeUndefined();
     expect(ctx.taskReports[0]!.failureAttribution).toBe("unrelated");
-    expect(ctx.tasks[0]!.result).toContain("验证未通过（改动已落盘，待修复）");
+    expect(ctx.tasks[0]!.result).toBe("测试失败：6 个用例未通过，与基线一致（pre-existing failures）。");
   });
 
   it("归因未确证（unknown）的测试失败：同样不判 failed，标注不确定性", async () => {
@@ -99,7 +99,7 @@ describe("advanceTask — 无关验证失败不判 failed、不级联阻塞下�
     });
     expect(ctx.tasks[0]!.status).toBe("completed");
     expect(ctx.taskReports[0]!.failureAttribution).toBe("unknown");
-    expect(ctx.tasks[0]!.result).toContain("验证未通过（改动已落盘，待修复）");
+    expect(ctx.tasks[0]!.result).toBe("测试失败：3 个用例未通过。");
   });
 
   it("无关失败不级联阻塞下游：t2 仍被选中执行", async () => {
@@ -134,7 +134,7 @@ describe("advanceTask — 确证回归/交付物缺失仍判 failed", () => {
     expect(ctx.tasks[0]!.status).toBe("completed");
     expect(ctx.taskReports[0]!.verificationWarning).toBe("verification");
     expect(ctx.taskReports[0]!.failureAttribution).toBe("regression");
-    expect(ctx.tasks[0]!.result).toContain("验证未通过（改动已落盘，待修复）");
+    expect(ctx.tasks[0]!.result).toBe("测试失败：src/a.ts 中 3 个用例未通过。");
   });
 
   it("交付物缺失（无落盘的实现失败）：仍判 failed", async () => {

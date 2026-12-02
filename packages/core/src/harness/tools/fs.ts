@@ -28,6 +28,7 @@ export { toolProjectDeps } from "./project-deps.ts";
 export { toolSaveExperience } from "./save-experience.ts";
 export { toolSaveSpec } from "./save-spec.ts";
 export { toolSaveDesign } from "./save-design.ts";
+export { toolSaveTasks } from "./save-tasks.ts";
 export { toolListSpecs } from "./list-specs.ts";
 export { toolAnalyzeIssue } from "./analyze-issue.ts";
 export { toolGraphSearch } from "./graph-search.ts";

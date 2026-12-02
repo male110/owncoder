@@ -2,13 +2,13 @@
  * 任务失败不中断清单的行为测试：
  * - t1 失败（含 implementation / verification）后 t2…t6 仍被依次执行；
  * - 依赖上游失败的下游任务不被「未满足的依赖」跳过；
- * - 收尾结果不是 blocked/failed 错误，而是带失败明细的警告汇总。
+ * - 收尾结果不是 blocked/failed 错误，正文保持最后一条任务报告原文。
  */
 import { describe, expect, it } from "vitest";
 import { createReasoningTrace } from "../agent-reasoning.ts";
 import type { TaskItem } from "../../plans.ts";
 import { advanceTask } from "./react-text-branch.ts";
-import { exitNoPendingTasks, finalizeSuccess, planWarningSummary } from "./react-finalize.ts";
+import { exitNoPendingTasks, finalizeSuccess } from "./react-finalize.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 import type { LoopState } from "./termination.ts";
 
@@ -111,8 +111,7 @@ describe("advanceTask — 已执行且落盘的任务不标记 failed", () => {
     expect(outcome.kind).toBe("continue");
     expect(ctx.tasks[0]!.status).toBe("completed");
     expect(ctx.tasks[0]!.failureKind).toBeUndefined();
-    expect(ctx.tasks[0]!.result).toContain("测试失败：3 个用例未通过");
-    expect(ctx.tasks[0]!.result).toContain("改动已落盘");
+    expect(ctx.tasks[0]!.result).toBe("测试失败：3 个用例未通过。");
     expect(ctx.taskReports[0]!.status).toBe("completed");
     expect(ctx.taskReports[0]!.verificationWarning).toBe("verification");
     expect(ctx.currentTask?.id).toBe("t2");
@@ -148,7 +147,7 @@ describe("advanceTask — 已执行且落盘的任务不标记 failed", () => {
     expect(ctx.tasks[1]!.status).toBe("failed");
   });
 
-  it("落盘待修复项进入非错误警告汇总，且不出现旧中断文案", async () => {
+  it("落盘待修复项保留结构化警告，不改写报告正文", async () => {
     const tasks = makeSixTasks();
     for (const t of tasks) t.status = "completed";
     const ctx = makeCtx(tasks);
@@ -157,47 +156,15 @@ describe("advanceTask — 已执行且落盘的任务不标记 failed", () => {
       taskId: "t1", executionGuidance: "执行 t1", status: "completed",
       verificationWarning: "verification", report: "测试失败：3 个用例未通过。",
     });
-    const summary = planWarningSummary(ctx);
-    expect(summary).toContain("待修复 1");
-    expect(summary).not.toContain("任务清单未完成");
-    expect(summary).not.toContain("/6");
     const result = finalizeSuccess(ctx, { lastAssistant: "本轮报告", aborted: false, correctionCount: 0 });
     expect(result.blocked).toBeFalsy();
     expect(result.successRejected).toBeFalsy();
-    expect(result.lastAssistant).toContain("待修复");
+    expect(result.lastAssistant).toBe("本轮报告");
   });
 });
 
-describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非错误", () => {
-  it("失败明细以非错误警告汇总，不再输出「任务清单未完成/未满足的依赖」", () => {
-    const tasks = makeSixTasks();
-    tasks[0]!.status = "failed";
-    tasks[0]!.failureKind = "implementation";
-    tasks[0]!.result = "无法完成：入口文件不存在。";
-    tasks[1]!.status = "completed";
-    tasks[2]!.status = "failed";
-    tasks[2]!.failureKind = "verification";
-    const ctx = makeCtx(tasks);
-    ctx.currentTask = null;
-    const summary = planWarningSummary(ctx);
-    expect(summary).toBeDefined();
-    expect(summary).not.toContain("完成 1/6");
-    expect(summary).not.toContain("/6");
-    expect(summary).toContain("失败 2");
-    expect(summary).toContain("未执行 3");
-    expect(summary).not.toContain("任务清单未完成");
-    expect(summary).not.toContain("未满足的依赖");
-  });
-
-  it("全部完成时不产生警告", () => {
-    const tasks = makeSixTasks();
-    for (const t of tasks) t.status = "completed";
-    const ctx = makeCtx(tasks);
-    ctx.currentTask = null;
-    expect(planWarningSummary(ctx)).toBeUndefined();
-  });
-
-  it("exitNoPendingTasks 收尾：结果非 blocked/aborted，警告进入正文", async () => {
+describe("finalizeSuccess — 失败清单不改写报告正文", () => {
+  it("exitNoPendingTasks 收尾：结果非 blocked/aborted，正文为最后任务报告", async () => {
     const tasks = makeSixTasks();
     tasks[0]!.status = "failed";
     tasks[0]!.failureKind = "implementation";
@@ -214,11 +181,7 @@ describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非�
     expect(result.aborted).toBe(false);
     expect(result.successRejected).toBeFalsy();
     expect(result.blockedReason).toBeUndefined();
-  expect(result.lastAssistant).toContain("（任务失败）");
-  expect(result.lastAssistant).toContain("失败 1");
-  expect(result.lastAssistant).not.toContain("1/6");
-  expect(result.lastAssistant).not.toContain("任务清单未完成");
-    expect(result.lastAssistant).not.toContain("t2 完成");
+    expect(result.lastAssistant).toBe("t2 完成");
   });
 
   it("finalizeSuccess 对失败清单不再返回 blocked/failed 终态", () => {
@@ -231,7 +194,6 @@ describe("planWarningSummary / finalizeSuccess — 失败汇总是警告而非�
     const result = finalizeSuccess(ctx, { lastAssistant: "本轮报告", aborted: false, correctionCount: 0 });
     expect(result.blocked).toBeFalsy();
     expect(result.blockedReason).toBeUndefined();
-    expect(result.lastAssistant).toContain("本轮报告");
-    expect(result.lastAssistant).toContain("⚠️ 任务清单未全部完成");
+    expect(result.lastAssistant).toBe("本轮报告");
   });
 });

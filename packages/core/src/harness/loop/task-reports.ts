@@ -40,60 +40,6 @@ export function isolateMessagesForNextTask(
   messages.splice(keep);
 }
 
-/** 去掉报告内重复段落后的正文。 */
-function dedupeParagraphs(report: string): string {
-  const paragraphs = report
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.trim())
-    .filter(Boolean);
-  return [...new Set(paragraphs)].join("\n\n");
-}
-
-/**
- * Compose the final user-visible report.
- * 全部成功时只保留最后一条结论（不逐任务铺开）；存在失败/待修复任务时
- * 逐任务保留并附一行简短标注，避免把失败静默吞掉。
- */
-export function formatFinalTaskReports(reports: readonly TaskReport[]): string {
-  const latestByTask = new Map<string, TaskReport>();
-  for (const report of reports) latestByTask.set(report.taskId, report);
-  const retained = [...latestByTask.values()];
-
-  const hasIssues = retained.some((report) => report.status === "failed" || report.verificationWarning);
-  if (!hasIssues) {
-    const last = retained[retained.length - 1];
-    return last ? dedupeParagraphs(last.report) : "";
-  }
-
-  const seenReports = new Set<string>();
-  const finalReports: string[] = [];
-  for (const report of retained) {
-    // 存在失败/待修复任务时，成功任务的报告不再逐条铺开（完成进度由警告汇总给出）。
-    const isIssue = report.status === "failed" || Boolean(report.verificationWarning);
-    if (!isIssue) continue;
-    const text = dedupeParagraphs(report.report);
-    const key = text.replace(/\s+/g, " ").trim();
-    // 失败但已放行后继：如实标注，避免最终汇报把它读成成功。
-    // 已落盘但验证未通过：任务算完成，只标注需要修复的警告。
-    const failureNote = report.status === "failed"
-      ? (report.failureKind === "verification" ? "（验证未通过）" : "（任务失败）")
-      : report.verificationWarning
-        ? "（验证未通过，待修复）"
-        : "";
-    if (!key) {
-      if (failureNote && !seenReports.has(failureNote)) {
-        seenReports.add(failureNote);
-        finalReports.push(failureNote);
-      }
-      continue;
-    }
-    if (seenReports.has(key)) continue;
-    seenReports.add(key);
-    finalReports.push(failureNote ? `${failureNote} ${text}` : text);
-  }
-  return finalReports.join("\n\n");
-}
-
 /**
  * 否定语境窗口：先剔除 "no error found" / "未发现 error" / "without any
  * failure" 这类**提及**错误而非报告失败的片段，再匹配失败信号——

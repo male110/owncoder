@@ -2,14 +2,14 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { chatCompletion } from "@owncoder/llm";
+import { chatCompletionStream } from "@owncoder/llm";
 import type { ModelRef } from "@owncoder/settings";
 import { prepareTurnProjectInformation } from "./harness/loop/project-information-preflight.ts";
 import type { AgentLoopOpts, TurnEventInput } from "./harness/loop/types.ts";
 import { createProjectInformationDraftCoordinator } from "./project-information-draft.ts";
 import { readWorkspaceProjectInformation } from "./project-information.ts";
 
-vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletion: vi.fn() }));
+vi.mock("@owncoder/llm", async (original) => ({ ...await original<typeof import("@owncoder/llm")>(), chatCompletionStream: vi.fn() }));
 
 let root: string;
 beforeEach(async () => {
@@ -24,14 +24,14 @@ it("起草期间通过既有回合通道透出阶段、思考与只读工具事�
   await mkdir(join(root, "src"), { recursive: true });
   await writeFile(join(root, "src", "main.ts"), "export {};\n");
   const events: TurnEventInput[] = [];
-  vi.mocked(chatCompletion).mockImplementation(async (_model, messages, config) => {
+  vi.mocked(chatCompletionStream).mockImplementation(async (_model, messages, config) => {
     config?.onThinkingDelta?.("先看根目录");
     const round = messages.filter(({ role }) => role === "assistant").length;
     const message = round === 0
       ? { role: "assistant", content: null, tool_calls: [{ id: "root", type: "function" as const,
         function: { name: "list_dir", arguments: JSON.stringify({ path: "." }) } }] }
       : { role: "assistant", content: JSON.stringify({ workspace: { overview: ["演示仓库"] }, facts: [{ entry: "src/" }] }) };
-    return { choices: [{ message }] } as Awaited<ReturnType<typeof chatCompletion>>;
+    return { choices: [{ message }] } as Awaited<ReturnType<typeof chatCompletionStream>>;
   });
   const opts = {
     workspaceRoot: root, sessionId: "s", turnId: "t", userMessage: "介绍这个项目",

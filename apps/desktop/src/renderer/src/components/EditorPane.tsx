@@ -103,8 +103,9 @@ function isMarkdownPath(path: string): boolean {
   return path.split(".").pop()?.toLowerCase() === "md";
 }
 
-function isScopedSpecTasksPath(path: string): boolean {
-  return /^\.owncoder\/specs\/sessions\/[^./\\][^/\\]*\/[^./\\][^/\\]*\/tasks\.md$/.test(path);
+/** 只看文件名：任何以 tasks.md 结尾的文档都按任务清单处理，不要求位于会话目录。 */
+function isTasksDocumentPath(path: string): boolean {
+  return path.endsWith("tasks.md");
 }
 
 async function textDigest(text: string): Promise<string> {
@@ -190,7 +191,7 @@ export function EditorPane({
   const monacoTheme = theme === "light" ? "vs" : "vs-dark";
   const isMarkdown = useMemo(() => isMarkdownPath(path), [path]);
   const dirty = value !== original;
-  const isSpecTasks = isScopedSpecTasksPath(path);
+  const isSpecTasks = isTasksDocumentPath(path);
   const taskSessionId = isSpecTasks ? sessionId : undefined;
   const taskScope = taskSessionId ? JSON.stringify([path, taskSessionId]) : null;
   const matchingPlan = activePlanMeta?.path === path ? activePlanMeta : null;

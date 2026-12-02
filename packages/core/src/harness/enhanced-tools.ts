@@ -44,6 +44,7 @@ import { SAVE_EXPERIENCE_TOOL_DEF } from "./enhanced-tools/experience.ts";
 import {
   SAVE_SPEC_TOOL_DEF,
   SAVE_DESIGN_TOOL_DEF,
+  SAVE_TASKS_TOOL_DEF,
   LIST_SPECS_TOOL_DEF,
 } from "./enhanced-tools/specs.ts";
 import { DISPATCH_AGENT_TOOL_DEF } from "./enhanced-tools/subagent.ts";
@@ -264,7 +265,7 @@ export function allEnhancedTools(opts?: {
 
   // 12) 长尾工作流工具（观测各 ≤0.04% 或未见调用）：spec 文档链、用户记忆、
   //     experience 归档、子智能体派发、skills、SDD 清单
-  push(SAVE_SPEC_TOOL_DEF, SAVE_DESIGN_TOOL_DEF, LIST_SPECS_TOOL_DEF);
+  push(SAVE_SPEC_TOOL_DEF, SAVE_DESIGN_TOOL_DEF, SAVE_TASKS_TOOL_DEF, LIST_SPECS_TOOL_DEF);
   push(
     SAVE_MEMORY_TOOL_DEF,
     UPDATE_MEMORY_TOOL_DEF,

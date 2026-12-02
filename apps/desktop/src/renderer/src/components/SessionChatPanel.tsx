@@ -128,9 +128,8 @@ export function SessionChatPanel({
     }
   }, [historyBeforeSeq, historyHasMore, historyLoading, sessionId]);
 
-  // If the session already has messages but pagination was never initialized
-  // (e.g. history arrived via sendChat result rather than getChatHistoryPage),
-  // fetch the page cursor once so "加载更早消息" can appear when needed.
+  // 分页从未初始化时（history 来自 sendChat 结果而非分页接口），拉一次首页
+  // 把 history 与游标一起对齐，"加载更早消息"才会出现在正确的位置。
   useEffect(() => {
     if (!isActive || historyLoading) return;
     if (history.length === 0) return;
@@ -147,12 +146,10 @@ export function SessionChatPanel({
         }
         const current = useChatStore.getState().bySession[sessionId];
         if (current?.historyBeforeSeq != null || current?.historyHasMore) return;
-        useChatStore.getState().setHistoryPageState(
-          {
-            historyBeforeSeq: page.beforeSeq,
-            historyHasMore: page.hasMore,
-            historyLoading: false,
-          },
+        useChatStore.getState().replaceHistoryPage(
+          page.turns,
+          page.beforeSeq,
+          page.hasMore,
           sessionId,
         );
       } catch (error) {

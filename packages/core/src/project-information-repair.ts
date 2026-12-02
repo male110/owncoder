@@ -1,14 +1,15 @@
 import {
   childProjectInformationPath,
   editProjectInformationIndex,
+  isProjectInformationCoolingDown,
   probeIndexedChildProjectInformation,
   PROJECT_INFORMATION_FILE,
   PROJECT_INFORMATION_HEADINGS,
   PROJECT_INFORMATION_SCOPE_NOTICE,
   readProjectInformationVersion,
-
-  type ProjectInformationVersion,
+  recordProjectInformationFailure,
 } from "./project-information.ts";
+import type { ProjectInformationVersion } from "./project-information.ts";
 import type { Stats } from "node:fs";
 
 type RepairCandidate = Readonly<{
@@ -34,7 +35,7 @@ function sameIdentity(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-/** 按可见索引顺序起草至多一项；此处不询问用户，也不写入文件。 */
+/** 按可见索引顺序起草至多一项；仅记录失败状态，不发布档案。 */
 export async function repairProjectInformation(workspaceRoot: string, signal?: AbortSignal): Promise<RepairCandidate | undefined> {
   if (signal?.aborted) return;
   const version = await readProjectInformationVersion(workspaceRoot);
@@ -44,7 +45,7 @@ export async function repairProjectInformation(workspaceRoot: string, signal?: A
     if (signal?.aborted) return;
     const probe = await probeIndexedChildProjectInformation(workspaceRoot, directory);
     if (signal?.aborted) return;
-    if (probe.status !== "directory-missing" && probe.status !== "child-missing") continue;
+    if (!("root" in probe)) continue;
     if (probe.root.target !== version.root.target || !sameIdentity(probe.root.info, version.root.info)) return;
     if (probe.status === "directory-missing") {
       const source = editProjectInformationIndex(version.source, id);
@@ -54,9 +55,16 @@ export async function repairProjectInformation(workspaceRoot: string, signal?: A
         reason: `已索引的子项目目录不存在：${directory}`, source, version };
     }
 
+    const targetPath = childProjectInformationPath(directory);
+    if (!targetPath || await isProjectInformationCoolingDown(workspaceRoot, targetPath)) continue;
+    if (signal?.aborted) return;
+    if (probe.status === "child-probe-failed") {
+      await recordProjectInformationFailure(workspaceRoot, targetPath);
+      continue;
+    }
     const source = draftChildSource(directory, responsibility);
 
-    return { kind: "create-child", directory, targetPath: childProjectInformationPath(directory) ?? "",
+    return { kind: "create-child", directory, targetPath,
       reason: `已索引的子项目缺少子档：${directory}`, source, version, childScope: { directory, identity: probe.identity } };
   }
 }

@@ -22,6 +22,7 @@ import {
   toolSaveSpec,
   toolListSpecs,
   toolSaveDesign,
+  toolSaveTasks,
   toolAnalyzeIssue,
   toolGraphSearch,
   toolSearchSymbols,
@@ -247,6 +248,7 @@ function truncatedPayloadMessage(name: string): string {
       return `${common} Keep each append under 50KB and split into multiple calls if needed.`;
     case "save_spec":
     case "save_design":
+    case "save_tasks":
       return (
         `${common}\n` +
         `Write the document in smaller pieces: save the first section, then extend it with append_file.`
@@ -410,6 +412,13 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
               "the JSON parser could not recover it. Please retry with the full design markdown in `content`.",
           );
         return await toolSaveDesign(ctx, str(args.feature), str(args.content));
+      case "save_tasks":
+        if (args.content == null)
+          return fail(
+            "save_tasks: `content` field is missing from the tool call arguments — " +
+              "the JSON parser could not recover it. Please retry with the full tasks markdown in `content`.",
+          );
+        return await toolSaveTasks(ctx, str(args.feature), str(args.content));
       case "list_sdd":
       case "list_specs":
         return await toolListSpecs(ctx, args.feature ? str(args.feature) : undefined);

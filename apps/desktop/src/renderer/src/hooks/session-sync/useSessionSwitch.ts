@@ -108,11 +108,7 @@ export function useSessionSwitch(
             const page = await window.owncoder.getChatHistoryPage(id, undefined, 10);
             if (!isCurrent()) return;
             if (canApplyPage() && (page.turns.length > 0 || !useChatStore.getState().bySession[id]?.history.length)) {
-              applyHistory(page.turns, id);
-              chat.setHistoryPageState(
-                { historyBeforeSeq: page.beforeSeq, historyHasMore: page.hasMore, historyLoading: false },
-                id,
-              );
+              chat.replaceHistoryPage(page.turns, page.beforeSeq, page.hasMore, id);
             }
           }
           const latestSelection = useSessionStore.getState().lastModeSelection;
