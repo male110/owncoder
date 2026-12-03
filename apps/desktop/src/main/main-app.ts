@@ -7,7 +7,7 @@ import { SettingsStore } from "./settings-store";
 import { RecentStore } from "./recent-store";
 import { ensureDefaultWorkspace, migrateWorkspaceDotDir } from "./default-workspace";
 import { SecretsStore } from "./secrets-store";
-import { disposeAllPty } from "./pty";
+import { disposeAllPty, disposePtysForWorkspace } from "./pty";
 import { registerAllHandlers, type IpcContext } from "./ipc/index";
 import { checkForUpdates } from "./updates";
 import { mt } from "./i18n";
@@ -355,10 +355,21 @@ function resolveWorkspacePath(workspaceRoot: string, inputPath: string): string 
   return resolve(workspaceRoot, inputPath);
 }
 
+/** 释放旧项目在主进程中持有的资源：终端 PTY 的 cwd 指向旧项目根，不杀掉会导致目录无法删除。 */
+function releasePreviousProject(previousRoot: string | undefined): void {
+  if (!previousRoot) return;
+  try {
+    disposePtysForWorkspace(previousRoot);
+  } catch (error) {
+    console.warn(`[workspace] Failed to close previous project terminals ${previousRoot}:`, error);
+  }
+}
+
 async function openWorkspaceRoot(root: string): Promise<{ root: string; name: string } | null> {
   if (!existsSync(root)) return null;
   migrateWorkspaceMetadata(root);
   const name = basename(root);
+  releasePreviousProject(session.getState().workspace?.root);
   settingsStore.setProjectRoot(root);
   session.setWorkflow(settingsStore.getEffective());
   await session.openWorkspace(root, name);
@@ -379,6 +390,7 @@ async function switchWorkspaceRoot(root: string): Promise<{ root: string; name: 
   if (!existsSync(root)) return null;
   migrateWorkspaceMetadata(root);
   const name = basename(root);
+  releasePreviousProject(session.getState().workspace?.root);
   settingsStore.setProjectRoot(root);
   session.setWorkflow(settingsStore.getEffective());
   // switchWorkspace 内部会 cleanupAllSessions：只清已完成会话，跳过运行中的。
