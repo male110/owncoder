@@ -369,6 +369,8 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         if (!ctx.dispatchSubagent) {
           return fail("dispatch_agent 当前不可用：宿主未提供子智能体运行环境。");
         }
+        // 唯一的类型闸门：新增类型时放宽此处与工具 enum 即可；HarnessMM 由
+        // runAgentLoop 公共路径默认注入，新类型自动继承，无需改接入代码。
         if (agentType !== "Explore") {
           return fail(`dispatch_agent 暂不支持 agent_type="${agentType}"，目前只支持 "Explore"（只读代码调研）。`);
         }

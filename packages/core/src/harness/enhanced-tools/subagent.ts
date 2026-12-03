@@ -37,6 +37,8 @@ export const DISPATCH_AGENT_TOOL_DEF: ToolDef = {
     parameters: {
       type: "object",
       properties: {
+        // 新增 agent 类型时扩展此 enum 与 execute.ts 的校验；HarnessMM 接入
+        // 位于 runAgentLoop 公共路径，新类型自动继承，禁止按类型加特判。
         agent_type: {
           type: "string",
           enum: ["Explore"],

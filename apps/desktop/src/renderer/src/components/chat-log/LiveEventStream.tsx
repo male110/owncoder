@@ -4,6 +4,7 @@ import type { LiveEvent } from "../../store/chat-store";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { LiveToolCard } from "./LiveToolCard";
 import { SubagentGroupCard } from "./SubagentGroup";
+import { assistantDisplayContent } from "./tool-call-display";
 
 // ── LiveEventStream: renders liveEvents[] in order ───────────────────────────
 
@@ -36,7 +37,7 @@ function LiveEventStreamImpl({ events }: { events: LiveEvent[] }) {
         if (!ev.text) return null;
         return (
           <div key={ev.id} className={`msg assistant${ev.streaming ? " streaming" : ""}`}>
-            <Markdown content={ev.text} />
+            <Markdown content={assistantDisplayContent(ev.text, { streaming: ev.streaming })} />
             {ev.streaming ? <span className="stream-cursor" /> : null}
           </div>
         );

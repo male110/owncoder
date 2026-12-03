@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { useChatStore, mergeHistoryPage } from "./chat-store";
+import { useChatStore, mergeHistoryPage, dropDeletedTurns } from "./chat-store";
 import type { ChatTurnDto } from "../../../preload/index";
 
 /**
@@ -136,5 +136,129 @@ describe("chat-store history pagination", () => {
     store.replaceHistoryPage([...round("t3", "q3", "a3"), ...round("t4", "q4", "a4")], 3, true, "s1");
     const rt = useChatStore.getState().bySession.s1!;
     expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t3", "t3", "t4", "t4"]);
+  });
+
+  it("removeTurnFromHistory 删除中止轮时连同中断标记行一起移除并登记墓碑", () => {
+    const store = useChatStore.getState();
+    store.setHistory(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "user", turnId: "t2", content: "q2" },
+        { role: "assistant", content: "a2 [用户已中止]" },
+        { role: "user", turnId: "t2", content: "[用户已中止]", metadata: { source: "interrupt_marker" } as never },
+      ],
+      "s1",
+    );
+    store.removeTurnFromHistory("t2", "s1");
+    let rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1"]);
+    expect(rt.deletedTurnIds).toEqual(["t2"]);
+
+    // 之后任何迟到的历史快照（sendChat 返回或分页刷新）再带回 t2，都应被丢弃
+    store.setHistory([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2")], "s1");
+    store.replaceHistoryPage([...round("t2", "q2", "a2"), ...round("t3", "q3", "a3")], 3, true, "s1");
+    rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1", "t3", "t3"]);
+    expect(rt.history.some((t) => t.turnId === "t2")).toBe(false);
+  });
+
+  it("分页刷新先于删除落盘返回时，墓碑阻止已删轮重新出现在列表末尾", () => {
+    const store = useChatStore.getState();
+    store.replaceHistoryPage([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2")], 1, true, "s1");
+    // 用户删除 t2：本地立即移除并登记墓碑，主进程物理删除尚在进行
+    store.removeTurnFromHistory("t2", "s1");
+    // 迟到的分页快照（删除尚未落盘）仍含 t2，且此时用户又发了新消息 t3
+    store.replaceHistoryPage([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2"), ...round("t3", "q3", "a3")], 1, true, "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1", "t3", "t3"]);
+  });
+
+  it("setHistory 收到 runtime 尾部快照时丢弃墓碑轮内不带 turnId 的后续行", () => {
+    const store = useChatStore.getState();
+    store.setHistory([...round("t1", "q1", "a1")], "s1");
+    store.markTurnDeleted("t2", "s1");
+    // runtime 尾部：user 行带 turnId，assistant 行不带
+    store.setHistory(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "user", turnId: "t2", content: "q2" },
+        { role: "assistant", content: "a2 [用户已中止]" },
+      ],
+      "s1",
+    );
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1"]);
+  });
+
+  it("中止轮删除后再发新消息：合并前剔除 incoming 里的墓碑轮，不带 turnId 的中止回复不会落到列表底部", () => {
+    const store = useChatStore.getState();
+    store.replaceHistoryPage([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2")], 1, true, "s1");
+    // 用户删除 t2（本地移除 + 墓碑），再发新消息 t3
+    store.removeTurnFromHistory("t2", "s1");
+    store.setHistory((h) => [...h, { role: "user", content: "q3" }], "s1");
+    // sendChat 返回的 runtime 尾部：t1、t2(已删，主进程 runtime 尚未同步)、t3；
+    // mergeIncomingHistory 会把 current 中找不到的行追加到末尾，所以必须先过滤
+    const incoming = dropDeletedTurns(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "user", turnId: "t2", content: "q2" },
+        { role: "assistant", content: "a2 [用户已中止]" },
+        { role: "user", turnId: "t3", content: "q3" },
+        { role: "assistant", id: "reply-3", content: "a3" },
+      ],
+      useChatStore.getState().bySession.s1!.deletedTurnIds,
+    );
+    store.setHistory(incoming, "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.content)).toEqual(["q1", "a1", "q3", "a3"]);
+    expect(rt.history.some((t) => t.content.includes("用户已中止"))).toBe(false);
+  });
+
+  it("墓碑轮的 user 行已被移除、其不带 turnId 的回复被追加到新轮之后时按孤儿行丢弃", () => {
+    const store = useChatStore.getState();
+    store.setHistory([...round("t1", "q1", "a1")], "s1");
+    store.markTurnDeleted("t2", "s1");
+    // 合并前先过滤 incoming：墓碑轮 t2 整轮（含不带 turnId 的 assistant 行）不会进入合并
+    const incoming = dropDeletedTurns(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "user", turnId: "t2", content: "q2" },
+        { role: "assistant", content: "a2 [用户已中止]" },
+        ...round("t3", "q3", "a3"),
+      ],
+      useChatStore.getState().bySession.s1!.deletedTurnIds,
+    );
+    expect(incoming.map((t) => t.content)).toEqual(["q1", "a1", "q3", "a3"]);
+    store.setHistory(incoming, "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.content)).toEqual(["q1", "a1", "q3", "a3"]);
+  });
+
+  it("墓碑轮的回复排在墓碑 user 行之前（孤儿行）且新轮紧随其后时不误删新轮", () => {
+    const store = useChatStore.getState();
+    store.setHistory([...round("t1", "q1", "a1")], "s1");
+    store.markTurnDeleted("t2", "s1");
+    // setHistory 对合并结果兜底：墓碑 user 行本身一定被丢弃，其后的新轮完整保留
+    store.setHistory(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "assistant", content: "a2 [用户已中止]" },
+        { role: "user", turnId: "t2", content: "q2" },
+        ...round("t3", "q3", "a3"),
+      ],
+      "s1",
+    );
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.some((t) => t.turnId === "t2")).toBe(false);
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1", "none", "t3", "t3"]);
+  });
+
+  it("有墓碑时没有孤儿行的新轮历史完整保留", () => {
+    const store = useChatStore.getState();
+    store.setHistory([...round("t1", "q1", "a1")], "s1");
+    store.markTurnDeleted("t2", "s1");
+    store.setHistory([...round("t1", "q1", "a1"), ...round("t3", "q3", "a3")], "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId)).toEqual(["t1", "t1", "t3", "t3"]);
   });
 });

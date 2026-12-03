@@ -42,6 +42,7 @@ const EMPTY_RUNTIME: ChatSessionRuntime = {
   stopping: false,
   stopFailed: false,
   pendingDelete: false,
+  deletedTurnIds: [],
 };
 
 function useSessionRuntime(sessionId: string) {
@@ -198,8 +199,10 @@ export function SessionChatPanel({
   }, [editingText, sessionId]);
 
   const onDeleteTurn = useCallback((turnId: string) => {
-    void window.owncoder.deleteChatTurn(turnId, sessionId).then((ok) => {
-      if (ok) useChatStore.getState().removeTurnFromHistory(turnId, sessionId);
+    // 墓碑先行：无论主进程删除何时落盘，之后任何迟到的历史快照都不能把这一轮带回来。
+    useChatStore.getState().removeTurnFromHistory(turnId, sessionId);
+    void window.owncoder.deleteChatTurn(turnId, sessionId).catch((error) => {
+      console.warn("[onDeleteTurn] 删除轮次失败", error);
     });
   }, [sessionId]);
 

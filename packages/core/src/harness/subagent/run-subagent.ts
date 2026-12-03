@@ -30,7 +30,11 @@ import {
 import { isRedactionEnabled, redactPromptSecrets } from "../redact.ts";
 
 export interface DispatchSubagentRequest {
-  /** 支持 "Explore"（通用只读调研）；其他值由调用方提前拒绝。 */
+  /**
+   * 支持 "Explore"（通用只读调研）；其他值由调用方提前拒绝。
+   * HarnessMM 不按此字段分支：任何类型（含未来新增）经 runAgentLoop
+   * 即自动继承 guarded replay / CHISEL_PLAN（loop.ts 公共兜底）。
+   */
   agentType: string;
   /** 派给子智能体的具体调研问题，原样作为它的 user 消息。 */
   task: string;
@@ -117,8 +121,8 @@ export interface DispatchSubagentDeps {
  */
 const EXPLORE_MAX_ITERATIONS = 40;
 
-/** 转发给父回合的事件：工具执行流（用于状态展示）与 warning/error。 */
-const FORWARDED_EVENT_TYPES = new Set(["tool_start", "tool_end", "warning", "error"]);
+/** 转发给父回合的事件：工具执行流（用于状态展示）、warning/error 与回放决策。 */
+const FORWARDED_EVENT_TYPES = new Set(["tool_start", "tool_end", "warning", "error", "guarded_replay"]);
 /** 镜像工具事件 id 前缀，避免与父循环自己的工具调用 id 冲突。 */
 const SUBAGENT_TOOL_ID_PREFIX = "subagent-tool";
 /**
@@ -297,8 +301,10 @@ export async function runExploreSubagent(
       // 跳过 context_gather / task_decompose / verify / present_changes，
       // 只跑工具循环并产出纯文本报告。
       leanPipeline: true,
-      // 转发工具执行流与 warning/error；工具事件打上子智能体来源、改写
-      // id 避免与父循环冲突，其余事件（delta/气泡）不污染主 UI。
+      // 转发工具执行流、warning/error 与 guarded_replay 决策事件（进入主
+      // 会话 conversation-stats）；工具事件打上子智能体来源、改写 id 避免
+      // 与父循环冲突，guarded_replay 无 id 需改写直接透传，其余事件
+      // （delta/气泡）不污染主 UI。
       onEvent: (ev: TurnEventInput) => {
         if (!FORWARDED_EVENT_TYPES.has(ev.type)) return;
         if (ev.type === "warning" || ev.type === "error") diagnosticForwarded = true;

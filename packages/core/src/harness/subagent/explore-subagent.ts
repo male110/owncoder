@@ -9,6 +9,13 @@
 
 import { FINAL_REPORT_CONTRACT_EN } from "../loop/report-contract.ts";
 
+/**
+ * 当前唯一注册的子智能体类型（无集中注册表）。新增类型时扩展
+ * enhanced-tools/subagent.ts 的 agent_type enum 与 execute.ts 的类型校验即可：
+ * HarnessMM（guarded replay / CHISEL_PLAN / 事件转发）的接入点全部位于
+ * runAgentLoop 公共路径（loop.ts 兜底与提示注入、react.ts 门控），
+ * 不按 agentType 分支——新类型自动继承，无需任何 per-type 特判。
+ */
 export const EXPLORE_SUBAGENT_TYPE = "Explore" as const;
 
 export interface ExplorePromptEnv {

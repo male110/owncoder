@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stripChiselPlanBlocks, stripToolCallBlocks } from "./tool-call-display";
+import { assistantDisplayContent, stripChiselPlanBlocks, stripToolCallBlocks } from "./tool-call-display";
 
 const OPEN = "<tool_call>";
 const CLOSE = "</tool_" + "call>";
@@ -35,5 +35,27 @@ describe("stripChiselPlanBlocks", () => {
 
   it("preserves ordinary assistant text without declarations", () => {
     expect(stripChiselPlanBlocks("A normal answer with `code` and **markdown**.")).toBe("A normal answer with `code` and **markdown**.");
+  });
+
+  it("keeps a literal mention of the tag in completed text", () => {
+    expect(stripChiselPlanBlocks("计划写在 " + PLAN_OPEN + " 标签里。")).toBe("计划写在 " + PLAN_OPEN + " 标签里。");
+  });
+
+  it("removes an unclosed declaration during streaming", () => {
+    expect(stripChiselPlanBlocks("先看计划。\n" + PLAN_OPEN + '{"candidates":[{"candidate_id":"A"', { streaming: true })).toBe("先看计划。");
+  });
+
+  it("removes closed declarations and the unclosed tail together during streaming", () => {
+    expect(stripChiselPlanBlocks(planBlock + "\n说明\n" + PLAN_OPEN + '{"cand', { streaming: true })).toBe("\n说明");
+  });
+});
+
+describe("assistantDisplayContent", () => {
+  it("strips tool call and plan blocks for display", () => {
+    expect(assistantDisplayContent("Before " + block + "\n" + planBlock + "\nAfter")).toBe("Before \nAfter");
+  });
+
+  it("strips an unclosed plan block in streaming text", () => {
+    expect(assistantDisplayContent("计划。\n" + PLAN_OPEN + '{"candidates":[', { streaming: true })).toBe("计划。");
   });
 });

@@ -3,6 +3,7 @@ import type { ChatTurnDto } from "../../../../preload/index";
 import { Markdown } from "../Markdown";
 import { useI18n } from "../../i18n";
 import { LiveToolCard } from "./LiveToolCard";
+import { assistantDisplayContent } from "./tool-call-display";
 
 // ── ProcessSteps: 已完成轮次的过程步骤（工具链 + 中间过程文本）折叠控件 ──────
 
@@ -40,7 +41,7 @@ function ProcessStepsImpl({ items }: { items: ChatTurnDto[] }) {
             }
             return (
               <div key={key} className="process-step-text">
-                <Markdown content={it.content} showCopy={false} />
+                <Markdown content={assistantDisplayContent(it.content)} showCopy={false} />
               </div>
             );
           })}

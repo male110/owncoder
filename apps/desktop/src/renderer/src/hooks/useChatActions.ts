@@ -15,6 +15,7 @@ import { resolveComposerDraftText, useUiStore } from "../store/ui-store";
 import { isVerificationGateError, toAppError } from "../components/ErrorBanner";
 import { isDefaultSessionTitle } from "../utils/sessionTitle";
 import { sealLiveEventsAfterTurn } from "./apply-chat-event";
+import { dropDeletedTurns } from "../store/chat-store";
 import {
   dequeueMessage,
   enqueueMessage,
@@ -242,8 +243,12 @@ export function useChatActions(deps: {
     // at least as complete as what we currently have; otherwise keep the
     // existing history (the assistant's streamed response is still visible
     // in the just-sealed liveEvents on the caller side).
-    const incoming = res.history.filter(
-      (t) => !(t.role === "assistant" && t.content.startsWith("Error:")),
+    // 墓碑轮的行必须在合并前从 incoming 里剔除：mergeIncomingHistory 会把
+    // current 中找不到的行追加到末尾，一旦墓碑轮的 user 行已本地移除，它
+    // 不带 turnId 的 assistant 行就会以孤儿行形式落到列表底部。
+    const incoming = dropDeletedTurns(
+      res.history.filter((t) => !(t.role === "assistant" && t.content.startsWith("Error:"))),
+      useChatStore.getState().bySession[sid]?.deletedTurnIds ?? [],
     );
     const returnedUser = lastUserTurn(incoming);
     const incomingHasNewUser = returnedUser !== undefined &&
@@ -260,13 +265,19 @@ export function useChatActions(deps: {
     let merged = mergeIncomingHistory(currentHistory, incoming);
 
     const tailTurnId = returnedUser?.turnId;
-    if (wasPendingDelete && optimisticUser && incomingHasNewUser && tailTurnId) {
+    // pendingDelete 为真时无论乐观行是否存在（regenerate 不传 optimisticUser），
+    // 都裁掉返回历史里的当前轮并补做物理删除；否则被中止轮会原样留在历史里。
+    if (wasPendingDelete && incomingHasNewUser && tailTurnId) {
       // 只删除已落盘的当前轮。若取消发生在落盘前，返回历史的最后一轮是上一轮。
       const start = merged.findIndex((turn) => turn.role === "user" && turn.turnId === tailTurnId);
       if (start >= 0) merged = merged.slice(0, start);
-      void window.owncoder.deleteChatTurn(tailTurnId, sid).catch((error) => {
+      // 墓碑先行：即使下面的分页刷新先于删除落盘返回，也不会把这一轮带回来。
+      chat.markTurnDeleted(tailTurnId, sid);
+      try {
+        await window.owncoder.deleteChatTurn(tailTurnId, sid);
+      } catch (error) {
         console.warn("[applyChatResult] 补删被中止轮失败", error);
-      });
+      }
     }
 
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);

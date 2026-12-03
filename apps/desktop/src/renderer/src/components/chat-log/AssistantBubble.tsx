@@ -2,7 +2,7 @@ import { useEffect, useState, memo } from "react";
 import type { ChatTurnDto, TurnEventStatsDto } from "../../../../preload/index";
 import { Markdown } from "../Markdown";
 import { useI18n } from "../../i18n";
-import { stripChiselPlanBlocks, stripToolCallBlocks } from "./tool-call-display";
+import { assistantDisplayContent } from "./tool-call-display";
 
 /** 旧会话正文末尾可能残留 plan_saved 标记，渲染前剥离（不再展示任何计划 UI）。 */
 const LEGACY_PLAN_MARKER = /\n*<!--plan_saved:[\s\S]*?-->\s*$/;
@@ -43,7 +43,7 @@ function AssistantBubbleImpl({
     return () => { cancelled = true; };
   }, [sessionId, turn.eventStats, turn.turnId]);
 
-  const displayContent = stripChiselPlanBlocks(stripToolCallBlocks(turn.content)).replace(LEGACY_PLAN_MARKER, "").trimEnd();
+  const displayContent = assistantDisplayContent(turn.content).replace(LEGACY_PLAN_MARKER, "").trimEnd();
   const primaryFallbackReason = Object.entries(stats?.guardedReplay.byReason ?? {})
     .sort(([, left], [, right]) => right - left)[0]?.[0];
   const replaySavings = stats?.guardedReplaySavings;

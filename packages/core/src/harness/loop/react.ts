@@ -288,10 +288,11 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   const totalIterBound = ctx.taskDriven ? maxIter * Math.max(ctx.tasks.length, 1) : maxIter;
   // 会话级生存期（projectTurn 等价物，index.js:L465,L483-L516）：首次触达时
   // 从收据 journal（重启恢复）+ 会话转录重建 bank/计划/前驱回执，跨请求、跨
-  // runReActLoop 存活；之后复用 store 内的活状态。Explore 子代理循环不参与。
+  // runReActLoop 存活；之后复用 store 内的活状态。Explore 子代理循环同样参与
+  // （子 agent 复用父 sessionId，与主会话共享同一 journal/bank）。
   const replayWorkspaceRoot = opts.workspaceRoot ?? toolCtx.workspaceRoot;
   const knownToolNames = new Set(toolsFinal.map((t) => t.function.name));
-  const replaySession = opts.guardedReplay !== undefined && opts.exploreLoop !== true
+  const replaySession = opts.guardedReplay !== undefined
     ? await loadGuardedReplaySession(replayWorkspaceRoot, opts.sessionId, history, knownToolNames)
     : null;
   const explicitReplayRecordIds = new Set((opts.guardedReplay ?? []).map((record) => record.id));

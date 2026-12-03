@@ -171,6 +171,11 @@ export interface ChatSessionRuntime {
    * 定位 turnId 并真正整轮删除（deleteTurnPair）。
    */
   pendingDelete: boolean;
+  /**
+   * 已删除轮次的 turnId 墓碑。删除 IPC 与历史刷新 IPC 并发时，先返回的
+   * 历史快照可能仍含该轮；合并前按此过滤，防止已删轮重新出现在列表里。
+   */
+  deletedTurnIds: string[];
 }
 
 /** 等待中的 LLM 失败重试。attempt 从 1 起；retryAt 为重试发起的绝对时间戳。 */
@@ -190,6 +195,31 @@ function dedupeHistoryTurns(turns: ChatTurnDto[]): ChatTurnDto[] {
     seen.add(key);
     return true;
   });
+}
+
+/**
+ * 丢弃已删除轮次的墓碑行。删除 IPC 与历史快照（sendChat 返回的 runtime
+ * 尾部、SQLite 分页页）并发时，快照可能仍含该轮；这里按「轮」过滤：
+ * user 行按 turnId 判定，同一轮内不带 turnId 的后续行（runtime 尾部的
+ * assistant/tool 行）一并丢弃，直到下一个 user 行或轮末。
+ *
+ * 必须作用在「自带 user 行」的完整快照上：一旦墓碑轮的 user 行已被本地移除、
+ * 而它的 assistant 行又被合并逻辑追加到别处，就没有任何依据再识别这些行。
+ * 因此调用方要在合并（mergeIncomingHistory / mergeHistoryPage）之前先过滤
+ * 传入的快照，而不是只过滤合并结果。
+ */
+export function dropDeletedTurns(turns: ChatTurnDto[], deletedTurnIds: string[]): ChatTurnDto[] {
+  if (deletedTurnIds.length === 0) return turns;
+  const deleted = new Set(deletedTurnIds);
+  const out: ChatTurnDto[] = [];
+  let dropping = false;
+  for (const turn of turns) {
+    if (turn.role === "user" || turn.turnId != null) {
+      dropping = turn.turnId != null && deleted.has(turn.turnId);
+    }
+    if (!dropping) out.push(turn);
+  }
+  return out;
 }
 
 /**
@@ -227,10 +257,12 @@ export function mergeHistoryPage(
   current: ChatTurnDto[],
   page: ChatTurnDto[],
   mode: HistoryPageMode,
+  deletedTurnIds: string[] = [],
 ): MergedHistoryPage {
-  if (page.length === 0) return { turns: current, hasOlderPages: false };
-  const base = stampRoundTurnIds(current);
-  const incoming = stampRoundTurnIds(page);
+  if (page.length === 0) return { turns: dropDeletedTurns(current, deletedTurnIds), hasOlderPages: false };
+  // 当前历史里属于已删除轮的行（迟到的快照把它带回来了）一并丢弃。
+  const base = stampRoundTurnIds(current).filter((t) => !(t.turnId != null && deletedTurnIds.includes(t.turnId)));
+  const incoming = stampRoundTurnIds(page).filter((t) => !deletedTurnIds.includes(t.turnId ?? ""));
   const pageTurns = new Set(incoming.map((t) => t.turnId).filter(Boolean));
   const inPage = (t: ChatTurnDto) => t.turnId != null && pageTurns.has(t.turnId);
   const overlaps = base.some(inPage);
@@ -258,8 +290,10 @@ export function mergeHistoryPage(
   // base 里有 turnId 的行只能是已加载的更早页，必须排在首页之前；
   // 没有 turnId 的是尚未落盘的乐观行，排在最后。
   if (mode === "latest" && !overlaps) {
+    // stampRoundTurnIds 已把每轮 user 的 turnId 传播到后续行；仍无 turnId 的
+    // 只有乐观 user 行和它前面的孤儿行。孤儿行没有可见归属，丢弃。
     const older = base.filter((t) => t.turnId != null);
-    const pending = base.filter((t) => t.turnId == null);
+    const pending = base.filter((t) => t.turnId == null && t.role === "user");
     return { turns: [...older, ...incoming, ...pending], hasOlderPages: older.length > 0 };
   }
 
@@ -310,6 +344,7 @@ function emptyRuntime(): ChatSessionRuntime {
     stopping: false,
     stopFailed: false,
     pendingDelete: false,
+    deletedTurnIds: [],
   };
 }
 
@@ -531,6 +566,8 @@ export interface ChatState {
   stopping: boolean;
   stopFailed: boolean;
   pendingDelete: boolean;
+  /** 焦点会话的已删除轮墓碑（镜像 bySession[activeSessionId]）。 */
+  deletedTurnIds: string[];
   status: SessionStatus;
 
   // Per-session storage + focus pointer
@@ -568,8 +605,14 @@ export interface ChatActions {
    * liveEvents，并挂起 pendingDelete，待 sendChat 返回后物理删除落盘轮。
    */
   discardInflightTurn: (sessionId?: string) => void;
-  /** abort 收尾、落盘轮处理完毕后复位 pendingDelete / stopping。 */
+  /** abort 收尾、落盘轮处理完毕后复位 pendingDelete。 */
   clearPendingDelete: (sessionId?: string) => void;
+  /**
+   * 记录已从界面移除、且已（或即将）从主进程物理删除的轮次 turnId。
+   * 之后任何来源（sendChat 返回的 runtime 尾部、SQLite 分页首页）只要还
+   * 带着这些轮，都在合并时丢弃，避免迟到的历史快照把已删轮带回来。
+   */
+  markTurnDeleted: (turnId: string, sessionId?: string) => void;
   setQueuedMessages: (msgs: QueuedMessageDto[], sessionId?: string) => void;
 
   setLiveEvents: (events: LiveEvent[] | ((prev: LiveEvent[]) => LiveEvent[]), sessionId?: string) => void;
@@ -657,6 +700,7 @@ function readRuntime(s: ChatState & ChatActions, sid?: string): ChatSessionRunti
       stopping: s.stopping,
       stopFailed: s.stopFailed,
       pendingDelete: s.pendingDelete,
+      deletedTurnIds: s.deletedTurnIds,
     };
   }
   return s.bySession[id] ?? emptyRuntime();
@@ -697,6 +741,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
   stopping: false,
   stopFailed: false,
   pendingDelete: false,
+  deletedTurnIds: [],
   status: "idle",
 
   activeSessionId: null,
@@ -732,6 +777,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
         stopping: rt.stopping,
         stopFailed: rt.stopFailed,
         pendingDelete: rt.pendingDelete,
+        deletedTurnIds: rt.deletedTurnIds,
         status: rt.status,
         bySession: existing ? s.bySession : { ...s.bySession, [id]: rt },
       };
@@ -787,21 +833,25 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
     set((s) => {
       const rt = readRuntime(s, sid);
       const history = typeof turns === "function" ? turns(rt.history) : turns;
-      return applyRuntime(s, sid, { history: dedupeHistoryTurns(history) });
+      return applyRuntime(s, sid, { history: dedupeHistoryTurns(dropDeletedTurns(history, rt.deletedTurnIds)) });
     }),
 
   removeTurnFromHistory: (turnId, sid) =>
     set((s) => {
       if (!turnId) return {};
       const rt = readRuntime(s, sid);
+      const deletedTurnIds = rt.deletedTurnIds.includes(turnId) ? rt.deletedTurnIds : [...rt.deletedTurnIds, turnId];
       // Only the user row carries turnId; its assistant/tool rows follow up
       // to the next user row. Remove by that round boundary.
       const start = rt.history.findIndex((h) => h.role === "user" && h.turnId === turnId);
-      if (start < 0) return {};
+      if (start < 0) return applyRuntime(s, sid, { deletedTurnIds });
       let end = start + 1;
       while (end < rt.history.length && rt.history[end]!.role !== "user") end++;
+      // 用户手动中止后追加的中断标记是 user 角色的合成行，紧跟在本轮
+      // 助理回复之后、属于同一轮次，随轮次一起移除（与 core deleteTurnPair 一致）。
+      while (end < rt.history.length && rt.history[end]?.metadata?.source === "interrupt_marker") end++;
       const history = [...rt.history.slice(0, start), ...rt.history.slice(end)];
-      return applyRuntime(s, sid, { history });
+      return applyRuntime(s, sid, { history, deletedTurnIds });
     }),
 
   /**
@@ -815,7 +865,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
     set((s) => {
       const rt = readRuntime(s, sid);
       return applyRuntime(s, sid, {
-        history: mergeHistoryPage(rt.history, turns, "older").turns,
+        history: mergeHistoryPage(rt.history, turns, "older", rt.deletedTurnIds).turns,
         historyBeforeSeq: beforeSeq,
         historyHasMore: hasMore,
         historyLoading: false,
@@ -830,7 +880,7 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
   replaceHistoryPage: (turns, beforeSeq, hasMore, sid) =>
     set((s) => {
       const rt = readRuntime(s, sid);
-      const merged = mergeHistoryPage(rt.history, turns, "latest");
+      const merged = mergeHistoryPage(rt.history, turns, "latest", rt.deletedTurnIds);
       const keepOlderCursor = merged.hasOlderPages && rt.historyBeforeSeq != null && beforeSeq != null
         && rt.historyBeforeSeq < beforeSeq;
       return applyRuntime(s, sid, {
@@ -896,6 +946,14 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
 
   clearPendingDelete: (sid) =>
     set((s) => applyRuntime(s, sid, { pendingDelete: false, stopping: false, stopFailed: false })),
+
+  markTurnDeleted: (turnId, sid) =>
+    set((s) => {
+      if (!turnId) return {};
+      const rt = readRuntime(s, sid);
+      if (rt.deletedTurnIds.includes(turnId)) return {};
+      return applyRuntime(s, sid, { deletedTurnIds: [...rt.deletedTurnIds, turnId] });
+    }),
 
   setQueuedMessages: (queuedMessages, sid) => set((s) => applyRuntime(s, sid, { queuedMessages })),
 

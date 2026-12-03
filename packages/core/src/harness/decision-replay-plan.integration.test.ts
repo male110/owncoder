@@ -226,6 +226,37 @@ describe("CHISEL_PLAN 供给侧集成", () => {
     expect(executeTool).toHaveBeenCalledTimes(4);
     expect(chatCompletionStream).toHaveBeenCalledTimes(1);
   });
+
+  it("exploreLoop 子代理同样走 HarnessMM：声明后顺 DAG 回放，不再发模型请求", async () => {
+    const { events } = await runLoop(`计划如下。\n<CHISEL_PLAN>${PLAN_BODY}</CHISEL_PLAN>`, { exploreLoop: true }, 3, { sessionId: "s-explore" });
+    // 子 agent 循环：root 慢轮 + A/B 两次回放，仅 1 次模型请求；
+    // banks_authored ≥1 证明 replaySession 已加载（bank 计数依赖非 null session）。
+    const executed = executedEvents(events);
+    expect(executed.length).toBeGreaterThanOrEqual(1);
+    expect(executed[0]!.recordId).toMatch(/^chisel_[0-9a-f]{24}_A$/);
+    expect(executed[0]!.counters!.banks_authored).toBeGreaterThanOrEqual(1);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+    expect(executeTool).toHaveBeenCalledTimes(3);
+  });
+
+  it("exploreLoop 子代理的 plan 落 journal：store 清空、无转录后仍顺 DAG 回放", async () => {
+    const root = mkdtempSync(join(tmpdir(), "replay-explore-life-"));
+    // 首循环只执行 root（maxIter=1），plan 已声明但未消费，落 journal。
+    const first = await runLoop(`<CHISEL_PLAN>${PLAN_BODY}</CHISEL_PLAN>`, { exploreLoop: true }, 1, { root, sessionId: "s-explore-life" });
+    expect(executedEvents(first.events)).toEqual([]);
+    clearGuardedReplaySessions();
+    vi.mocked(chatCompletionStream).mockClear();
+    vi.mocked(executeTool).mockClear();
+    // 第二次 exploreLoop 循环（无转录）：从 journal 恢复 plan，迭代 0/1 直接
+    // 回放 A/B，迭代 2 才发模型请求收尾——证明子 agent 的持久化链路生效。
+    const second = await runLoop("", { exploreLoop: true }, 3, { root, sessionId: "s-explore-life", history: [], firstResponseText: "收尾。" });
+    const resumed = executedEvents(second.events);
+    expect(resumed).toHaveLength(2);
+    expect(resumed[0]!.recordId).toMatch(/^chisel_[0-9a-f]{24}_A$/);
+    expect(resumed[1]!.recordId).toMatch(/^chisel_[0-9a-f]{24}_B$/);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+    expect(executeTool).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("reasoning 双通道与 objective 联合字节门接线（controller.mjs:L323-326 / L513-519）", () => {
