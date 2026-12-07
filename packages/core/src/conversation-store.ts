@@ -348,6 +348,12 @@ export async function completeTurn(root: string, sessionId: string, turnId: stri
 /** 中断轮占位回复：区分于 LLM 真实输出，仅用于界面标记。 */
 const INTERRUPTED_REPLY = "[本轮执行被中断，未正常结束]";
 
+function interruptedReplyFor(status: ConversationTurnStatus): string {
+  if (status === "cancelled") return "[本轮已被用户中止，未生成回复]";
+  if (status === "failed") return "[本轮执行失败，未生成回复]";
+  return INTERRUPTED_REPLY;
+}
+
 /**
  * 清扫从未走到 completeTurn 的 running 轮（应用退出/崩溃/中断路径异常）。
  * 分页查询的 `status <> 'running'` 会把这类行永久隐藏——用户消息和工具过程
@@ -610,11 +616,17 @@ export function projectConversationTurns(turns: ConversationTurn[]): ChatTurn[] 
         // Only project ChatTurn fields — slimTurnFinal may attach metadata
         // (taskRunState / successRejected) on the same object.
         pushUnique({
-          role: "assistant",
-          content: candidate.content,
-          ...(typeof candidate.id === "string" ? { id: candidate.id } : {}),
-        });
-      }
+        role: "assistant",
+        content: candidate.content,
+        ...(typeof candidate.id === "string" ? { id: candidate.id } : {}),
+      });
+    }
+    }
+    // 兜底：轮次已结束却既没有 assistant 行也没有工具过程行（final_json
+    // 缺失或为空），补一条占位回复。否则界面上这一轮只剩用户输入，看起来
+    // 像 LLM 输出凭空消失。有工具行的轮不加占位，过程本身已可见。
+    if (!local.some((row) => row.role === "assistant" || row.role === "tool")) {
+      local.push({ role: "assistant", content: interruptedReplyFor(turn.status), turnId: turn.turnId });
     }
     // 分解快照挂到本轮最后一条 assistant 行：UI 据此把分解卡片渲染在
     // 用户输入之后、本轮报告之前（与 runtime history 的挂载位置一致）。
@@ -648,7 +660,11 @@ export function projectRecentRoundTurns(turns: ConversationTurn[], round?: TurnR
   const before = projectConversationTurns(match < 0 ? turns : turns.slice(0, match));
   const current: ChatTurn[] = match < 0
     ? [{ role: "user", content: round.userInput, turnId: round.turnId }]
-    : projectConversationTurns([turns[match]!]).filter((item) => item.role !== "assistant");
+    : // 只有 round 带回报告时才用报告替换落盘回复；round 无报告（取消 /
+      // 失败 / 报告尚未写入）时保留 store 投影，避免该轮丢失 assistant 行。
+      round.assistantReport?.trim()
+        ? projectConversationTurns([turns[match]!]).filter((item) => item.role !== "assistant")
+        : projectConversationTurns([turns[match]!]);
   if (round.assistantReport?.trim()) {
     const decomposition =
       toTaskDecomposition(match >= 0 ? turns[match]!.taskDecomposition : undefined) ??

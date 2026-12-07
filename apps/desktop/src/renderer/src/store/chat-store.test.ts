@@ -49,6 +49,18 @@ describe("mergeHistoryPage", () => {
     const current = round("t1", "q1", "a1");
     expect(mergeHistoryPage(current, [], "older").turns).toBe(current);
   });
+
+  it("latest 页与当前历史无重叠时，尾部未落盘轮的回复行不会被丢弃", () => {
+    const current: ChatTurnDto[] = [
+      ...round("t1", "q1", "a1"),
+      { role: "user", content: "optimistic" },
+      { role: "assistant", id: "m-live", content: "streamed reply" },
+    ];
+    const page = round("t1", "q1", "a1");
+    const result = mergeHistoryPage(current, page, "latest");
+    expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "optimistic", "streamed reply"]);
+    expect(result.hasOlderPages).toBe(false);
+  });
 });
 
 describe("chat-store history pagination", () => {

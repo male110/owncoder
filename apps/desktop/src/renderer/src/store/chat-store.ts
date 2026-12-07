@@ -293,8 +293,11 @@ export function mergeHistoryPage(
     // stampRoundTurnIds 已把每轮 user 的 turnId 传播到后续行；仍无 turnId 的
     // 只有乐观 user 行和它前面的孤儿行。孤儿行没有可见归属，丢弃。
     const older = base.filter((t) => t.turnId != null);
-    const pending = base.filter((t) => t.turnId == null && t.role === "user");
-    return { turns: [...older, ...incoming, ...pending], hasOlderPages: older.length > 0 };
+    // 尾部尚未落盘的行（乐观 user 行及其后已流出的 assistant/tool 行）整体
+    // 保留在页面之后；只留 user 会把正在生成或刚生成的回复丢掉。
+    const firstPending = base.findIndex((t) => t.turnId == null && t.role === "user");
+    const tail = firstPending >= 0 ? base.slice(firstPending) : [];
+    return { turns: [...older, ...incoming, ...tail], hasOlderPages: older.length > 0 };
   }
 
   // 页面与已有历史重叠：在第一处重叠轮的位置插入整页，之后的重叠轮全部丢弃。

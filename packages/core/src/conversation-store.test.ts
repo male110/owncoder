@@ -315,6 +315,7 @@ describe("conversation store", () => {
 
     expect(projectConversationTurns(turns)).toEqual([
       { ...user("b"), turnId: "failed-legacy" },
+      { role: "assistant", content: "[本轮执行失败，未生成回复]", turnId: "failed-legacy" },
     ]);
   });
 
@@ -336,8 +337,21 @@ describe("conversation store", () => {
       },
     ];
 
+    const expected = [{ ...user("YYYY"), turnId: "failed-legacy" }];
     expect(projectConversationTurns(turns)).toEqual([
-      { ...user("YYYY"), turnId: "failed-legacy" },
+      ...expected,
+      { role: "assistant", content: "[本轮执行失败，未生成回复]", turnId: "failed-legacy" },
+    ]);
+  });
+
+  it("已结束但没有任何回复的轮补一条占位回复，避免界面只剩用户输入", () => {
+    const turns = [
+      { turnId: "no-final", turnSeq: 3, status: "cancelled" as const, startedAt: "t1", completedAt: "t2",
+        user: user("stop me"), taskDecomposition: null, report: null, events: [], final: null },
+    ];
+    expect(projectConversationTurns(turns)).toEqual([
+      { ...user("stop me"), turnId: "no-final" },
+      { role: "assistant", content: "[本轮已被用户中止，未生成回复]", turnId: "no-final" },
     ]);
   });
 
@@ -349,10 +363,12 @@ describe("conversation store", () => {
         user: user("new"), taskDecomposition: null, report: null, events: [], final: assistant("old reply") },
     ];
     const round = { index: 18, turnId: "latest", createdAt: "t2", updatedAt: "t2", userInput: "new" };
+    // round 尚无报告时不能把落盘回复过滤掉，否则该轮只剩用户输入。
     expect(projectRecentRoundTurns(turns, round)).toEqual([
       { ...user("old"), turnId: "previous" },
       { ...assistant("old reply"), turnId: "previous" },
       { ...user("new"), turnId: "latest" },
+      { ...assistant("old reply"), turnId: "latest" },
     ]);
     expect(projectRecentRoundTurns(turns, { ...round, assistantReport: "new reply" })).toEqual([
       { ...user("old"), turnId: "previous" },
