@@ -28,6 +28,7 @@ import { compactHistory } from "./history-compact.ts";
 import { CodemapManager } from "./codemap-manager.ts";
 import { WorkspaceFileWatcher } from "./workspace-watcher.ts";
 import { executeAgentTurn } from "./turn-execution.ts";
+import { stopLspForWorkspace } from "./harness/tools/lsp.ts";
 
 import { assertSpecTaskReady, readApprovedSpecTask, type SpecTaskRef } from "./spec-task-document.ts";
 export type { SpecTaskRef } from "./spec-task-document.ts";
@@ -753,6 +754,12 @@ export class SessionOrchestrator {
     // 只清已完成会话；运行中/未完成的必须保留，切回时才能恢复流式/队列/计划。
     await this.cleanupAllSessions();
 
+    // 释放旧项目持有的句柄：关闭旧工作区的 fs.watch（Windows 上会让目录无法删除），
+    // 并停止 cwd 指向旧项目的 LSP 子进程。
+    const previousRoot = this.state.workspace?.root;
+    this.fileWatcher.close();
+    if (previousRoot) void stopLspForWorkspace(previousRoot);
+
     // 更新工作区引用。不 abort、不关 SSE、不清队列。
     this.state.workspace = { root, name };
     this.state.activeSessionId = null;
@@ -766,6 +773,9 @@ export class SessionOrchestrator {
       console.warn(`[session] readonly index open failed:`, error);
     });
     initLlmLogger(root);
+
+    // 切换后同样需要监听新工作区（start 内部会先 close 旧监听）。
+    this.startFileWatcher(root);
 
     await this.checkProjectInformation(root);
     await this.reloadProjectSkills();
@@ -813,6 +823,11 @@ export class SessionOrchestrator {
 
     // 只清已完成会话。运行中/未完成会话必须跨项目保留，切回时恢复。
     await this.cleanupAllSessions();
+
+    // 打开新项目替换当前项目时，同样释放旧项目持有的 watcher 与 LSP 子进程。
+    const previousRoot = this.state.workspace?.root;
+    this.fileWatcher.close();
+    if (previousRoot) void stopLspForWorkspace(previousRoot);
 
     this.state.workspace = { root, name };
     this.state.activeSessionId = null;
@@ -926,6 +941,8 @@ export class SessionOrchestrator {
     for (const [sessionId, workspaceRoot] of this.sessionRoots.entries()) {
       if (sameRoot(workspaceRoot, root)) this.sessionRoots.delete(sessionId);
     }
+
+    await stopLspForWorkspace(root);
 
     if (!sameRoot(this.state.workspace?.root, root)) return;
     this.fileWatcher.close();

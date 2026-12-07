@@ -8,9 +8,15 @@ import { LspClientManager, createDefaultLspManager } from "../lsp-client.ts";
 const lspManagers = new Map<string, LspClientManager>();
 const lspManagerInitPromises = new Map<string, Promise<LspClientManager>>();
 
+/** LSP 管理器缓存键：Windows 路径大小写不敏感，统一小写以便停止时能命中。 */
+function lspKey(workspaceRoot: string): string {
+  const root = toAbs(workspaceRoot, ".");
+  return process.platform === "win32" ? root.toLowerCase() : root;
+}
+
 /** Shared LSP manager for tools and automatic verification. */
 export async function getLspManager(workspaceRoot: string): Promise<LspClientManager> {
-  const root = toAbs(workspaceRoot, ".");
+  const root = lspKey(workspaceRoot);
   const existing = lspManagers.get(root);
   if (existing) return existing;
   const pending = lspManagerInitPromises.get(root);
@@ -28,6 +34,22 @@ export async function getLspManager(workspaceRoot: string): Promise<LspClientMan
 
   lspManagerInitPromises.set(root, initPromise);
   return initPromise;
+}
+
+/**
+ * 停止并丢弃某个工作区的 LSP 管理器（会 kill 其全部语言服务器子进程）。
+ * 项目关闭/切换时调用，否则 cwd 指向项目根的 LSP 进程会让目录无法删除。
+ */
+export async function stopLspForWorkspace(workspaceRoot: string): Promise<void> {
+  const root = lspKey(workspaceRoot);
+  const manager = lspManagers.get(root);
+  lspManagers.delete(root);
+  if (!manager) return;
+  try {
+    await manager.stopAll();
+  } catch {
+    /* ignore cleanup errors */
+  }
 }
 
 export async function toolLspDiagnostics(ctx: ToolContext, filePath: string): Promise<ToolResult> {

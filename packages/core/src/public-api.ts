@@ -59,6 +59,7 @@ export {
   type CompatibilityAdapter,
 } from "./compatibility-adapter.ts";
 export { installLspsForFileTypes } from "./harness/lsp-client.ts";
+export { stopLspForWorkspace } from "./harness/tools/lsp.ts";
 export {
   buildSkillsCatalogSection,
   DEFAULT_MAX_SKILL_BYTES,
