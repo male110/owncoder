@@ -232,13 +232,24 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
     projector.handleEvent(stamped);
 
     if (stamped.type === "terminal") {
-      const idx = r.terminalLog.findIndex((t) => t.id === stamped.entry.id);
-      if (idx >= 0) r.terminalLog[idx] = stamped.entry;
-      else r.terminalLog.push(stamped.entry);
       // Cap terminal log during live turns to bound memory growth.
       // The 80-entry limit was only enforced on disk restore; a long
       // agent turn with many bash calls could accumulate unboundedly.
       const MAX_TERMINAL_LIVE = 80;
+      /** 每条终端条目 stdout/stderr 各自保留的尾部字符上限（仅 UI 展示用）。 */
+      const MAX_TERMINAL_FIELD_CHARS = 10_000;
+      // UI-only (the model's tool result comes from ToolResult.output, never
+      // from this entry): bound both the entry count and each entry's payload.
+      const entry = stamped.entry;
+      if (entry.stdout !== undefined && entry.stdout.length > MAX_TERMINAL_FIELD_CHARS) {
+        entry.stdout = entry.stdout.slice(-MAX_TERMINAL_FIELD_CHARS);
+      }
+      if (entry.stderr !== undefined && entry.stderr.length > MAX_TERMINAL_FIELD_CHARS) {
+        entry.stderr = entry.stderr.slice(-MAX_TERMINAL_FIELD_CHARS);
+      }
+      const idx = r.terminalLog.findIndex((t) => t.id === stamped.entry.id);
+      if (idx >= 0) r.terminalLog[idx] = stamped.entry;
+      else r.terminalLog.push(stamped.entry);
       if (r.terminalLog.length > MAX_TERMINAL_LIVE) {
         r.terminalLog = r.terminalLog.slice(-MAX_TERMINAL_LIVE);
       }

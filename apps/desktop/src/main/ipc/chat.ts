@@ -109,7 +109,6 @@ export function registerChatHandlers(ctx: IpcContext): void {
         taskRef,
       );
       console.log(ts(`ok historyLen=${result.history.length}`));
-      console.log(ts(`DETAILED history:`) + ' ' + result.history.map((h, i) => `[${i}] ${h.role}: ${h.content.substring(0, 50)}...`).join(' | '));
       const state = session.getState(sid);
       return {
         ok: true as const,

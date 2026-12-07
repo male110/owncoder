@@ -1520,6 +1520,7 @@ export class SessionOrchestrator {
       if (this.isSessionIncomplete(sid)) continue;
       await this.coordinator.cleanup(sid);
       this.runtimes.delete(sid);
+      this.sessionRoots.delete(sid);
     }
   }
 

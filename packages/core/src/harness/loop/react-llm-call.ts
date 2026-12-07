@@ -6,13 +6,98 @@
  * 中止时保留已生成文本、失败/中止的终态封装。
  * 调用结果以显式 outcome 返回：ok 携带本轮响应与用量，exit 携带终态结果。
  */
-import { chatCompletionStream, writeEventLog, type ChatMessage } from "@owncoder/llm";
+import { chatCompletionStream, writeEventLog, type ChatMessage, type ToolDef } from "@owncoder/llm";
 import { withRetry } from "../model-coordinator.ts";
 import { normalizeUsage, type NormalizedUsage } from "../observability.ts";
 import { formatCurrentTaskContext, formatIterationBudgetHint } from "./react-prompt.ts";
 import { applyStreamSnapshot } from "./streaming-snapshot.ts";
 import { applyRunEvent, finalizeTerminal } from "./react-finalize.ts";
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
+
+/**
+ * 与 @owncoder/llm 的发送前预检（15MiB）同源按 UTF-8 字节计量，但水位更低：
+ * core 不能引用 llm 包的私有常量，且协议层把消息转成 content parts 后还会膨胀。
+ */
+export const REQUEST_BODY_SOFT_LIMIT_BYTES = 13 * 1024 * 1024;
+const TOOL_OUTPUT_FLOOR_CHARS = 2000;
+
+export interface FitRequestBodyResult {
+  messages: ChatMessage[];
+  /** 被截断的工具结果条数。 */
+  truncatedToolOutputs: number;
+  /** 被移除的附件数。 */
+  droppedAttachments: number;
+}
+
+function requestBodyBytes(messages: ChatMessage[], tools?: ToolDef[]): number {
+  return new TextEncoder().encode(JSON.stringify({ messages, tools })).length;
+}
+
+/** 保留头尾、压缩到约 1/4（不低于下限）；已无法再缩时返回 null。 */
+function clipToolOutput(text: string): string | null {
+  if (text.length <= TOOL_OUTPUT_FLOOR_CHARS) return null;
+  const keep = Math.max(TOOL_OUTPUT_FLOOR_CHARS, Math.floor(text.length / 4));
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  return `${text.slice(0, head)}\n…[工具输出因请求体超限被截断，原长 ${text.length} 字符]…\n${text.slice(text.length - tail)}`;
+}
+
+/**
+ * 把一次调用的 messages 压到请求体软上限内（只改调用副本，不动 ctx.messages / history）。
+ * 语义压缩只按估算 token 触发，而工具循环里无上限的工具输出和 base64 附件不计入 token，
+ * 会让请求体在回合内涨过服务端上限；这里按真实字节兜底：
+ * 1) 从最大的工具输出开始截断（保头尾）；2) 仍超限则移除附件，旧 user 先于最近一条。
+ */
+export function fitMessagesToRequestBody(
+  messages: ChatMessage[],
+  tools?: ToolDef[],
+  maxBytes = REQUEST_BODY_SOFT_LIMIT_BYTES,
+): FitRequestBodyResult {
+  const result: FitRequestBodyResult = { messages, truncatedToolOutputs: 0, droppedAttachments: 0 };
+  let bytes = requestBodyBytes(messages, tools);
+  if (bytes <= maxBytes) return result;
+
+  let next = messages;
+  while (bytes > maxBytes) {
+    let target = -1;
+    let largest = TOOL_OUTPUT_FLOOR_CHARS;
+    for (let i = 0; i < next.length; i++) {
+      const content = next[i]!.content;
+      if (next[i]!.role === "tool" && typeof content === "string" && content.length > largest) {
+        largest = content.length;
+        target = i;
+      }
+    }
+    if (target < 0) break;
+    const clipped = clipToolOutput(next[target]!.content as string)!;
+    next = next.map((message, i) => (i === target ? { ...message, content: clipped } : message));
+    result.truncatedToolOutputs++;
+    bytes = requestBodyBytes(next, tools);
+  }
+
+  while (bytes > maxBytes) {
+    let latestUser = -1;
+    for (let i = 0; i < next.length; i++) if (next[i]!.role === "user") latestUser = i;
+    let target = -1;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i]!.role === "user" && next[i]!.attachments?.length && i !== latestUser) { target = i; break; }
+    }
+    if (target < 0) {
+      if (latestUser < 0 || !next[latestUser]!.attachments?.length) break;
+      target = latestUser;
+    }
+    const dropping = next[target]!;
+    const count = dropping.attachments!.length;
+    next = next.map((message, i) => (i === target
+      ? { ...message, attachments: undefined, content: `[${count} 个附件因请求体超限未发送]\n${message.content ?? ""}` }
+      : message));
+    result.droppedAttachments += count;
+    bytes = requestBodyBytes(next, tools);
+  }
+
+  result.messages = next;
+  return result;
+}
 
 export interface CallModelOk {
   kind: "ok";
@@ -89,7 +174,16 @@ export async function callModelForIteration(
           : "executor",
     ),
   };
-  const messagesForCall = [...baseMessages, iterationHintMsg];
+  // 发送前按真实字节兜底：语义压缩只看估算 token，拦不住工具输出 / base64 附件撑大请求体。
+  const fitted = fitMessagesToRequestBody([...baseMessages, iterationHintMsg], ctx.toolsFinal);
+  const messagesForCall = fitted.messages;
+  if (fitted.truncatedToolOutputs || fitted.droppedAttachments) {
+    writeEventLog({
+      category: "react_loop",
+      message: "请求体超过软上限，已裁剪本次调用的工具输出/附件",
+      details: { stageId: ctx.stageId, iteration: i, truncatedToolOutputs: fitted.truncatedToolOutputs, droppedAttachments: fitted.droppedAttachments },
+    });
+  }
 
   if (ctx.opts.budget) {
     const modelCharge = ctx.opts.budget.charge("modelCalls");

@@ -2,6 +2,8 @@
  * Shared SSE framer. Protocol codecs own event semantics; this only splits
  * `event:` / `data:` lines into discrete events.
  */
+export const SSE_MAX_LINE_CHARS = 8 * 1024 * 1024;
+
 export function createSseFramer(onEvent: (event: { event?: string; data: string }) => void): {
   push(chunk: string): void;
   flush(): void;
@@ -36,6 +38,9 @@ export function createSseFramer(onEvent: (event: { event?: string; data: string 
   return {
     push(chunk: string) {
       buffer += chunk;
+      // A single `data:` line without a terminator would otherwise grow the
+      // buffer without bound; a frame that large is never a valid delta.
+      if (buffer.length > SSE_MAX_LINE_CHARS) buffer = "";
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) consumeLine(line);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { chatCompletionStream } from "@owncoder/llm";
 import { callModelForIteration } from "./react-llm-call.ts";
 import { createLoopState, createTerminationConfig } from "./termination.ts";
+import { finalizeTerminal } from "./react-finalize.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 
 vi.mock("@owncoder/llm", async (importOriginal) => ({
@@ -89,6 +90,33 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
       expect.anything(),
       "retry",
       expect.objectContaining({ attempt: 1, delayMs: 2000 }),
+    );
+  });
+
+  it("持续空响应耗尽重试后以原错误文案终止，UI 可展示", async () => {
+    vi.useFakeTimers();
+    const onEvent = vi.fn();
+    const ctx = makeCtx(onEvent, 1);
+    vi.mocked(chatCompletionStream).mockResolvedValue({
+      choices: [{ message: { role: "assistant", content: "" }, finish_reason: "stop" }],
+    } as unknown as typeof okResponse);
+
+    const promise = callModelForIteration(ctx, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retryEvents(onEvent)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2000);
+
+    const out = await promise;
+    expect(out.kind).toBe("exit");
+    // 1 次初始调用 + 1 次重试（llmMaxRetries=1）后耗尽
+    expect(vi.mocked(chatCompletionStream)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(finalizeTerminal)).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        blocked: true,
+        blockedReason: "LLM 调用失败：LLM 返回空响应（无文本内容且无工具调用）",
+      }),
+      "interrupted",
     );
   });
 
