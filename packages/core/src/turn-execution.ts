@@ -8,13 +8,14 @@
  * （会话运行时、全局配置与宿主桥接）。
  */
 import type { ChatAttachment } from "@owncoder/llm";
+import type { ChatTurn } from "./harness/loop.ts";
 import type { TaskDecompositionDto } from "@owncoder/shared";
 import type { SystemWorkflowConfig } from "@owncoder/settings";
 import type { CodemapImpact, CodemapSearchHit, IndexClient } from "@owncoder/index";
 import { runAgentLoop, type AgentLoopResult, type TurnEvent } from "./harness/loop.ts";
 import { stampTurnEvent, type AgentLoopOpts, type MessageMetadata, type TurnEventInput } from "./harness/loop/types.ts";
 import type { AskUserRequest } from "./harness/tools/types.ts";
-import { appendTurnEvent, completeTurn } from "./conversation-store.ts";
+import { appendTurnEvent, completeTurn, deleteTurn } from "./conversation-store.ts";
 import { saveSessionById } from "./session-store.ts";
 import { newCheckpointId, persistCheckpoint, type FileSnapshot } from "./harness/checkpoint.ts";
 import { selectNextPendingTask, writeActiveMeta, type TaskItem } from "./plans.ts";
@@ -32,6 +33,19 @@ import { maintainProjectInformation, ProjectInformationChanges } from "./project
 
 
 export const INTERRUPT_MARKER_SOURCE = "interrupt_marker";
+
+/**
+ * 从历史里整轮裁掉指定轮次：从本轮 user 行起，到下一个 user 行为止（不含
+ * 其后紧跟的中断标记合成行，它属于同一轮）。本轮尚未写入 user 行时原样返回。
+ */
+export function dropTurnFromHistory(history: ChatTurn[], turnId: string): ChatTurn[] {
+  const start = history.findIndex((h) => h.role === "user" && h.turnId === turnId);
+  if (start < 0) return history;
+  let end = start + 1;
+  while (end < history.length && history[end]!.role !== "user") end++;
+  while (end < history.length && history[end]?.metadata?.source === INTERRUPT_MARKER_SOURCE) end++;
+  return [...history.slice(0, start), ...history.slice(end)];
+}
 
 /**
  * 用户手动中断后写入历史的一条合成 user 消息。它对 LLM 可见（历史注入
@@ -339,6 +353,29 @@ export async function executeAgentTurn(ctx: AgentTurnContext): Promise<AgentLoop
       await updateSpecTask(isAborted ? "pending" : "failed", error instanceof Error ? error.message : String(error)).catch((statusError) => {
         console.warn("[turn] Could not persist the Spec task result:", statusError);
       });
+    }
+
+    if (r.deletedTurnIds.has(turnId)) {
+      // 本轮在执行期间已被用户删除（暂停 → 删除）：不把部分结果与中断标记写回
+      // LLM 上下文，也不落盘会话 JSON；只收掉 SQLite 行并通知界面。
+      r.history = dropTurnFromHistory(r.history, turnId);
+      logTiming("finalize_total", finalizeStarted, "deleted");
+      r.abort = null;
+      if (onEvent) {
+        onEvent(stampTurnEvent({
+          type: "turn_complete",
+          parts: [],
+          metadata: { aborted: true, abortReason: "用户中止", isPartial: true },
+        }, sessionId));
+      }
+      const { unregisterTaskLogDir } = await import("@owncoder/llm");
+      unregisterTaskLogDir(r.id);
+      await timed("events_drain", () => eventPersist);
+      await timed("completeTurn", () => deleteTurn(capturedRoot, sessionId, turnId));
+      if (!(error instanceof Error && error.name === "AbortError")) {
+        throw new DOMException("用户已中止", "AbortError");
+      }
+      throw error;
     }
 
     // loop 失败时，用户消息已在 beginChatTurn 中落盘；这里只补写助手错误消息。

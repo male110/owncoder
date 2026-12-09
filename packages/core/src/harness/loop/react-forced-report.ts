@@ -4,19 +4,39 @@
  * 当 ReAct 循环把迭代预算全部花在工具调用上、始终没有输出结论文本时，
  * 普通的终态只能拿到空内容，父智能体会收到一句无信息量的占位语，之前
  * 所有搜索证据被静默丢弃。这里在循环耗尽后追加一次**无工具**模型调用：
- * 强制模型基于已有证据写出报告（含已确认事实与未确认缺口）。
+ * 强制模型基于随请求提供的用户输入、任务报告与已有助手文本写出报告
+ * （含已确认事实与未确认缺口）。该调用是**独立请求**：不带对话历史，
+ * 也不带任何工具调用结果。
  * 该调用失败或仍无文本时，回退为拼接历史中已有的 assistant 文本。
  */
 import { chatCompletionStream, type ChatMessage } from "@owncoder/llm";
 import type { ReActLoopContext } from "./react-loop-context.ts";
 import { FINAL_REPORT_CONTRACT_EN } from "./report-contract.ts";
 
-const FORCED_REPORT_INSTRUCTION = [
-  "Your search budget is exhausted. Stop searching now.",
-  "Write your final report immediately in Markdown based ONLY on the evidence already gathered above. Do not call any tools. Do not create files.",
+const FORCED_REPORT_SYSTEM = [
+  "You are writing the final report for a search task whose budget is exhausted.",
+  "You receive the user request, the reports of any sub-tasks, and the assistant notes gathered so far.",
+  "Do not call any tools. Do not create files.",
   FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " "),
   "Partial findings are acceptable — label them as partial; returning no report is not.",
 ].join(" ");
+
+/** 拼装独立请求的素材：用户输入、各子任务报告、已有助手文本。 */
+function buildForcedReportUserContent(ctx: ReActLoopContext, instruction: string, notes: string): string {
+  const parts: string[] = [];
+  parts.push(`## User request\n\n${ctx.opts.userMessage}`);
+  const reports = ctx.taskReports.filter((report) => report.report.trim());
+  if (reports.length > 0) {
+    const sections = reports.map(
+      (report, index) =>
+        `### Sub-task ${index + 1} (${report.status})\n\nTask: ${report.executionGuidance}\n\nReport:\n${report.report}`,
+    );
+    parts.push(`## Sub-task reports\n\n${sections.join("\n\n")}`);
+  }
+  if (notes) parts.push(`## Assistant notes so far\n\n${notes}`);
+  parts.push(`## Instruction\n\n${instruction}`);
+  return parts.join("\n\n");
+}
 
 /** 收集历史中已有的 assistant 文本（去重、限量），作为无文本时的兜底。 */
 function collectAssistantNotes(ctx: ReActLoopContext): string {
@@ -31,6 +51,11 @@ function collectAssistantNotes(ctx: ReActLoopContext): string {
   }
   return notes.slice(-5).join("\n\n");
 }
+
+const FORCED_REPORT_INSTRUCTION = [
+  "Your search budget is exhausted. Stop searching now.",
+  "Write your final report immediately in Markdown based ONLY on the material provided in this request (user request, sub-task reports, assistant notes). Do not call any tools.",
+].join(" ");
 
 /**
  * 发起一次无工具的强制总结调用并返回报告文本。任何失败都降级为已有文本，
@@ -56,11 +81,16 @@ export async function forcedFinalReportWithStatus(
   instruction: string = FORCED_REPORT_INSTRUCTION,
 ): Promise<{ text: string; fromModel: boolean }> {
   const existing = ctx.lastAssistant.trim() || collectAssistantNotes(ctx);
+  const notes = ctx.lastAssistant.trim() || collectAssistantNotes(ctx);
   const signal = ctx.opts.signal ?? ctx.toolCtx?.signal;
   if (signal?.aborted) return { text: existing, fromModel: false };
+  // 独立请求：仅 system + user，不携带对话历史与工具调用结果。
   const callMessages: ChatMessage[] = [
-    ...ctx.messages,
-    { role: "user", content: instruction },
+    { role: "system", content: FORCED_REPORT_SYSTEM },
+    {
+      role: "user",
+      content: buildForcedReportUserContent(ctx, instruction, notes),
+    },
   ];
 
   try {

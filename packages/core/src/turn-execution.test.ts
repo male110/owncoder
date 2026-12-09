@@ -143,6 +143,39 @@ describe("用户手动中断的中断标记", () => {
     expect(tail.content).toContain("[执行失败:");
     expect(runtime.history.some((turn) => turn.metadata?.source === INTERRUPT_MARKER_SOURCE)).toBe(false);
   });
+
+  it("中止收尾时本轮已被删除：不写回历史，且磁盘上的轮次行被清除", async () => {
+    const runtime = createSessionRuntime(sid, "agent");
+    const turnId = "turn-abort-deleted";
+    const user = { role: "user" as const, content: "暂停后删除", turnId };
+    await beginTurn(root, sid, user, turnId);
+    runtime.history.push({ role: "user", content: "更早的一轮", turnId: "turn-earlier" }, user);
+    const abortController = new AbortController();
+    // 模拟「暂停 → 删除」：删除已登记，但本轮收尾尚未完成。
+    runtime.deletedTurnIds.add(turnId);
+    vi.mocked(runAgentLoop).mockImplementationOnce(async (options) => {
+      options.onEvent?.({ type: "assistant_delta", text: "部分回复" });
+      abortController.abort();
+      throw new Error("代理执行失败");
+    });
+    const ctx = {
+      sessionId: sid,
+      text: user.content,
+      turnId,
+      runtime,
+      workspaceRoot: root,
+      workflow: BUILTIN_WORKFLOW,
+      checkpointEnabled: false,
+      attachments: [],
+      abortController,
+      onEvent: vi.fn(),
+      enqueueActivePlanUpdate: <T>(work: () => Promise<T>) => work(),
+    } as unknown as AgentTurnContext;
+    await expect(executeAgentTurn(ctx)).rejects.toMatchObject({ name: "AbortError" });
+    expect(runtime.history.map((turn) => turn.content)).toEqual(["更早的一轮"]);
+    expect(runtime.history.some((turn) => turn.metadata?.source === INTERRUPT_MARKER_SOURCE)).toBe(false);
+    expect(await loadTurn(root, sid, turnId)).toBeNull();
+  });
 });
 
 async function runModifiedTurn(review: boolean, checkpointEnabled = true) {

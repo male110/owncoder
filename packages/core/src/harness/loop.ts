@@ -822,7 +822,6 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       const verifyText = await runVerifyReport(
         opts,
         state.verifyNodeForReport,
-        messages,
         state.lastAssistant,
         tracer,
       );

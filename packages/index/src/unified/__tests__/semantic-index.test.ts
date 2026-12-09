@@ -153,6 +153,88 @@ describe("buildSemanticIndex", () => {
     void emptyFid;
   });
 
+  it("跨页提交且不漏文件：水位逐页推进，读不到的文件下轮重试", async () => {
+    const content = "export const value = true;\n";
+    const paths = Array.from({ length: 260 }, (_, i) => `src/f${String(i).padStart(3, "0")}.ts`);
+    const missing = paths[255];
+    for (const path of [...paths].reverse()) {
+      seedFile(path, content, "h1");
+      if (path !== missing) writeFileSync(join(root, path), content);
+    }
+
+    const countsAtEmbed: number[] = [];
+    const batchSizes: number[] = [];
+    const progress: Array<[number, number, string]> = [];
+    const countState = db.prepare("SELECT count(*) FROM code_chunks_state").pluck();
+    const embedder: SemanticEmbedder = {
+      async embedBatch(texts) {
+        countsAtEmbed.push(countState.get() as number);
+        batchSizes.push(texts.length);
+        return texts.map(() => new Float32Array(SEMANTIC_EMBED_DIM));
+      },
+    };
+    const stats = await buildSemanticIndex(db, root, {
+      embedder,
+      onProgress: (...args) => progress.push(args),
+    });
+
+    expect(stats).toEqual({ filesEmbedded: 259, chunksWritten: 259, chunksSkipped: 0 });
+    expect(batchSizes).toEqual([32, 32, 32, 32, 32, 32, 32, 31, 4]);
+    expect(countsAtEmbed).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 255]);
+    expect(progress).toEqual(paths.filter((p) => p !== missing).map((path, i) => [i + 1, 260, path]));
+    expect(countState.get()).toBe(259);
+
+    writeFileSync(join(root, missing), content);
+    expect(await buildSemanticIndex(db, root, { embedder })).toEqual({
+      filesEmbedded: 1, chunksWritten: 1, chunksSkipped: 0,
+    });
+    expect(countState.get()).toBe(260);
+  });
+
+  it("字符预算使同一页提前提交，并保持向量与 chunk 对齐", async () => {
+    const content = "x".repeat(4100);
+    for (let i = 0; i < 3; i++) {
+      const path = `src/f${i}.ts`;
+      writeFileSync(join(root, path), content);
+      const id = seedFile(path, content, "h1");
+      for (let j = 0; j < 100; j++) {
+        seedSymbol(id, `symbol${j}`, `file${i}.symbol${j}`, 1, 1, "", "");
+      }
+    }
+    const countState = db.prepare("SELECT count(*) FROM code_chunks_state").pluck();
+    const countsAtEmbed: number[] = [];
+    const batchSizes: number[] = [];
+    const embedder: SemanticEmbedder = {
+      async embedBatch(texts) {
+        countsAtEmbed.push(countState.get() as number);
+        batchSizes.push(texts.length);
+        return texts.map((text) => new Float32Array(SEMANTIC_EMBED_DIM).fill(Number(text[4])));
+      },
+    };
+    const opts = {
+      embedder,
+      chunkMaxChars: 4096,
+      embedBatchSize: 256,
+      // 普通表替身只验证 rowid 对齐与删除，不替代真实 sqlite-vec 集成测试。
+      ensureVecTable: () => db.exec("CREATE TABLE IF NOT EXISTS code_chunks_vec (embedding BLOB NOT NULL)"),
+    };
+    expect(await buildSemanticIndex(db, root, opts)).toEqual({
+      filesEmbedded: 3, chunksWritten: 300, chunksSkipped: 0,
+    });
+    expect(countsAtEmbed).toEqual([0, 2]);
+    expect(batchSizes).toEqual([200, 100]);
+
+    const paired = db.prepare(`SELECT c.path, v.embedding FROM code_chunks c
+      JOIN code_chunks_vec v ON v.rowid = c.id ORDER BY c.path`).all() as Array<{ path: string; embedding: Buffer }>;
+    expect(paired).toHaveLength(300);
+    expect(paired.every(({ path, embedding }) => embedding.readFloatLE(0) === Number(path[5]))).toBe(true);
+
+    db.exec("UPDATE files SET hash = 'h2' WHERE path = 'src/f1.ts'; DELETE FROM files WHERE path = 'src/f0.ts'");
+    expect((await buildSemanticIndex(db, root, opts)).filesEmbedded).toBe(1);
+    expect(db.prepare("SELECT count(*) FROM code_chunks_vec").pluck().get()).toBe(200);
+    expect(db.prepare("SELECT count(*) FROM code_chunks WHERE file_hash = 'h2'").pluck().get()).toBe(100);
+  });
+
   it("嵌入批次失败不拖垮整体：该批跳过、其余照常入库", async () => {
     writeFileSync(join(root, "src", "a.ts"), "function a() {\n  return 1;\n}\n");
     writeFileSync(join(root, "src", "b.ts"), "function b() {\n  return 2;\n}\n");

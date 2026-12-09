@@ -17,11 +17,13 @@ function makeCtx(extra: Record<string, unknown> = {}): ReActLoopContext {
     stageId: "react",
     messages: [{ role: "system", content: "system" }, { role: "user", content: "q" }],
     history: [],
+    taskReports: [],
     lastAssistant: "",
     opts: {
       sessionId: "forced-test",
       signal: undefined,
       llmApiKey: "key",
+      userMessage: "用户原始问题",
       onEvent: vi.fn(),
     },
     ...extra,
@@ -51,23 +53,44 @@ describe("forcedFinalReport", () => {
     mockResponse(report);
     const out = await forcedFinalReport(makeCtx(), "iteration cap");
     expect(out).toBe(report);
-    const instruction = (vi.mocked(chatCompletionStream).mock.calls[0]![1] as { content: string }[]).at(-1)!;
-    // 行为约束：停止搜索、不调用工具、仅基于已有证据、partial 标注。
+    const callMessages = vi.mocked(chatCompletionStream).mock.calls[0]![1] as { role: string; content: string }[];
+    // 独立请求：仅 system + user，不带历史与工具结果。
+    expect(callMessages.map((message) => message.role)).toEqual(["system", "user"]);
+    expect(callMessages.some((message) => message.content === "system" || message.content === "q")).toBe(false);
+    expect(vi.mocked(chatCompletionStream).mock.calls[0]![2]?.tools).toEqual([]);
+    const instruction = callMessages.at(-1)!;
+    expect(callMessages[0]!.content).toContain("Do not call any tools");
+    expect(instruction.content).toContain("## User request");
+    // 行为约束：停止搜索、不调用工具、仅基于提供的素材、partial 标注。
     expect(instruction.content).toContain("Stop searching now");
     expect(instruction.content).toContain("Do not call any tools");
-    expect(instruction.content).toContain("ONLY on the evidence already gathered");
-    expect(instruction.content).toContain("label them as partial");
-    // 强制报告同样遵循简洁、格式与验证要求。
-    expect(instruction.content).toContain("Reports are for people to read");
-    expect(instruction.content).toContain("concise, plain language");
-    expect(instruction.content).toContain("Format the reply as Markdown");
-    expect(instruction.content).toContain("Never claim that something passed unless it was verified");
-    expect(instruction.content).not.toContain("Do not list changed files or symbols");
-    expect(instruction.content).not.toContain("`file:line` or one key command line");
-    expect(instruction.content).not.toContain("verified (tests/typecheck/command) versus judgment");
+    expect(instruction.content).toContain("ONLY on the material provided");
+    // 无已有助手文本时不输出空的 notes 段。
+    expect(instruction.content).not.toContain("## Assistant notes so far");
+    // 格式与验证要求位于 system 提示词。
+    const system = callMessages[0]!.content;
+    expect(system).toContain("Reports are for people to read");
+    expect(system).toContain("concise, plain language");
+    expect(system).toContain("Format the reply as Markdown");
+    expect(system).toContain("Never claim that something passed unless it was verified");
+    expect(system).toContain("label them as partial");
     // 不再强制固定四段顺序与 Markdown 标题。
-    expect(instruction.content).not.toContain("fixed order, four parts");
-    expect(instruction.content).not.toContain("Markdown headings");
+    expect(system).not.toContain("fixed order, four parts");
+    expect(system).not.toContain("Markdown headings");
+  });
+
+  it("有子任务报告时拼入 user 素材，不带工具结果", async () => {
+    mockResponse("## Findings\n- ok");
+    const ctx = makeCtx({
+      history: [{ role: "user", content: "q" }, { role: "assistant", content: "之前的发现：src/a.ts" }],
+      taskReports: [{ taskId: "t1", executionGuidance: "改 A", status: "completed", report: "A 已改完" }],
+    });
+    await forcedFinalReport(ctx, "iteration cap");
+    const callMessages = vi.mocked(chatCompletionStream).mock.calls[0]![1] as { role: string; content: string }[];
+    expect(callMessages).toHaveLength(2);
+    expect(callMessages[1]!.content).toContain("## Sub-task reports");
+    expect(callMessages[1]!.content).toContain("改 A");
+    expect(callMessages[1]!.content).toContain("A 已改完");
   });
 
   it("空回答时回退到历史中已有的 assistant 文本", async () => {

@@ -27,7 +27,7 @@ import { buildSessionPersistPayload, enqueueSessionPersist, validateSessionData 
 import { compactHistory } from "./history-compact.ts";
 import { CodemapManager } from "./codemap-manager.ts";
 import { WorkspaceFileWatcher } from "./workspace-watcher.ts";
-import { executeAgentTurn } from "./turn-execution.ts";
+import { dropTurnFromHistory, executeAgentTurn } from "./turn-execution.ts";
 import { stopLspForWorkspace } from "./harness/tools/lsp.ts";
 
 import { assertSpecTaskReady, readApprovedSpecTask, type SpecTaskRef } from "./spec-task-document.ts";
@@ -677,6 +677,9 @@ export class SessionOrchestrator {
       ?? this.state.workspace?.root
       ?? null;
     if (!root || !sid) return false;
+    // 先登记再删：中止收尾与本轮删除并发时，即使下面的磁盘删除尚未完成，
+    // 收尾也能据此跳过把已删轮的部分结果写回 history / 会话 JSON。
+    r?.deletedTurnIds.add(turnId);
 
     const original = await loadTurn(root, sid, turnId);
     if (!original) return false;
@@ -689,14 +692,8 @@ export class SessionOrchestrator {
     // carries turnId; the loop's assistant/tool rows for this turn follow it
     // up to the next user row, so remove by that round boundary.
     if (r) {
-      const start = r.history.findIndex((h) => h.role === "user" && h.turnId === turnId);
-      if (start >= 0) {
-        let end = start + 1;
-        while (end < r.history.length && r.history[end]!.role !== "user") end++;
-        // 用户手动中止后追加的中断标记是 user 角色的合成行，紧跟在本轮
-        // 助理回复之后、属于同一轮次，随轮次一起从 LLM 上下文删除。
-        while (end < r.history.length && r.history[end]?.metadata?.source === "interrupt_marker") end++;
-        r.history = [...r.history.slice(0, start), ...r.history.slice(end)];
+      for (const deleted of r.deletedTurnIds) {
+        r.history = dropTurnFromHistory(r.history, deleted);
       }
       await this.persist(sid);
     }

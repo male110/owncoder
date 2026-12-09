@@ -278,6 +278,21 @@ export function useChatActions(deps: {
       } catch (error) {
         console.warn("[applyChatResult] 补删被中止轮失败", error);
       }
+    } else if (wasPendingDelete && !incomingHasNewUser) {
+      // 停止窗口里已丢弃本轮、且返回历史并未带回本轮（尚未落盘即被取消）：
+      // 此时没有可补删的 turnId，但乐观行可能已被历史合并换成带 turnId 的落盘行。
+      // 以乐观行内容为线索定位该轮，登记墓碑并补做物理删除。
+      const discarded = lastUserTurn(merged);
+      if (discarded?.turnId && previousUser && discarded.turnId !== previousUser.turnId) {
+        const start = merged.findIndex((turn) => turn.role === "user" && turn.turnId === discarded.turnId);
+        if (start >= 0) merged = merged.slice(0, start);
+        chat.markTurnDeleted(discarded.turnId, sid);
+        try {
+          await window.owncoder.deleteChatTurn(discarded.turnId, sid);
+        } catch (error) {
+          console.warn("[applyChatResult] 补删被中止轮失败", error);
+        }
+      }
     }
 
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);

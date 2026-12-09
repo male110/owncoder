@@ -68,6 +68,11 @@ export interface SessionRuntime {
   workspaceRoot: string | null;
   /** Query-only index bound to workspaceRoot. Survives a later global project switch. */
   index: IndexClient | null;
+  /**
+   * 已被用户删除的轮次 id。中止收尾（turn-execution 的 catch 分支）与本轮删除
+   * 并发时，用它判断该轮是否还应该把部分结果写回 history / 落盘。
+   */
+  deletedTurnIds: Set<string>;
 }
 
 export function createSessionRuntime(id: string, mode: AgentMode = "agent"): SessionRuntime {
@@ -92,5 +97,6 @@ export function createSessionRuntime(id: string, mode: AgentMode = "agent"): Ses
     activePlanUpdateQueue: Promise.resolve(),
     workspaceRoot: null,
     index: null,
+    deletedTurnIds: new Set<string>(),
   };
 }
