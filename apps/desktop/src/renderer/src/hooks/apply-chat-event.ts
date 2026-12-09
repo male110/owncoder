@@ -323,11 +323,14 @@ export function applyChatEvent(
       } else {
         chat.setErrorAlert(toAppError(ev.message), sid);
       }
-      // 真正的错误意味着本轮已终止：把仍处于 running 的会话状态复位为
-      // idle，让侧边栏旋转图标立即消失（与「停止」场景的 markSessionCompleted
-      // 对称）。仅在当前确为 running 时复位，避免盖掉 completed/idle 终态；
-      // 只改该会话，不影响其他会话的图标行为。
-      chat.patchLiveState((rt) => (rt.status === "running" ? { status: "idle" } : {}), sid);
+      // error 不代表会话已停止：Explore 子代理的 error 会原样转发到主会话
+      // （主循环继续执行），辅助阶段的补全失败也只发 error 不中断。运行图标
+      // 由 sending 决定——仍在发送就保持 running，等 setSending(false) 收口；
+      // 只有不在发送中的残留 running 才复位为 idle。
+      chat.patchLiveState(
+        (rt) => (rt.status === "running" && !rt.sending ? { status: "idle" } : {}),
+        sid,
+      );
     }
     chat.setLiveStatus("", sid);
     return;

@@ -56,6 +56,32 @@ describe("mergeIncomingHistory", () => {
       reply,
     ]);
   });
+
+  it("停止时即使两轮文案相同也保留上一轮和当前乐观轮", () => {
+    const previousUser = { role: "user" as const, turnId: "t1", content: "hello" };
+    const previousReply = { role: "assistant" as const, turnId: "t1", content: "world" };
+    const optimisticUser = { role: "user" as const, content: "hello" };
+    const merged = mergeIncomingHistory(
+      [previousUser, previousReply, optimisticUser],
+      [previousUser, previousReply],
+    );
+
+    expect(merged).toEqual([previousUser, previousReply, optimisticUser]);
+  });
+
+  it("停止后返回的中止轮不得覆盖上一轮", () => {
+    const previousUser = { role: "user" as const, turnId: "t1", content: "hello" };
+    const previousReply = { role: "assistant" as const, turnId: "t1", content: "world" };
+    const stoppedUser = { role: "user" as const, turnId: "t2", content: "hello" };
+    const stoppedReply = { role: "assistant" as const, turnId: "t2", content: "[用户已中止]" };
+    const optimisticUser = { role: "user" as const, content: "hello" };
+    const merged = mergeIncomingHistory(
+      [previousUser, previousReply, optimisticUser],
+      [previousUser, previousReply, stoppedUser, stoppedReply],
+    );
+
+    expect(merged).toEqual([previousUser, previousReply, stoppedUser, stoppedReply]);
+  });
 });
 
 describe("新会话输入到发送载荷", () => {

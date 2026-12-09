@@ -61,6 +61,55 @@ describe("mergeHistoryPage", () => {
     expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "optimistic", "streamed reply"]);
     expect(result.hasOlderPages).toBe(false);
   });
+
+  it("停止后短首页缺少当前中止轮时，不得丢掉上一轮和当前轮", () => {
+    const current = [
+      ...round("t1", "q1", "a1"),
+      ...round("t2", "q2", "[用户已中止]"),
+    ];
+    const page = round("t1", "q1", "a1");
+    const result = mergeHistoryPage(current, page, "latest");
+    expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "q2", "[用户已中止]"]);
+  });
+
+  it("停止后首页尚未盖章的上一轮不得在重叠替换时被丢弃", () => {
+    const current: ChatTurnDto[] = [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "[用户已中止]" },
+    ];
+    const page = [{ role: "user", turnId: "t2", content: "q2" }];
+    const result = mergeHistoryPage(current, page, "latest");
+    expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "q2", "[用户已中止]"]);
+  });
+});
+
+describe("per-session running status", () => {
+  const reset = () => useChatStore.setState({ activeSessionId: "a", bySession: {}, status: "idle", sending: false });
+
+  it("turn_complete 早于 IPC 返回到达时，发送中的后台会话保持 running", () => {
+    reset();
+    useChatStore.getState().setSending(true, "b");
+    useChatStore.getState().markSessionCompleted("b");
+    expect(useChatStore.getState().bySession["b"]?.status).toBe("running");
+    useChatStore.getState().setSending(false, "b");
+    expect(useChatStore.getState().bySession["b"]?.status).toBe("completed");
+  });
+
+  it("不在发送中的会话收到 turn_complete 直接标记 completed", () => {
+    reset();
+    useChatStore.getState().markSessionCompleted("b");
+    expect(useChatStore.getState().bySession["b"]?.status).toBe("completed");
+  });
+
+  it("后台会话 running 不受焦点会话切换影响", () => {
+    reset();
+    useChatStore.getState().setSending(true, "b");
+    useChatStore.getState().setActiveSession("c");
+    expect(useChatStore.getState().bySession["b"]?.status).toBe("running");
+    expect(useChatStore.getState().bySession["b"]?.sending).toBe(true);
+  });
 });
 
 describe("chat-store history pagination", () => {

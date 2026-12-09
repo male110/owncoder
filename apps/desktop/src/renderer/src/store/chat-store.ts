@@ -302,6 +302,19 @@ export function mergeHistoryPage(
 
   // 页面与已有历史重叠：在第一处重叠轮的位置插入整页，之后的重叠轮全部丢弃。
   const firstMatch = base.findIndex(inPage);
+  let newestBaseTurnId: string | undefined;
+  for (let i = base.length - 1; i >= 0; i--) {
+    const id = base[i]?.turnId;
+    if (id) {
+      newestBaseTurnId = id;
+      break;
+    }
+  }
+  const baseNewest = newestBaseTurnId ? base.filter((t) => t.turnId === newestBaseTurnId) : [];
+  const pageNewest = newestBaseTurnId ? incoming.filter((t) => t.turnId === newestBaseTurnId) : [];
+  const keepBaseNewest = Boolean(
+    newestBaseTurnId && pageTurns.has(newestBaseTurnId) && baseNewest.length > pageNewest.length,
+  );
   const out: ChatTurnDto[] = [];
   let hasOlderPages = false;
   let inserted = false;
@@ -309,16 +322,22 @@ export function mergeHistoryPage(
     const t = base[i]!;
     if (inPage(t)) {
       if (!inserted) {
-        out.push(...incoming);
+        if (keepBaseNewest) {
+          // 首页可能还是 user 占位（cancelled 尚未投影完整），runtime 已有
+          // 中止助手行时保留更完整的当前轮，避免停止后当前轮蒸发。
+          out.push(...incoming.filter((row) => row.turnId !== newestBaseTurnId));
+          out.push(...baseNewest);
+        } else {
+          out.push(...incoming);
+        }
         inserted = true;
       }
       continue;
     }
     if (mode === "latest" && i < firstMatch) {
-      // 页面之前的行：有 turnId 的是已加载的更早页，保留；
-      // 没有 turnId 的只能是 legacy 投影（首页已含其完整版本），丢弃避免重复。
-      if (!t.turnId) continue;
-      hasOlderPages = true;
+      // 页面之前的行：有 turnId 的是已加载的更早页；没有 turnId 的可能是
+      // 尚未盖章的上一轮。Stop 后首页若从当前轮才重叠，丢掉这些行会让上一轮消失。
+      if (t.turnId) hasOlderPages = true;
     }
     out.push(t);
   }
@@ -1095,16 +1114,16 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
   markSessionCompleted: (sid) =>
     set((s) => {
       const rt = readRuntime(s, sid);
-      // The "done" event has arrived — the turn is finished. Set the status to
-      // "completed" immediately regardless of the `sending` flag. Previously we
-      // kept "running" when sending was still true (waiting for setSending(false)
-      // to correct it), but that created a window where a completed session
-      // showed a spinning icon if the user switched away before setSending(false)
-      // ran. The `sending` flag is managed independently by setSending(false).
+      // turn_complete 经主进程缓冲，可能晚于下一轮开始才到达；spec 批量执行时
+      // 也会在任务之间到达。此时 sending 仍为 true 说明会话还在执行，必须保持
+      // running，否则侧栏与项目列表的运行中图标会在执行期间消失。running 由
+      // setSending(false) 收口为 completed（所有发起路径都在 finally 里收尾）。
+      const stillSending = rt.sending;
       const patch: Partial<ChatSessionRuntime> = {
-        status: "completed",
+        status: stillSending ? "running" : "completed",
         llmRetry: null,
       };
+      // 仍在执行时只保留状态图标，下面的清理照常进行。
       // Any still-pending dangerous-command confirmations are now stale (the
       // main process auto-rejects them on timeout/turn end), so clear them.
       if (rt.dangerousConfirmations.length > 0) {

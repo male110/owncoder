@@ -34,6 +34,35 @@ function apply(ev: ChatEventDto, sessionId: string | null = "s1") {
   applyChatEvent(useChatStore.getState(), useSessionStore.getState(), sessionId, ev);
 }
 
+describe("error event keeps the running icon while the session is still sending", () => {
+  afterEach(() => {
+    useChatStore.getState().sanitizeAllSessionStatuses();
+  });
+
+  it("keeps a background session running when a forwarded error arrives mid-turn", () => {
+    resetChat("focus");
+    useChatStore.getState().ensureSession("bg");
+    useChatStore.getState().setSending(true, "bg");
+    apply({ type: "error", sessionId: "bg", message: "Task may be incomplete: subagent limit reached" }, "bg");
+
+    expect(useChatStore.getState().bySession["bg"]?.status).toBe("running");
+    expect(useChatStore.getState().bySession["bg"]?.sending).toBe(true);
+    expect(useChatStore.getState().status).toBe("idle");
+
+    useChatStore.getState().setSending(false, "bg");
+    expect(useChatStore.getState().bySession["bg"]?.status).toBe("completed");
+  });
+
+  it("still resets a stale running icon when no turn is in flight", () => {
+    resetChat("s1");
+    useChatStore.setState({ status: "running", bySession: { s1: { ...useChatStore.getState().bySession["s1"]!, status: "running" } } });
+    apply({ type: "error", sessionId: "s1", message: "boom" }, "s1");
+
+    expect(useChatStore.getState().bySession["s1"]?.status).toBe("idle");
+    expect(useChatStore.getState().errorAlert?.message).toBe("boom");
+  });
+});
+
 describe("task_update progress", () => {
   it("ignores unscoped progress for a versioned Spec document and applies it otherwise", () => {
     const sid = "spec-progress";

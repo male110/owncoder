@@ -39,13 +39,41 @@ function chatTurnKey(turn: ChatTurnDto): string {
   return `${turn.role}:${turn.id ?? ""}:${turn.content}`;
 }
 
-function sameChatTurn(a: ChatTurnDto, b: ChatTurnDto): boolean {
+function hasDurableId(turn: ChatTurnDto): boolean {
+  return Boolean(turn.turnId || turn.id);
+}
+
+function identityMatch(a: ChatTurnDto, b: ChatTurnDto): boolean {
   if (a.role !== b.role) return false;
+  if (a.turnId && b.turnId) return a.turnId === b.turnId;
   if (a.id && b.id) return a.id === b.id;
-  // The optimistic user turn has no id. Match it to the persisted turn so
-  // applying the send result replaces the optimistic row instead of appending
-  // a second copy of the same round.
+  return false;
+}
+
+function sameChatTurn(a: ChatTurnDto, b: ChatTurnDto): boolean {
+  if (identityMatch(a, b)) return true;
+  if (a.role !== b.role) return false;
+  // Optimistic rows have no durable identity. Match them by content so the
+  // persisted copy replaces the local placeholder — but never treat a
+  // previous persisted turn as the in-flight one (repeated prompts / Stop).
+  if (hasDurableId(a)) return false;
   return (a.role === "user" || a.role === "assistant") && a.content === b.content;
+}
+
+function finishHistoryMerge(
+  current: ChatTurnDto[],
+  incoming: ChatTurnDto[],
+  found: number,
+  incomingIndex: number,
+): ChatTurnDto[] {
+  const incomingTail = incoming.slice(incomingIndex);
+  const merged = [...current.slice(0, found), ...incomingTail];
+  // Stop / abort may return only the already-persisted prefix. Keep the local
+  // tail (optimistic user, partial assistant, abort placeholder) so the
+  // in-flight round does not evaporate.
+  if (merged.length >= current.length) return merged;
+  const extra = current.slice(found + incomingTail.length);
+  return extra.length > 0 ? [...merged, ...extra] : merged;
 }
 
 /** Keep prepended older turns and apply the backend tail (including the new reply). */
@@ -54,10 +82,16 @@ export function mergeIncomingHistory(current: ChatTurnDto[], incoming: ChatTurnD
   if (incoming.length === 0) return current;
 
   for (let i = 0; i < incoming.length; i++) {
-    const found = current.findIndex((turn) => sameChatTurn(turn, incoming[i]!));
-    if (found >= 0) {
-      return [...current.slice(0, found), ...incoming.slice(i)];
+    const incomingTurn = incoming[i]!;
+    const identity = current.findIndex((turn) => identityMatch(turn, incomingTurn));
+    if (identity >= 0) return finishHistoryMerge(current, incoming, identity, i);
+    // 只把尚未落盘的乐观行按正文对齐。已落盘的上一轮即使文案相同
+    // 也不能当成当前轮的起点，否则 Stop 会把上一轮和当前轮一起切掉。
+    let found = -1;
+    for (let j = 0; j < current.length; j++) {
+      if (!hasDurableId(current[j]!) && sameChatTurn(current[j]!, incomingTurn)) found = j;
     }
+    if (found >= 0) return finishHistoryMerge(current, incoming, found, i);
   }
 
   const existing = new Set(current.map(chatTurnKey));
@@ -255,10 +289,7 @@ export function useChatActions(deps: {
       (previousUser === undefined || (returnedUser.turnId && previousUser.turnId
         ? returnedUser.turnId !== previousUser.turnId
         : !sameChatTurn(returnedUser, previousUser)));
-    let currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
-    if (!res.ok && res.aborted && optimisticUser && !incomingHasNewUser) {
-      currentHistory = currentHistory.filter((turn) => turn !== optimisticUser);
-    }
+    const currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
     // 在合并前读取删除意图：用户在「正在停止…」窗口已删除本轮，乐观行已被
     // 本地移除，待这次返回的持久化 history 把 cancelled 轮带回来后补做物理删除。
     const wasPendingDelete = useChatStore.getState().bySession[sid]?.pendingDelete === true;
