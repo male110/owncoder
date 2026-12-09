@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chatCompletionStream } from "@owncoder/llm";
+import { createRuntimeLogger } from "../../runtime-logger.ts";
 import { callModelForIteration } from "./react-llm-call.ts";
 import { createLoopState, createTerminationConfig } from "./termination.ts";
 import { finalizeTerminal } from "./react-finalize.ts";
@@ -12,6 +13,10 @@ vi.mock("@owncoder/llm", async (importOriginal) => ({
 vi.mock("./react-finalize.ts", () => ({
   applyRunEvent: vi.fn(),
   finalizeTerminal: vi.fn(),
+}));
+const logger = { info: vi.fn() };
+vi.mock("../../runtime-logger.ts", () => ({
+  createRuntimeLogger: vi.fn(() => logger),
 }));
 
 function makeCtx(onEvent: ReturnType<typeof vi.fn>, llmMaxRetries = 1): ReActLoopContext {
@@ -42,6 +47,8 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.mocked(chatCompletionStream).mockReset();
+    vi.mocked(createRuntimeLogger).mockClear();
+    logger.info.mockReset();
   });
 
   it("LLM 层内部重试（超时/网络/HTTP）原样透传倒计时字段", async () => {
@@ -53,6 +60,14 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
     });
 
     expect((await callModelForIteration(ctx, 0)).kind).toBe("ok");
+    const events = logger.info.mock.calls.map(([details]) => details);
+    const request = events.filter((details) => details.event === "react.request");
+    const response = events.filter((details) => details.event === "react.response");
+    expect(request).toHaveLength(1);
+    expect(response).toHaveLength(1);
+    expect(request[0]).toMatchObject({ direction: "REQUEST", attempt: 1, model: "test-model" });
+    expect(response[0]).toMatchObject({ direction: "RESPONSE", status: "success", attempt: 1, finishReason: "stop" });
+    expect(response[0]?.requestId).toBe(request[0]?.requestId);
     expect(retryEvents(onEvent)).toEqual([
       { type: "llm_retry", attempt: 1, maxRetries: 3, delayMs: 3000, reason: "timeout" },
     ]);
@@ -86,6 +101,14 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
     await vi.advanceTimersByTimeAsync(2000);
 
     expect((await promise).kind).toBe("ok");
+    const events = logger.info.mock.calls.map(([details]) => details);
+    const requests = events.filter((details) => details.event === "react.request");
+    const responses = events.filter((details) => details.event === "react.response");
+    expect(requests).toHaveLength(2);
+    expect(responses).toHaveLength(2);
+    expect(responses.map((details) => details.status)).toEqual(["failed", "success"]);
+    expect(requests.map((details) => details.attempt)).toEqual([1, 2]);
+    expect(responses.map((details) => details.requestId)).toEqual(requests.map((details) => details.requestId));
     expect(ctx.tracer.addEvent).toHaveBeenCalledWith(
       expect.anything(),
       "retry",
@@ -118,6 +141,10 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
       }),
       "interrupted",
     );
+    const responses = logger.info.mock.calls.map(([details]) => details).filter((details) => details.event === "react.response");
+    expect(responses).toHaveLength(2);
+    expect(responses.every((details) => details.status === "failed")).toBe(true);
+    expect(new Set(responses.map((details) => details.requestId)).size).toBe(2);
   });
 
   it("用户取消不上报重试，直接以 interrupted 终态退出", async () => {
@@ -131,5 +158,28 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
     const out = await callModelForIteration(ctx, 0);
     expect(out.kind).toBe("exit");
     expect(retryEvents(onEvent)).toEqual([]);
+    expect(vi.mocked(chatCompletionStream)).not.toHaveBeenCalled();
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+
+  it("请求已开始后取消，记一条 cancelled RESPONSE 且不重试", async () => {
+    const onEvent = vi.fn();
+    const ac = new AbortController();
+    const ctx = makeCtx(onEvent, 1);
+    (ctx.opts as { signal?: AbortSignal }).signal = ac.signal;
+    vi.mocked(chatCompletionStream).mockImplementation(async () => {
+      ac.abort(new Error("user cancelled"));
+      throw Object.assign(new Error("user cancelled"), { name: "AbortError" });
+    });
+
+    const out = await callModelForIteration(ctx, 0);
+    expect(out.kind).toBe("exit");
+    expect(vi.mocked(chatCompletionStream)).toHaveBeenCalledTimes(1);
+    expect(retryEvents(onEvent)).toEqual([]);
+    const events = logger.info.mock.calls.map(([details]) => details);
+    expect(events.filter((details) => details.event === "react.request")).toHaveLength(1);
+    const responses = events.filter((details) => details.event === "react.response");
+    expect(responses).toHaveLength(1);
+    expect(responses[0]).toMatchObject({ status: "cancelled", attempt: 1, error: "user cancelled" });
   });
 });

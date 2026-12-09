@@ -873,7 +873,13 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
       // 助理回复之后、属于同一轮次，随轮次一起移除（与 core deleteTurnPair 一致）。
       while (end < rt.history.length && rt.history[end]?.metadata?.source === "interrupt_marker") end++;
       const history = [...rt.history.slice(0, start), ...rt.history.slice(end)];
-      return applyRuntime(s, sid, { history, deletedTurnIds });
+      // 中止场景下分解结果只存在于 liveEvents（回合结束时被刻意保留），
+      // 删除该轮后若历史区不再有分解卡片，需一并清掉实时区的分解卡，否则会残留。
+      const remainingHasDecomposition = history.some((h) => h.taskDecomposition);
+      const liveEvents = remainingHasDecomposition
+        ? rt.liveEvents
+        : rt.liveEvents.filter((e) => e.kind !== "decompose");
+      return applyRuntime(s, sid, { history, deletedTurnIds, liveEvents });
     }),
 
   /**

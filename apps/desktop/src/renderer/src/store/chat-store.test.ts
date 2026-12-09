@@ -223,6 +223,23 @@ describe("chat-store history pagination", () => {
     expect(rt.history.some((t) => t.turnId === "t2")).toBe(false);
   });
 
+  it("removeTurnFromHistory 删除中止轮时一并清除残留在 liveEvents 的分解卡", () => {
+    const store = useChatStore.getState();
+    store.setHistory(
+      [
+        ...round("d1", "q1", "a1"),
+        { role: "user", turnId: "d2", content: "q2" },
+        { role: "assistant", content: "a2 [用户已中止]" },
+      ],
+      "s1",
+    );
+    store.pushDecompose({ tasks: [] } as never, "s1");
+    store.removeTurnFromHistory("d2", "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["d1", "d1"]);
+    expect(rt.liveEvents.some((e) => e.kind === "decompose")).toBe(false);
+  });
+
   it("分页刷新先于删除落盘返回时，墓碑阻止已删轮重新出现在列表末尾", () => {
     const store = useChatStore.getState();
     store.replaceHistoryPage([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2")], 1, true, "s1");

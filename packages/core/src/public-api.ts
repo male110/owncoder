@@ -51,6 +51,7 @@ export {
   HISTORY_NEAR_DUPLICATE_THRESHOLD,
 } from "./harness/loop.ts";
 export { isRedactionEnabled, isSensitiveFile, redactSecrets } from "./harness/redact.ts";
+export { createRuntimeLogger, getRuntimeLogger, type RuntimeLogBindings } from "./runtime-logger.ts";
 export type { SessionState } from "./session-runtime.ts";
 export { listSessionMetas } from "./session-store.ts";
 export {
