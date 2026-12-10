@@ -873,7 +873,13 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
       // 助理回复之后、属于同一轮次，随轮次一起移除（与 core deleteTurnPair 一致）。
       while (end < rt.history.length && rt.history[end]?.metadata?.source === "interrupt_marker") end++;
       const history = [...rt.history.slice(0, start), ...rt.history.slice(end)];
-      return applyRuntime(s, sid, { history, deletedTurnIds });
+      // 已结束的最新一轮仍可能在实时区保留分解卡。
+      const removedLatestCompletedTurn = end === rt.history.length && !rt.sending;
+      return applyRuntime(s, sid, {
+        history,
+        deletedTurnIds,
+        ...(removedLatestCompletedTurn ? { liveEvents: [], taskRun: null } : {}),
+      });
     }),
 
   /**

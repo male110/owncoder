@@ -199,6 +199,26 @@ describe("chat-store history pagination", () => {
     expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t3", "t3", "t4", "t4"]);
   });
 
+  it("连续追加的消息在切换会话前后保持顺序", () => {
+    const store = useChatStore.getState();
+    const first = round("t1", "q1", "a1");
+    const second = round("t2", "q2", "a2");
+    const third = round("t3", "q3", "a3");
+    const other = round("t4", "q4", "a4");
+
+    store.setActiveSession("s1");
+    store.setHistory(first, "s1");
+    store.setHistory([...first, ...second], "s1");
+    store.setHistory([...first, ...second, ...third], "s1");
+    expect(useChatStore.getState().bySession.s1.history).toEqual([...first, ...second, ...third]);
+
+    store.setActiveSession("s2");
+    store.setHistory(other, "s2");
+    store.setActiveSession("s1");
+    expect(useChatStore.getState().bySession.s1.history).toEqual([...first, ...second, ...third]);
+    expect(useChatStore.getState().bySession.s2.history).toEqual(other);
+  });
+
   it("removeTurnFromHistory 删除中止轮时连同中断标记行一起移除并登记墓碑", () => {
     const store = useChatStore.getState();
     store.setHistory(
@@ -223,7 +243,39 @@ describe("chat-store history pagination", () => {
     expect(rt.history.some((t) => t.turnId === "t2")).toBe(false);
   });
 
-  it("分页刷新先于删除落盘返回时，墓碑阻止已删轮重新出现在列表末尾", () => {
+  it("删除最后一轮后清除已结束回合遗留的分解状态", () => {
+    const store = useChatStore.getState();
+    const history = [...round("turn-1", "问题", "回复"), ...round("turn-2", "q2", "a2"), ...round("turn-3", "q3", "a3")];
+    store.setHistory(history, "session-1");
+    useChatStore.setState((state) => ({
+      bySession: {
+        ...state.bySession,
+        "session-1": {
+          ...state.bySession["session-1"],
+          liveEvents: [{ kind: "decompose", id: "decompose-1" } as never],
+        },
+      },
+    }));
+    expect(useChatStore.getState().bySession["session-1"].history).toEqual(history);
+    store.removeTurnFromHistory("turn-2", "session-1");
+    expect(useChatStore.getState().bySession["session-1"].history).toEqual([
+      ...history.slice(0, 2),
+      ...history.slice(4),
+    ]);
+    store.removeTurnFromHistory("turn-3", "session-1");
+    expect(useChatStore.getState().bySession["session-1"].history).toEqual(history.slice(0, 2));
+    store.setHistory(history, "session-1");
+    expect(useChatStore.getState().bySession["session-1"].history).toEqual(history.slice(0, 2));
+
+    useChatStore.getState().removeTurnFromHistory("turn-1", "session-1");
+
+    const runtime = useChatStore.getState().bySession["session-1"];
+    expect(runtime?.history).toEqual([]);
+    expect(runtime?.liveEvents).toEqual([]);
+    expect(runtime?.taskRun).toBeNull();
+  });
+
+
     const store = useChatStore.getState();
     store.replaceHistoryPage([...round("t1", "q1", "a1"), ...round("t2", "q2", "a2")], 1, true, "s1");
     // 用户删除 t2：本地立即移除并登记墓碑，主进程物理删除尚在进行
@@ -322,4 +374,3 @@ describe("chat-store history pagination", () => {
     const rt = useChatStore.getState().bySession.s1!;
     expect(rt.history.map((t) => t.turnId)).toEqual(["t1", "t1", "t3", "t3"]);
   });
-});

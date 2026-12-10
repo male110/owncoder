@@ -394,6 +394,7 @@ export function App() {
         <>
           <ChangesBar
             changes={changes}
+            sending={sending}
             busy={busy || sending}
             keepAllBusy={keepAllBusy}
             onKeepAll={() => void onKeepAll()}
