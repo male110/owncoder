@@ -221,3 +221,57 @@ describe("ReAct 工具历史参数", () => {
     expect(history.find((turn) => turn.id === "unknown")?.toolArgs).toEqual({ file_path: "src/file.ts" });
   });
 });
+
+describe("无进展工具循环与回放的边界", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearGuardedReplaySessions();
+    vi.mocked(executeTool).mockResolvedValue({ ok: true, output: "完成" });
+  });
+
+  it("记录的后继与前驱相同时只回放一次，随后交还模型而不是连续重放触发循环终止", async () => {
+    const self = { id: "self", name: "read_file", arguments: { file_path: "src/self.ts" } };
+    const other = { id: "other", name: "read_file", arguments: { file_path: "src/other.ts" } };
+    const { events, result } = await runCalls([self], {
+      maxIter: 4,
+      opts: { guardedReplay: [{
+        id: "self-repeat",
+        predecessorTool: "read_file",
+        predecessorArgumentsDigest: createGuardedReplayArgumentsDigest(self.arguments),
+        guard: { kind: "ok" },
+        nextTool: "read_file",
+        nextArguments: self.arguments,
+        maxConsecutiveSteps: 3,
+        expectedReplayCostTokens: 0,
+      }] },
+    }, { prompt_tokens: 1900, completion_tokens: 100, total_tokens: 2000 }, [[other], [other]]);
+
+    // it0 模型→self；it1 回放 self（唯一一次）；it2 record_already_completed→交还模型→other；
+    // it3 no_matching_record→交还模型→other。模型共 3 次、工具共 4 次。
+    expect(executeTool).toHaveBeenCalledTimes(4);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(3);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "guarded_replay", outcome: "executed", iteration: 1, recordId: "self-repeat",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "guarded_replay", outcome: "fallback", reason: "record_already_completed",
+    }));
+    expect(events.some((event) => event.type === "error" && String(event.message).includes("Tool loop detected"))).toBe(false);
+    expect(result.aborted).toBe(false);
+  });
+
+  it("模型连续三次发出相同调用时先注入提醒并继续，而不是直接报错终止", async () => {
+    vi.mocked(chatCompletionStream).mockResolvedValue({
+      choices: [{ message: { role: "assistant", content: "已根据提醒改为给出结论" }, finish_reason: "stop" }],
+    } as Awaited<ReturnType<typeof chatCompletionStream>>);
+    const same = (id: string) => ({ id, name: "read_file", arguments: { file_path: "src/same.ts" } });
+    const { events, result } = await runCalls([same("a")], { maxIter: 6 }, undefined, [[same("b")], [same("c")]]);
+
+    expect(executeTool).toHaveBeenCalledTimes(3);
+    const llmCalls = vi.mocked(chatCompletionStream).mock.calls;
+    expect(llmCalls.length).toBeGreaterThan(3);
+    expect(llmCalls[3]![1].some((message) => String(message.content ?? "").includes("Do not repeat the same call"))).toBe(true);
+    expect(events.some((event) => event.type === "error" && String(event.message).includes("Tool loop detected"))).toBe(false);
+    expect(result.aborted).toBe(false);
+  });
+});

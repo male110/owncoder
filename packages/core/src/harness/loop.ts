@@ -372,6 +372,8 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
     signal: opts.signal,
     historyVector: opts.historyVector,
     memory, // Pass memory manager so tools can update knowledge graph
+    // 大 read_file 结果的摘录压缩存储（save_extract 写入，下一轮迭代开始时应用）。
+    extractStore: opts.extractStore,
     memoryStore: opts.memoryStore,
     projectMemoryStore: opts.projectMemoryStore,
     sessionChanges: opts.sessionChanges,

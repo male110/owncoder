@@ -385,10 +385,20 @@ export function ChatLog({
   // 本轮的分解结果卡片必须渲染在本轮回复之前：
   // LiveEventStream 会跳过 decompose 事件，由这里负责出块。
   // 历史区已渲染该轮分解（turn.taskDecomposition）时不再重复出卡。
-  const historyHasDecomposition = useMemo(
-    () => turns.some((turn) => turn.taskDecomposition),
-    [turns],
-  );
+  // 历史区已渲染【当前轮】分解时才不再重复出卡。不能看任意一轮：会话中途
+  // 刷新历史后，早先轮次的分解会让执行中的实时卡被整体隐藏，直到本轮结束
+  // 历史重新投影才重新出现。当前轮 = 最后一条用户消息起的范围（投影可能把
+  // 分解挂在该用户行上）。
+  const historyHasDecomposition = useMemo(() => {
+    let lastUser = -1;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]!.role === "user") {
+        lastUser = i;
+        break;
+      }
+    }
+    return turns.slice(Math.max(0, lastUser)).some((turn) => turn.taskDecomposition);
+  }, [turns]);
   const decompositionCards = useMemo(
     () => historyHasDecomposition
       ? []

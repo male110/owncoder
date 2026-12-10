@@ -15,11 +15,43 @@ import { forcedFinalReport, forcedFinalReportWithStatus } from "./react-forced-r
 import type { ReActLoopContext, ReActReturn } from "./react-loop-context.ts";
 import { SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
 
+/** 一轮 loop 内对"无进展工具循环"最多提醒模型的次数；提醒后仍重复则终止。 */
+export const MAX_TOOL_LOOP_NUDGES = 1;
+
 /** 迭代开始时检查终止条件；首轮（i === 0）跳过。 */
 export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): Promise<ReActReturn | null> {
   if (i <= 0) return null;
   const terminationResult = checkTermination(ctx.loopState, ctx.terminationConfig);
   if (!terminationResult.shouldTerminate) return null;
+  // 工具循环（同工具+参数+结果连续相同）：先提醒模型换策略并再给一次机会，而不是
+  // 直接以 interrupted 终止。一轮 loop 内最多提醒 MAX_TOOL_LOOP_NUDGES 次；
+  // 提醒后仍无进展（再次命中）则按原路径终止。用户已中止时不提醒。
+  const noProgressLoop = terminationResult.metadata != null &&
+    typeof terminationResult.metadata === "object" &&
+    terminationResult.metadata.noProgress === true;
+  const userAborted = ctx.opts.signal?.aborted || ctx.toolCtx.signal?.aborted;
+  if (noProgressLoop && !userAborted && (ctx.loopState.toolLoopNudges ?? 0) < MAX_TOOL_LOOP_NUDGES) {
+    ctx.loopState.toolLoopNudges = (ctx.loopState.toolLoopNudges ?? 0) + 1;
+    ctx.messages.push({
+      role: "system",
+      content:
+        `The last tool calls made no progress: ${terminationResult.reason}. ` +
+        "Do not repeat the same call with the same arguments; the result will not change. " +
+        "Choose a different approach: change the command or arguments, read or edit the relevant file, " +
+        "or if the task is already finished, state your final conclusion clearly.",
+    });
+    writeEventLog({
+      category: "react_loop",
+      message: `Tool loop nudge injected instead of terminating: ${terminationResult.reason}`,
+      details: { stageId: ctx.stageId, iteration: i, toolLoopNudges: ctx.loopState.toolLoopNudges },
+    });
+    logReasoningStep(ctx.reasoningTrace, {
+      type: "observation",
+      content: `Repeated tool call without progress detected; nudging the model to change strategy instead of terminating (${terminationResult.reason})`,
+      timestamp: Date.now(),
+    });
+    return null;
+  }
   // Normal convergence (exploration-skip / consecutive similar outputs):
   // must never surface as "出错了 / Task may be incomplete".
   const normalConverged =

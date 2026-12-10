@@ -10,8 +10,19 @@ vi.mock("../tools/shared.ts", async (importOriginal) => ({
 }));
 
 import { buildInitialContext } from "./context.ts";
+import { limitProjectInformation, PROJECT_INFORMATION_MAX_CHARS, PROJECT_INFORMATION_TRUNCATED_MARK } from "./project-information.ts";
 
 describe("平台和项目上下文", () => {
+  it("未超限时保持项目资料原样，超限时附加截断标记", () => {
+    const unchanged = "项目资料";
+    expect(limitProjectInformation(unchanged)).toBe(unchanged);
+
+    const oversized = "x".repeat(PROJECT_INFORMATION_MAX_CHARS + 1);
+    const result = limitProjectInformation(oversized);
+    expect(result.length).toBe(PROJECT_INFORMATION_MAX_CHARS);
+    expect(result.endsWith(PROJECT_INFORMATION_TRUNCATED_MARK)).toBe(true);
+  });
+
   it("生成 Windows 平台信息和独立项目上下文", async () => {
     const messages: ChatMessage[] = [];
     const args = {
@@ -20,6 +31,7 @@ describe("平台和项目上下文", () => {
         userMessage: "hello",
         mode: "agent",
         history: [],
+        projectInformationSnapshot: { status: "available", text: "small project snapshot" },
         disableKnowledgeGraph: true,
         index: { status: () => ({ root: "E:\\owncoder", fileCount: 490, tagCount: 4232 }) },
         workflow: { context: { contextWindow: 128000, inputRatio: 80, segments: { historyRatio: 50, toolResultRatio: 40, techStackRatio: 10 } } },
@@ -42,5 +54,6 @@ describe("平台和项目上下文", () => {
     expect(project ?? "").not.toContain("Call a single `grep`, `glob`, or `read_file` directly as a top-level tool call");
     expect(project).toContain("## Project Tech Stack");
     expect(project).toContain("## Project Size");
+    expect(messages.some((m) => m.content === "small project snapshot")).toBe(true);
   });
 });

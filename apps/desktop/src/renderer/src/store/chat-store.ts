@@ -1054,11 +1054,9 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
 
   resetTurnState: (sid) =>
     set((s) => {
-      const rt = readRuntime(s, sid);
-      // Preserve decomposition cards so they survive session resets.
-      // They'll be replaced when a new task_decomposition event fires.
-      const decompositions = rt.liveEvents.filter((e) => e.kind === "decompose");
-      return applyRuntime(s, sid, { liveEvents: decompositions, liveStatus: "", errorAlert: null, taskRun: null, llmRetry: null });
+      // 新一轮开始时必须清空实时事件（含上一轮的分解卡片）：旧分解只是历史，
+      // 留着会在新分解到达前冒充当前轮结果。历史分解由 history 出块。
+      return applyRuntime(s, sid, { liveEvents: [], liveStatus: "", errorAlert: null, taskRun: null, llmRetry: null });
     }),
 
   sealAllStreaming: (sid) =>

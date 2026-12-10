@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { chatCompletion } from "@owncoder/llm";
 import { BUILTIN_WORKFLOW } from "@owncoder/settings";
 import { contextBudgets } from "../../../budget.ts";
+import { estimateTokens } from "../../../observability.ts";
 import type { AgentLoopOpts } from "../../types.ts";
 import { buildDecomposeContext } from "../task-decompose.ts";
 import { loadDecomposeHistory, persistDecomposeHistory, persistRoundReport, dropLastRound, deleteDecomposeRound, roundsFilePath } from "../../../../turn-rounds.ts";
@@ -17,6 +18,8 @@ vi.mock("@owncoder/llm", async (importOriginal) => ({
 let root: string;
 const sessionId = "semantic-history";
 const budgets = { ...contextBudgets(BUILTIN_WORKFLOW), total: 16000 };
+// 与 decompose-context 一致：inputRatio 预留输出后再留 15% 估算余量。
+const inputBudget = (b: typeof budgets) => Math.floor(b.total * BUILTIN_WORKFLOW.context.inputRatio / 100 * 0.85);
 const prefix = "s".repeat(14000);
 const opts = (): AgentLoopOpts => ({
   mode: "agent", workspaceRoot: root, sessionId, workflow: BUILTIN_WORKFLOW,
@@ -105,17 +108,52 @@ describe("预算触发语义压缩", () => {
     expect((await loadDecomposeHistory(root, sessionId)).checkpoint).toBeUndefined();
   });
 
-  it("压缩接口失败且原文超限时显式失败", async () => {
+  it("前缀（本轮输入+附件）计入触发条件：历史自身未超阈值但总和超出时也压缩", async () => {
+    // 7 轮 × 2000 字符 ≈ 3500 token，低于触发阈值（约 5366 token）：无前缀时不压缩。
+    for (let i = 1; i <= 7; i++) await add(i, 2000);
+    await buildDecomposeContext(opts(), budgets);
+    expect(chatCompletion).not.toHaveBeenCalled();
+    // 本轮前缀 ≈ 5000 token：仅历史未超阈值，但 prefix + 历史超出阈值 → 压缩。
+    const result = await buildDecomposeContext(opts(), budgets, "s".repeat(20000));
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    expect(result.match(/## Round /g)).toHaveLength(5);
+    expect((await loadDecomposeHistory(root, sessionId)).checkpoint?.throughIndex).toBe(2);
+  });
+
+  it("无 sessionId 时也允许内存内压缩，且不持久化检查点", async () => {
+    const history = Array.from({ length: 7 }, (_, i) => ({
+      role: "user" as const,
+      content: `input-${i + 1}-${"y".repeat(4000)}`,
+    }));
+    const input = { ...opts(), sessionId: undefined, history } as unknown as AgentLoopOpts;
+    const result = await buildDecomposeContext(input, budgets, prefix);
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(chatCompletion).mock.calls[0]?.[2]?.purpose).toBe("history_compact");
+    expect(result.match(/## Round /g)).toHaveLength(5);
+    expect(result).toContain("合并摘要：目标与验证结果");
+  });
+
+  it("压缩接口失败且原文超限时硬截断兜底，不发送超限请求", async () => {
     await seed();
     vi.mocked(chatCompletion).mockRejectedValueOnce(new Error("service unavailable"));
-    await expect(buildDecomposeContext(opts(), budgets, "s".repeat(40000))).rejects.toThrow("service unavailable");
+    const result = await buildDecomposeContext(opts(), budgets, "s".repeat(40000));
+    expect(estimateTokens(result)).toBeLessThanOrEqual(inputBudget(budgets) - estimateTokens("s".repeat(40000)));
+    expect(result).toContain("input-7-");
     expect((await loadDecomposeHistory(root, sessionId)).checkpoint).toBeUndefined();
   });
 
-  it("近期原文仍超预算时不提交检查点", async () => {
+  it("近期原文仍超预算时保留有效摘要并硬截断近期历史", async () => {
     await seed();
-    await expect(buildDecomposeContext(opts(), budgets, "s".repeat(40000))).rejects.toThrow("压缩后上下文仍超预算");
-    expect((await loadDecomposeHistory(root, sessionId)).checkpoint).toBeUndefined();
+    // 历史预算 = 输入预算 - 本轮输入（40000 字符 ≈ 10000 token），历史需裁进该剩余空间。
+    const prefix = "s".repeat(40000);
+    const result = await buildDecomposeContext(opts(), budgets, prefix);
+    expect(estimateTokens(result)).toBeLessThanOrEqual(inputBudget(budgets) - estimateTokens(prefix));
+    expect(result).toContain("合并摘要：目标与验证结果");
+    expect(result).toContain("input-7-");
+    expect(result).toContain("content truncated");
+    expect(result).not.toContain("input-1-");
+    // 语义压缩本身成功且摘要有效：检查点照常推进，避免下次重复压缩。
+    expect((await loadDecomposeHistory(root, sessionId)).checkpoint?.throughIndex).toBe(2);
   });
 
   it("并发更新检查点时不覆盖较新的摘要", async () => {
@@ -139,11 +177,13 @@ describe("预算触发语义压缩", () => {
     expect(result.match(/## Round /g)).toHaveLength(5);
   });
 
-  it("遗留超大摘要无法装入压缩请求时不截断或推进检查点", async () => {
+  it("遗留超大摘要无法装入压缩请求时硬截断兜底，不推进检查点", async () => {
     await seed();
     await persistDecomposeHistory(root, sessionId, 0, 1, "大".repeat(20000));
-    await expect(buildDecomposeContext(opts(), budgets)).rejects.toThrow("单轮历史超过语义压缩输入预算");
+    const result = await buildDecomposeContext(opts(), budgets);
     expect(chatCompletion).not.toHaveBeenCalled();
+    expect(estimateTokens(result)).toBeLessThanOrEqual(inputBudget(budgets));
+    expect(result).toContain("input-7-");
     expect((await loadDecomposeHistory(root, sessionId)).checkpoint?.throughIndex).toBe(1);
   });
 

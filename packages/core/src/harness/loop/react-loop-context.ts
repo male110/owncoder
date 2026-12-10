@@ -27,6 +27,7 @@ import type {
 import type { LoopState, TerminationConfig } from "./termination.ts";
 import type { TaskReport } from "./task-reports.ts";
 import type { SpecTaskSubmission, SpecTaskReport } from "./single-spec-task.ts";
+import type { ExtractStore } from "./extract-store.ts";
 
 /** runReActLoop 的内部返回形状（与公开签名一致）。 */
 export type ReActReturn = {
@@ -146,4 +147,6 @@ export interface ReActLoopContext {
   submittedToolName: string | null;
   /** submit_report 提交的完整交付文本。 */
   submittedText: string;
+  /** 大 read_file 结果的摘录压缩存储（save_extract）；下一轮迭代开始时应用。 */
+  extractStore: ExtractStore;
 }

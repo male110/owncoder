@@ -337,7 +337,7 @@ describe("新会话输入到发送载荷", () => {
     expect(useUiStore.getState().drafts).toEqual({});
   });
 
-  it("运行结束与最终报告后仍保留任务分解卡片", async () => {
+  it("发送新一轮后清空上一轮任务分解卡片，待新分解到达再展示", async () => {
     await sync.onNewSession();
     input().change("执行任务", "insertText");
     const decomposition = {
@@ -348,12 +348,18 @@ describe("新会话输入到发送载荷", () => {
       fallback: false,
     };
     useChatStore.getState().pushDecompose(decomposition, "new");
+    expect(useChatStore.getState().bySession.new?.liveEvents).toEqual([
+      expect.objectContaining({ kind: "decompose", decomposition }),
+    ]);
     await actions.onSend();
     await vi.runAllTimersAsync();
     expect(ipc.sendChat).toHaveBeenCalledWith("执行任务", "new", undefined);
+    // 第二轮已发送、新分解未到：不得残留第一轮分解
+    expect(useChatStore.getState().bySession.new?.liveEvents).toEqual([]);
+    useChatStore.getState().pushDecompose({ ...decomposition, intent: "第二轮" }, "new");
     const live = useChatStore.getState().bySession.new?.liveEvents ?? [];
     expect(live).toHaveLength(1);
-    expect(live[0]).toMatchObject({ kind: "decompose", decomposition });
+    expect(live[0]).toMatchObject({ kind: "decompose", decomposition: { intent: "第二轮" } });
   });
 });
 

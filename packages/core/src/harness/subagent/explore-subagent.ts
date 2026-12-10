@@ -139,12 +139,15 @@ export function buildExploreSubagentPrompt(
  * grep/glob 是受控工作区搜索工具，自动遵守 .gitignore；不开放
  * list_dir、Bash 或写工具，避免子代理通过 shell 猜测平台路径。
  * submit_report 是只读控制流收口工具（提交即结束循环）。
+ * save_extract 与主循环同一套语义：每次 read_file 后登记所需摘录（或声明
+ * 无内容）；未登记的超阈值大结果在下一轮被替换为无内容占位。
  */
 export const EXPLORE_SUBAGENT_ALLOWED_TOOLS: readonly string[] = [
   "glob",
   "grep",
   "run_script",
   "read_file",
+  "save_extract",
   "read_symbol",
   "read_outline",
   "search_symbols",

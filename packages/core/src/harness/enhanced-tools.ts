@@ -52,6 +52,7 @@ import { ADD_TASKS_TOOL_DEF } from "./enhanced-tools/task-list.ts";
 import { LIST_SDD_TOOL_DEF } from "./enhanced-tools/sdd.ts";
 import { USE_SKILL_TOOL_DEF } from "./enhanced-tools/skills.ts";
 import { RUN_SCRIPT_TOOL_DEF } from "./enhanced-tools/sandbox.ts";
+import { SAVE_EXTRACT_TOOL_DEF } from "./enhanced-tools/extract.ts";
 
 export {
   SEMANTIC_DIFF_TOOL_DEF,
@@ -130,6 +131,7 @@ export const READONLY_TOOLS: ReadonlySet<string> = new Set(
     LIST_SPECS_TOOL_DEF,
     LIST_SDD_TOOL_DEF,
     DISPATCH_AGENT_TOOL_DEF,
+    SAVE_EXTRACT_TOOL_DEF,
   ]
     .filter((def) => def.readOnly)
     .map((def) => def.function.name),
@@ -198,7 +200,8 @@ export function allEnhancedTools(opts?: {
   }
 
   // 2) Script orchestration and known-path reads.
-  push(RUN_SCRIPT_TOOL_DEF, read("read_file"));
+  //    save_extract 紧跟 read_file：大结果的摘录压缩由模型在读完后同批登记。
+  push(RUN_SCRIPT_TOOL_DEF, read("read_file"), SAVE_EXTRACT_TOOL_DEF);
 
   // 3) 执行与编辑：bash / apply_patch / write_file / append_file。
   //    write_file 1.0% / append_file 0.04%（agent 模式用原生版，spec 模式用 plan_* 版）

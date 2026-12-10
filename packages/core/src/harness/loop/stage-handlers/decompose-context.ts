@@ -5,6 +5,10 @@
  * heuristically extracted conversation rounds, semantic compression of older
  * history when budgets allow, plus memories / project rules / plan state.
  * Limits are derived from context budget settings.
+ *
+ * 预算按「剩余空间」计算：本轮输入（系统提示 + 用户消息 + 附件）不可压缩，先从输入预算
+ * 扣除并为摘要预留上限；语义压缩不可用或失败且仍超预算时，按 codex 的做法硬截断兜底
+ * （丢弃最旧轮次 → 按字符裁剪单轮并加标记），保证分解请求不超上下文。
  */
 
 import {
@@ -15,6 +19,7 @@ import {
 import { type ModelRef } from "@owncoder/settings";
 import { contextBudgets } from "../../budget.ts";
 import { estimateTokens } from "../../observability.ts";
+import { limitProjectInformation } from "../project-information.ts";
 import { resolveStageModel } from "../stages.ts";
 import type { AgentLoopOpts, ChatTurn } from "../types.ts";
 import { documentIntentContext } from "../document-workflow.ts";
@@ -28,6 +33,25 @@ import { extractStructuredHistory, stripConversationHistoryTags } from "./decomp
  * Char/token estimation safety factor. Used for token→char conversions.
  */
 const CHAR_TOKEN_SAFETY = 0.75;
+
+/** 硬截断标记：被裁剪的轮次/摘要末尾追加，提示分解模型该段内容不完整。 */
+const TRUNCATED_MARK = "\n[… content truncated to fit the task-decompose context budget]";
+
+/**
+ * 按估算 token 上限裁剪文本前缀（二分查找最长可行前缀），不改动被保留的部分。
+ */
+function clipToTokens(text: string, maxTokens: number): string {
+  if (maxTokens <= 0) return "";
+  if (estimateTokens(text) <= maxTokens) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateTokens(text.slice(0, mid)) <= maxTokens) low = mid;
+    else high = mid - 1;
+  }
+  return text.slice(0, low);
+}
 
 /**
  * 根据历史预算推导静态偏好的字符上限，最近轮次仍保留完整内容。
@@ -88,6 +112,8 @@ export async function buildDecomposeContext(
   const triggerTokens = Math.floor(inputTokens * 0.39);
   // 摘要长度上限按 token 计量（约为输入预算的 15%，至多 6000 token），不是字符数。
   const summaryTokens = Math.max(1, Math.min(6000, Math.floor(inputTokens * 0.15)));
+  // 本轮输入（系统提示 + 用户消息 + 附件 URL）不可压缩：先从输入预算扣除，得到上下文可用的剩余空间。
+  const prefixTokens = estimateTokens(requestPrefix);
   let roundLines: string[] = [];
   // Older checkpoints stored a heading and a count marker in each appended chunk.
   const summaryBody = (text: string) => text
@@ -96,7 +122,7 @@ export async function buildDecomposeContext(
     .trim();
 
   let olderSummary = "";
-  let compression: { older: Awaited<ReturnType<typeof loadDecomposeHistory>>["rounds"]; recent: Awaited<ReturnType<typeof loadDecomposeHistory>>["rounds"]; previousIndex: number } | undefined;
+  let persisted: { pending: Awaited<ReturnType<typeof loadDecomposeHistory>>["rounds"]; previousIndex: number } | undefined;
   let source: "persisted" | "heuristic" = "heuristic";
 
   if (opts.sessionId) {
@@ -108,11 +134,9 @@ export async function buildDecomposeContext(
     if (priorRounds.length > 0 || checkpoint) {
       source = "persisted";
       const pending = priorRounds.filter((round) => round.index > (checkpoint?.throughIndex ?? 0));
-      const older = pending.slice(0, -recentWindowSize);
-      const recent = pending.slice(-recentWindowSize);
       olderSummary = summaryBody(checkpoint?.summary ?? "");
       roundLines = formatRoundsForDecomposeHistory(pending, recentWindowSize);
-      if (older.length > 0) compression = { older, recent, previousIndex: checkpoint?.throughIndex ?? 0 };
+      persisted = { pending, previousIndex: checkpoint?.throughIndex ?? 0 };
     }
   }
 
@@ -131,26 +155,28 @@ export async function buildDecomposeContext(
       }
     }
     // Fallback: heuristic extraction (no decompose JSON, no evidence).
-    const structuredHistory = extractStructuredHistory(storedHistory.length ? storedHistory : opts.history, recentWindowSize, !storedHistory.length);
+    // 多取旧轮次（而非仅最近 5 轮），使无持久化历史时旧轮也能走内存内语义压缩。
+    const heuristicRounds = 12;
+    const structuredHistory = extractStructuredHistory(storedHistory.length ? storedHistory : opts.history, heuristicRounds, !storedHistory.length);
     roundLines = structuredHistory.slice().reverse().map((round, idx) => {
       const parts: string[] = [`## Round ${structuredHistory.length - idx}`, `[user] ${stripConversationHistoryTags(round.userInput)}`];
       if (round.taskDecompose) parts.push(`[decompose] ${round.taskDecompose}`);
       if (round.assistantReport) parts.push(`[assistant] ${round.assistantReport}`);
       if (round.transcript) parts.push(`[transcript]\n${round.transcript}`);
-      // 与持久化路径一致：每轮完整注入，不做截断。
+      // 与持久化路径一致：每轮完整注入；超出预算时由下方硬截断兜底按字符裁剪。
       return parts.join("\n");
     });
   }
 
-  // 先提取文字历史，再补充本轮附件，避免附件使历史回退路径被跳过。
   const currentAttachmentUrls = (opts.attachments ?? []).map((attachment) => attachment.url).filter(Boolean);
-  if (currentAttachmentUrls.length > 0) {
-    roundLines.unshift(`## Current uploaded images\n${currentAttachmentUrls.map((url) => `- ${url}`).join("\n")}`);
-  }
+  // 附件属于本轮，不随旧历史压缩或丢弃而消失。
+  const attachmentLine = currentAttachmentUrls.length
+    ? `## Current uploaded images\n${currentAttachmentUrls.map((url) => `- ${url}`).join("\n")}`
+    : "";
 
   // Quoted conversation text is data, not another history-section heading.
   const historySections = (lines = roundLines, summary = olderSummary) => [
-    ...(lines.length ? [tagConversationHistory(`### Recent conversation rounds (background; newest to oldest, highest Round number to lowest; the earliest session starts at Round 1 and later sessions have larger numbers)\n${lines.join("\n\n").replace(/^### Earlier History Summary \(compressed\)$/gm, "[quoted earlier-summary heading]")}`)] : []),
+    ...(lines.length || attachmentLine ? [tagConversationHistory(`### Recent conversation rounds (background; newest to oldest, highest Round number to lowest; the earliest session starts at Round 1 and later sessions have larger numbers)\n${[attachmentLine, ...lines].filter(Boolean).join("\n\n").replace(/^### Earlier History Summary \(compressed\)$/gm, "[quoted earlier-summary heading]")}`)] : []),
     ...(summary ? [tagConversationHistory(`### Earlier History Summary (compressed)\n\n${summary}`)] : []),
   ];
 
@@ -177,14 +203,59 @@ export async function buildDecomposeContext(
   const includeProjectInformation = (context: string) => {
     const snapshot = opts.projectInformationSnapshot;
     if (historyOnly || snapshot?.status !== "available" || !snapshot.text) return context;
-    const combined = `${context}\n\n${snapshot.text}`;
+    const combined = `${context}\n\n${limitProjectInformation(snapshot.text)}`;
     return estimateTokens(requestPrefix + combined) <= inputTokens ? combined : context;
   };
 
   const fullContext = assemble(roundLines, olderSummary);
-  const fullTokens = estimateTokens(requestPrefix + fullContext);
-  if (compression && fullTokens >= triggerTokens && opts.sessionId) {
-    const { older, recent, previousIndex } = compression;
+  const fullTokens = estimateTokens(fullContext);
+  const requestTokens = prefixTokens + fullTokens;
+  // 本轮输入不可压缩，先扣除，得到上下文可用的剩余空间。
+  const availableTokens = Math.max(0, inputTokens - prefixTokens);
+  // 压缩计划在触发前先算好：无 sessionId 时不能持久化检查点，但仍允许内存内压缩，
+  // 此时直接以已格式化的历史行作为压缩素材（最新在前 → 反转为旧→新供摘要模型阅读）。
+  const compaction: { blocks: string[]; recentLines: string[]; previousIndex: number; throughIndex?: number } | undefined =
+    persisted && persisted.pending.length > recentWindowSize
+      ? {
+        blocks: persisted.pending.slice(0, -recentWindowSize).map((round) => formatRoundBlock(round, round.index)),
+        recentLines: formatRoundsForDecomposeHistory(persisted.pending.slice(-recentWindowSize), recentWindowSize),
+        previousIndex: persisted.previousIndex,
+        ...(opts.sessionId
+          ? { throughIndex: persisted.pending[persisted.pending.length - recentWindowSize - 1]!.index }
+          : {}),
+      }
+      : roundLines.length > recentWindowSize
+        ? {
+          blocks: roundLines.slice(recentWindowSize).slice().reverse(),
+          recentLines: roundLines.slice(0, recentWindowSize),
+          previousIndex: 0,
+        }
+        : undefined;
+  // codex 式硬截断兜底：从最旧一轮开始丢弃（保留最近 5 轮原文 + 摘要），
+  // 仍超预算时对摘要和单轮文本按字符裁剪并加截断标记，直到估算 token 落在 budgetTokens 内。
+  const fitHistory = (lines: string[], summary: string, budgetTokens: number): { lines: string[]; summary: string } => {
+    let kept = lines.slice();
+    let keptSummary = summary;
+    const over = () => estimateTokens(assemble(kept, keptSummary)) > budgetTokens;
+    while (kept.length > recentWindowSize && over()) kept.pop();
+    const clipPart = (index: number) => {
+      const rest = kept.filter((_, i) => i !== index);
+      const room = budgetTokens - estimateTokens(assemble(rest, keptSummary)) - estimateTokens(TRUNCATED_MARK);
+      kept[index] = room > 0 ? clipToTokens(kept[index]!, room) + TRUNCATED_MARK : "";
+    };
+    // 摘要覆盖的是已被丢弃的旧轮次，价值高于最旧原文：先裁到「至多预算的一半」，
+    // 再从最旧一轮起裁剪，最新一轮最后裁，保证最近上下文尽量完整。
+    const summaryCap = Math.min(summaryTokens, Math.floor(budgetTokens / 2));
+    if (keptSummary && estimateTokens(keptSummary) > summaryCap) {
+      keptSummary = summaryCap > estimateTokens(TRUNCATED_MARK)
+        ? clipToTokens(keptSummary, summaryCap - estimateTokens(TRUNCATED_MARK)) + TRUNCATED_MARK
+        : "";
+    }
+    for (let i = kept.length - 1; i >= 0 && over(); i--) clipPart(i);
+    return { lines: kept.filter(Boolean), summary: keptSummary };
+  };
+  if (compaction && requestTokens >= triggerTokens) {
+    const { blocks, recentLines, previousIndex, throughIndex } = compaction;
     try {
       const model = options.model ?? resolveStageModel(opts.workflow, opts.mode, undefined, "decomposer");
       assertLlmAuth(model, opts.llmApiKey);
@@ -208,29 +279,33 @@ export async function buildDecomposeContext(
         nextSummary = text;
         batch = [];
       };
-      for (const round of older) {
-        const block = formatRoundBlock(round, round.index);
+      for (const block of blocks) {
         const payload = () => JSON.stringify({ previousSummary: nextSummary, rounds: [...batch, block] });
         if (estimateTokens(payload()) > batchTokens && batch.length) await merge();
         if (estimateTokens(payload()) > batchTokens) throw new Error("单轮历史超过语义压缩输入预算");
         batch.push(block);
       }
       if (batch.length) await merge();
-      const recentLines = formatRoundsForDecomposeHistory(recent, recentWindowSize);
-      // 附件属于本轮，不随旧历史压缩而消失。
-      if (currentAttachmentUrls.length) recentLines.unshift(roundLines[0]!);
-      const compacted = assemble(recentLines, nextSummary);
-      if (estimateTokens(requestPrefix + compacted) > inputTokens) throw new Error("压缩后上下文仍超预算，请缩小当前输入或近期历史");
-      const saved = await persistDecomposeHistory(opts.workspaceRoot, opts.sessionId, previousIndex, older[older.length - 1]!.index, nextSummary);
-      if (!saved) throw new Error("历史检查点已变化，未提交语义摘要");
+      // 遗留超大摘要先压到摘要上限，再按剩余空间硬截断兜底，而不是抛错。
+      const fitted = fitHistory(recentLines, clipToTokens(nextSummary, summaryTokens), availableTokens);
+      const compacted = assemble(fitted.lines, fitted.summary);
+      if (throughIndex !== undefined) {
+        const saved = await persistDecomposeHistory(opts.workspaceRoot, opts.sessionId!, previousIndex, throughIndex, nextSummary);
+        if (!saved) throw new Error("历史检查点已变化，未提交语义摘要");
+      }
       return includeProjectInformation(compacted);
     } catch (error) {
       if (opts.signal?.aborted) throw error;
       writeEventLog({ category: "stage_error", message: "历史语义压缩失败，保留原始历史和检查点", details: { error: String(error) } });
-      // 未超过硬预算可安全回退；否则显式失败，不丢轮次、不发送超限请求。
-      if (fullTokens > inputTokens) throw error;
+      if (requestTokens <= inputTokens) return includeProjectInformation(fullContext);
     }
   }
-  if (fullTokens > inputTokens) throw new Error("历史上下文超预算且无法安全压缩，请缩小当前输入或近期历史");
+  if (requestTokens > inputTokens) {
+    // 语义压缩不可用或失败且仍超预算：硬截断兜底，保证分解请求不超上下文。
+    // 本轮输入自身已超预算时历史会被清空，这是此处能做的极限。
+    writeEventLog({ category: "stage_error", message: "分解上下文超预算，已硬截断历史", details: { tokens: requestTokens, limit: inputTokens } });
+    const fitted = fitHistory(roundLines, olderSummary, availableTokens);
+    return includeProjectInformation(assemble(fitted.lines, fitted.summary));
+  }
   return includeProjectInformation(fullContext);
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { allEnhancedTools } from "../enhanced-tools.ts";
+import { allEnhancedTools, READONLY_TOOLS } from "../enhanced-tools.ts";
 import { buildExploreSubagentPrompt, EXPLORE_SUBAGENT_ALLOWED_TOOLS } from "./explore-subagent.ts";
 
 test("Explore prompt: 角色与工具能力保留，命令搜索引导全部移除", () => {
@@ -66,6 +66,22 @@ test("Explore exposes run_script in both modes without granting shell or writes"
     for (const name of ["bash", "write_file", "apply_patch", "dispatch_agent", "ask_user", "type_check", "save_memory", "list_dir"]) {
       assert.ok(!names.includes(name), name);
     }
+  }
+});
+
+test("Explore 白名单含 save_extract：exploreLoop 与 readOnly 装配下仍注册，与主循环同一套压缩语义", () => {
+  assert.ok(EXPLORE_SUBAGENT_ALLOWED_TOOLS.includes("save_extract"));
+  const allowed = new Set(EXPLORE_SUBAGENT_ALLOWED_TOOLS);
+  for (const mode of ["agent", "spec"] as const) {
+    const tools = allEnhancedTools({ mode, exploreLoop: true }).filter(t => allowed.has(t.function.name));
+    const saveExtract = tools.find(t => t.function.name === "save_extract");
+    assert.ok(saveExtract, mode);
+    // 只读工具：登记摘录不触碰工作区，符合 Explore 的只读沙箱。
+    assert.equal(saveExtract?.readOnly, true);
+    assert.ok(READONLY_TOOLS.has("save_extract"));
+    // 提交工具与 save_extract 同时在位（结构性收口不受影响）。
+    assert.ok(tools.some(t => t.function.name === "submit_report"));
+    assert.ok(tools.some(t => t.function.name === "read_file"));
   }
 });
 

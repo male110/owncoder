@@ -171,6 +171,9 @@ let settingsPanelOpen = false;
 // webContents is neither destroyed nor crashed, yet its main frame is already
 // disposed, and every send into it logs "Render frame was disposed".
 let rendererReady = false;
+// 主帧加载失败或渲染进程崩溃后置位：did-stop-loading 不得据此重新打开推送门，
+// 只有新文档 dom-ready 才清除（见 createWindow 内的生命周期监听）。
+let rendererMainFrameBroken = false;
 // Consecutive main-frame load failures; reset by every successful load.
 let loadRetries = 0;
 const MAX_LOAD_RETRIES = 3;
@@ -439,6 +442,7 @@ function scheduleRendererReload(win: BrowserWindow | null): void {
 
 function createWindow(): void {
   rendererReady = false;
+  rendererMainFrameBroken = false;
   loadRetries = 0;
   mainWindow = new BrowserWindow({
     width: 1360,
@@ -474,13 +478,27 @@ function createWindow(): void {
     if (level >= 2) console.error(prefix, message);
     else console.log(prefix, message);
   });
-  mainWindow.webContents.on("did-start-loading", () => {
-    // A load is in flight (initial load or reload): the current frame can be
-    // replaced at any moment, so stop pushing until the new document is ready.
+  // 只在主帧的文档级导航（首次加载、重载、整页跳转）期间停止推送：这类导航
+  // 会替换当前文档。不用 did-start-loading —— 子框架加载与同文档导航
+  // （hash / pushState）同样会触发它，却不会再来一次 dom-ready；若据此关门，
+  // 门会一直关着，之后整轮的 chat:event 都被 sendToRenderer 静默丢弃，
+  // 界面只剩「正在思考…」直到 IPC 返回值带回最终报告。
+  mainWindow.webContents.on("did-start-navigation", (details) => {
+    if (!details.isMainFrame || details.isSameDocument) return;
     rendererReady = false;
+  });
+  // 与 did-start-navigation 成对：加载结束就恢复推送。主帧坏掉（加载失败 /
+  // 渲染进程崩溃）的情况由对应分支置位 rendererMainFrameBroken 并保持关门，
+  // 这里只为「开始了加载却没有走到 dom-ready」的情况兜底，避免门永久关闭。
+  mainWindow.webContents.on("did-stop-loading", () => {
+    if (rendererMainFrameBroken) return;
+    const win = mainWindow;
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed() || win.webContents.isCrashed()) return;
+    rendererReady = true;
   });
   mainWindow.webContents.on("dom-ready", () => {
     rendererReady = true;
+    rendererMainFrameBroken = false;
     loadRetries = 0;
   });
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
@@ -489,6 +507,7 @@ function createWindow(): void {
     // agent turn so streaming deltas stop firing emitChat into a disposed
     // frame (which floods the log with "Render frame was disposed" errors).
     rendererReady = false;
+    rendererMainFrameBroken = true;
     session.cancelAllTurns();
     void session.cleanupAllSessions();
     rejectPendingDangerousConfirmations();
@@ -509,6 +528,7 @@ function createWindow(): void {
       );
       if (!isMainFrame) return;
       rendererReady = false;
+      rendererMainFrameBroken = true;
       // ERR_ABORTED (-3): the load was cancelled or superseded (e.g. the window
       // closing mid-load); retrying would fight the cancellation.
       if (errorCode === -3) return;

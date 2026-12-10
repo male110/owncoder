@@ -37,6 +37,7 @@ import {
 import { toolLspDiagnostics } from "./tools/lsp.ts";
 import { toolTypeCheck } from "./tools/verify.ts";
 import { toolAskUser, toolReportBlocker, toolSemanticDiff, toolSubmitReport, toolWebFetch, toolWebSearch } from "./tools/misc.ts";
+import { toolSaveExtract } from "./tools/extract.ts";
 import { getGuardedReplayStatus } from "./decision-replay-store.ts";
 import {
   toolForgetMemory,
@@ -301,6 +302,13 @@ async function runTool(ctx: ToolContext, call: ParsedToolCall): Promise<ToolResu
         return await toolReadSymbol(ctx, str(args.file_path), str(args.symbol), num(args.padding, 12));
       case "read_outline":
         return await toolReadOutline(ctx, str(args.file_path));
+      // ── 大 read_file 结果的摘录压缩（替换推迟到下一轮迭代） ──
+      case "save_extract": {
+        if (typeof args.path !== "string" || !args.path.trim()) {
+          return fail('save_extract 参数错误：必须提供非空字符串 path，例如 {"path":"src/main.ts"}；参数名是 path。');
+        }
+        return await toolSaveExtract(ctx, args.path, str(args.lineRange), str(args.notes));
+      }
       // list_dir remains an internal compatibility helper for run_script.
       case "list_dir":
         return await toolList(ctx, str(args.file_path ?? "."), bool(args.recursive), num(args.max_results, 0));

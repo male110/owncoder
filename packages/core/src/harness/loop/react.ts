@@ -62,6 +62,7 @@ import {
   syncLoopTask,
 } from "./react-finalize.ts";
 import { callModelForIteration } from "./react-llm-call.ts";
+import { compactContextIfNeeded } from "./react-compact.ts";
 import { handleTerminationCheck } from "./react-termination-check.ts";
 import { handleTextResponse } from "./react-text-branch.ts";
 import { executeIterationTools, recordSkippedCall } from "./react-tool-exec.ts";
@@ -81,6 +82,7 @@ import {
   recordGuardedReplayStatus,
 } from "../decision-replay-store.ts";
 import type { ParsedToolCall } from "../parser.ts";
+import { ExtractStore } from "./extract-store.ts";
 
 // ── ReAct Loop (Enhanced Tool-Calling Stage) ───────────────
 
@@ -240,7 +242,10 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     // 子代理调用 submit_report 后置值：交付物已提交，本轮以提交文本收尾。
     submittedToolName: null,
     submittedText: "",
+    extractStore: new ExtractStore(),
   };
+  // save_extract 工具经 toolCtx 访问同一份存储；循环内的 ctx 是唯一事实源。
+  toolCtx.extractStore = ctx.extractStore;
   // 工具错误（含权限/用户决策类）一律写入 tool result 交回 LLM，不再强制 blocked。
 
   applyRunEvent(ctx, { type: "phase_changed", taskId: opts.sessionId, phase: "executing" });
@@ -305,6 +310,9 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
   let guardedReplayReceipt: GuardedReplayReceipt | null = replaySession?.lastReceipt ?? null;
   let guardedReplaySteps = 0;
   const completedGuardedReplayRecordIds = replaySession?.completedRecordIds ?? new Set<string>();
+  // 本次运行内已回放过的记录：一条记录只回放一次，避免记录匹配自身回执后
+  // 不经模型决策连续重放、触发 loop 层无进展循环终止。
+  const replayedGuardedReplayRecordIds = new Set<string>();
   let guardedReplaySlowModelUsage: import("../observability.ts").NormalizedUsage | undefined;
   // CHISEL_PLAN 供给侧：模型在慢轮预声明的动作库（DAG），root 回执到达后按
   // predecessor_id 位置推进，不要求参数重复（controller.mjs:L489-L499）。
@@ -318,6 +326,21 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     // ═══════════════════════════════════════════════════════════════════════════
     const terminationExit = await handleTerminationCheck(ctx, i);
     if (terminationExit) return terminationExit;
+
+    // 上一轮的大 read_file 结果在此刻处理：save_extract 登记的摘录替换为压缩视图；
+    // 模型看过一轮仍未调用 save_extract 的，替换为「没有你需要的内容」占位。
+    const compressedReads = ctx.extractStore.apply(ctx.messages);
+    if (compressedReads > 0) {
+      writeEventLog({
+        category: "react_loop",
+        message: "已压缩大 read_file 结果（save_extract 摘录或无内容占位）",
+        details: { stageId, iteration: i, compressedToolResults: compressedReads },
+      });
+    }
+
+    // 每轮 LLM 调用前按估算 token 检查：达到阈值时把旧消息压成摘要（保留最近消息），
+    // 原地修改 ctx.messages；失败不影响本轮调用。见 react-compact.ts。
+    await compactContextIfNeeded(ctx, i);
 
     if (opts.signal?.aborted) {
       writeEventLog({
@@ -374,6 +397,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
           consecutiveSteps: guardedReplaySteps,
           aborted: Boolean(opts.signal?.aborted ?? toolCtx.signal?.aborted),
           completedRecordIds: completedGuardedReplayRecordIds,
+          alreadyReplayedRecordIds: replayedGuardedReplayRecordIds,
           slowModelUsage: guardedReplaySlowModelUsage,
           selector: opts.guardedReplaySelector,
         })
@@ -388,6 +412,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
         rawArguments: JSON.stringify(guardedReplayDecision.record.nextArguments),
       };
       guardedReplaySteps++;
+      replayedGuardedReplayRecordIds.add(guardedReplayDecision.record.id);
       // substitution-issued 于派发前入账；公共回放事件延后至原生结果之后发
       // 一次，使 counters 快照包含 substitution（certified）自增——修正快照
       // 滞后一拍（事件 payload 字段不变，向后兼容；结算时机对齐上游
