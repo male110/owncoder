@@ -187,7 +187,8 @@ export function ChatLog({
   useEffect(() => {
     const prev = prevItemsRef.current;
     const firstKey = items[0]?.key;
-    const delta = items.length - prev.length;
+    // 只计入旧首项前面的条目，避免把同时追加到尾部的消息算成前插。
+    const delta = prev.firstKey ? items.findIndex((item) => item.key === prev.firstKey) : 0;
     prevItemsRef.current = { length: items.length, firstKey };
     if (prev.length === 0 && items.length > 0) {
       // A live footer may have settled before the asynchronous history arrived.
