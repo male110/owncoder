@@ -230,6 +230,8 @@ export function dropDeletedTurns(turns: ChatTurnDto[], deletedTurnIds: string[])
 function stampRoundTurnIds(turns: ChatTurnDto[]): ChatTurnDto[] {
   let current: string | undefined;
   return turns.map((turn) => {
+    // 每轮 user 行都重新定轮：无 turnId 的乐观 user 行开启一轮新的、
+    // 尚未落盘的轮，不得沿用上一轮的 turnId（否则会被首页整轮替换掉）。
     if (turn.role === "user") current = turn.turnId;
     if (turn.turnId || !current) return turn;
     return { ...turn, turnId: current };
@@ -312,8 +314,19 @@ export function mergeHistoryPage(
   }
   const baseNewest = newestBaseTurnId ? base.filter((t) => t.turnId === newestBaseTurnId) : [];
   const pageNewest = newestBaseTurnId ? incoming.filter((t) => t.turnId === newestBaseTurnId) : [];
+  // 页面投影的尾轮可能没有真实助手正文（interruptedReplyFor 占位、只剩 user 行、
+  // 或 final_json 为空串的 slim assistant 行），而 runtime 刚生成的回复是完整的。
+  // 此时若用页面版本整轮替换，会把最后一轮回复换没——这正是「最后一轮偶发不显示」
+  // 的直接丢失点。判定对齐 chat-log-model 的真实助手行：有非空且非 Error: 的正文。
+  const hasRealAssistant = (rows: ChatTurnDto[]): boolean =>
+    rows.some(
+      (t) => t.role === "assistant" && t.content.trim() !== "" && !t.content.startsWith("Error:"),
+    );
   const keepBaseNewest = Boolean(
-    newestBaseTurnId && pageTurns.has(newestBaseTurnId) && baseNewest.length > pageNewest.length,
+    newestBaseTurnId &&
+      pageTurns.has(newestBaseTurnId) &&
+      (baseNewest.length > pageNewest.length ||
+        (hasRealAssistant(baseNewest) && !hasRealAssistant(pageNewest))),
   );
   const out: ChatTurnDto[] = [];
   let hasOlderPages = false;

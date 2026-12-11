@@ -82,6 +82,30 @@ export function isInitialScrollReady(
     atBottom && heightStable && (overflow || attempts >= 12);
 }
 
+/**
+ * 面板激活时是否需要拉取首页来初始化分页游标。
+ * 进行中的轮次（乐观用户行 + 流式输出）尚未落盘，SQLite 首页不含它；
+ * 此时用首页覆盖 history 会把本轮输入抹掉，因此必须等轮次结束再对齐。
+ */
+export function shouldInitHistoryPage(
+  state: {
+    isActive: boolean;
+    historyLength: number;
+    historyBeforeSeq: number | null;
+    historyHasMore: boolean;
+    historyLoading: boolean;
+    sending: boolean;
+  },
+  initedSessionId: string | null,
+  sessionId: string,
+): boolean {
+  if (!state.isActive || state.historyLoading) return false;
+  if (state.historyLength === 0) return false;
+  if (state.historyBeforeSeq != null || state.historyHasMore) return false;
+  if (state.sending) return false;
+  return initedSessionId !== sessionId;
+}
+
 /** Status line for a tool phase (shared by ChatLog derivation). */
 export function toolStatusLabel(
   phase: "running" | "done" | "error",

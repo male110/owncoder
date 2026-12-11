@@ -251,6 +251,9 @@ export function useChatActions(deps: {
 
   // ── Post-send ─────────────────────────────────────────────────────────────
 
+  // 分解卡片在轮次结束后仍需常驻，但同一轮的分解快照已由 sendChat 返回的
+  // 持久化 history 挂在本轮 assistant 行上（buildLogBlocks 出 decompose 块）；
+  // 再保留实时卡会与历史区的卡片重复。
   const applyChatResult = useCallback(async (
     res: SendResult,
     sid: string,
@@ -264,9 +267,16 @@ export function useChatActions(deps: {
     // can leave the old assistant text beside the committed reply.
     // 保留 decompose 事件：任务分解折叠条在回合结束、最终报告之后仍常驻
     // （与 apply-chat-event 的 turn_complete 分支保持一致），下一次分解会经
-    // pushDecompose 替换旧卡片。工具 / subagent 过程由已提交 history 出块，
-    // 不留在 liveEvents，否则会在最终报告下方重复渲染。
-    chat.setLiveEvents(sealLiveEventsAfterTurn, sid);
+    // pushDecompose 替换旧卡片。
+    // 工具 / subagent 过程由已提交 history 出块，不留在 liveEvents，否则会在
+    // 最终报告下方重复渲染。本轮分解快照同样已挂在返回 history 的 assistant 行上
+    // （buildLogBlocks 出 decompose 块），历史区没有时才保留实时卡，避免重复。
+    const incoming = dropDeletedTurns(
+      res.history.filter((t) => !(t.role === "assistant" && t.content.startsWith("Error:"))),
+      useChatStore.getState().bySession[sid]?.deletedTurnIds ?? [],
+    );
+    const historyCarriesDecompose = incoming.some((t) => t.taskDecomposition);
+    chat.setLiveEvents(historyCarriesDecompose ? [] : sealLiveEventsAfterTurn, sid);
     // History-protection: never let `applyChatResult` wipe a non-empty
     // conversation. The backend is expected to return the full session
     // history in `res.history`, but if it returns a shorter list (backend
@@ -280,10 +290,6 @@ export function useChatActions(deps: {
     // 墓碑轮的行必须在合并前从 incoming 里剔除：mergeIncomingHistory 会把
     // current 中找不到的行追加到末尾，一旦墓碑轮的 user 行已本地移除，它
     // 不带 turnId 的 assistant 行就会以孤儿行形式落到列表底部。
-    const incoming = dropDeletedTurns(
-      res.history.filter((t) => !(t.role === "assistant" && t.content.startsWith("Error:"))),
-      useChatStore.getState().bySession[sid]?.deletedTurnIds ?? [],
-    );
     const returnedUser = lastUserTurn(incoming);
     const incomingHasNewUser = returnedUser !== undefined &&
       (previousUser === undefined || (returnedUser.turnId && previousUser.turnId
@@ -296,6 +302,17 @@ export function useChatActions(deps: {
     let merged = mergeIncomingHistory(currentHistory, incoming);
 
     const tailTurnId = returnedUser?.turnId;
+    // 用返回 history 的最新轮 turnId 回填尾部无 turnId 的乐观 user 行，缩小
+    // 「乐观行无 turnId」窗口：后续首页合并不会再把它当作旧轮丢弃或盖错轮。
+    // 仅当返回 history 确实带回了本轮（incomingHasNewUser）时才回填；Stop /
+    // 中止可能只返回已落盘的上一轮前缀，此时 lastUserTurn 是上一轮，若照样
+    // 回填会把本轮乐观行盖上上一轮的 turnId（后续首页合并会丢弃它，整轮删除
+    // 还会删错轮）。
+    if (tailTurnId && incomingHasNewUser && optimisticUser && !optimisticUser.turnId &&
+      returnedUser?.content === optimisticUser.content) {
+      const at = merged.findIndex((turn) => turn.role === "user" && !turn.turnId && turn.content === optimisticUser.content);
+      if (at >= 0) merged = merged.map((turn, i) => (i === at ? { ...turn, turnId: tailTurnId } : turn));
+    }
     // pendingDelete 为真时无论乐观行是否存在（regenerate 不传 optimisticUser），
     // 都裁掉返回历史里的当前轮并补做物理删除；否则被中止轮会原样留在历史里。
     if (wasPendingDelete && incomingHasNewUser && tailTurnId) {
@@ -335,6 +352,9 @@ export function useChatActions(deps: {
     // past the first page (or after a truncated first-page seed).
     void window.owncoder.getChatHistoryPage(sid, undefined, 10).then((page) => {
       const rt = useChatStore.getState().bySession[sid];
+      // 请求期间该会话又开始了新一轮（队列连发 / 立即发送）：进行中的乐观行和
+      // 流式输出只在 runtime，SQLite 首页不含它，此时替换会丢掉本轮输入。
+      if (rt?.sending) return;
       // User may have already scrolled up and loaded older pages; never move
       // the cursor forward or clear hasMore in that case.
       if (rt?.historyBeforeSeq != null && page.beforeSeq != null && rt.historyBeforeSeq < page.beforeSeq) {

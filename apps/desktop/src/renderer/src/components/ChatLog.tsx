@@ -218,6 +218,11 @@ export function ChatLog({
     if (isActivationEdge(wasActive, active)) {
       initialBottomAppliedRef.current = false;
       lastRenderedIndexRef.current = null;
+      // 跨 effect 运行留存的钉底状态只有这几个 ref；userTookOver / startedAt /
+      // pinSuspended 是钉底 effect 的局部变量，deps 含 active，边沿后整段
+      // 重建即等价于重置截止时间并解除挂起。atBottomRef 若保留为 false，
+      // 流式跟随 effect 会在切回后直接返回，表现为不再贴底。
+      atBottomRef.current = true;
     }
   }, [active]);
 

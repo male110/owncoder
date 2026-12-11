@@ -67,16 +67,23 @@ describe("forcedFinalReport", () => {
     expect(instruction.content).toContain("ONLY on the material provided");
     // 无已有助手文本时不输出空的 notes 段。
     expect(instruction.content).not.toContain("## Assistant notes so far");
-    // 格式与验证要求位于 system 提示词。
+    // 报告风格已被 Codex 最终消息规则整体替换，旧通用措辞不再保留。
     const system = callMessages[0]!.content;
-    expect(system).toContain("Reports are for people to read");
-    expect(system).toContain("concise, plain language");
-    expect(system).toContain("Format the reply as Markdown");
-    expect(system).toContain("Never claim that something passed unless it was verified");
-    expect(system).toContain("label them as partial");
-    // 不再强制固定四段顺序与 Markdown 标题。
+    expect(system).not.toContain("Reports are for people to read");
+    expect(system).not.toContain("concise, plain language");
+    expect(system).not.toContain("Format the reply as Markdown");
+    expect(system).not.toContain("Never claim that something passed unless it was verified");
+    expect(system).not.toContain("label them as partial");
+    expect(instruction.content).not.toContain("in Markdown");
     expect(system).not.toContain("fixed order, four parts");
     expect(system).not.toContain("Markdown headings");
+    expect(system).toContain("FINAL MESSAGE STYLE");
+    expect(system).toContain("**Title Case**");
+    expect(system).toContain("never nested");
+    expect(system).toContain("ADAPT VERBOSITY TO THE RESULT");
+    expect(system).toContain("numbered list of options");
+    expect(system).not.toContain("## Findings");
+    expect(system).not.toContain("## Gaps");
   });
 
   it("有子任务报告时拼入 user 素材，不带工具结果", async () => {

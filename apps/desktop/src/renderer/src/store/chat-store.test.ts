@@ -62,6 +62,21 @@ describe("mergeHistoryPage", () => {
     expect(result.hasOlderPages).toBe(false);
   });
 
+  it("第 2 轮进行中（尾部无 turnId 乐观 user 行）时 latest 页合并不丢第 2 轮输入且不盖上一轮 turnId", () => {
+    const current: ChatTurnDto[] = [
+      ...round("t1", "q1", "a1"),
+      { role: "user", content: "q2 in-flight" },
+      { role: "assistant", id: "m-live-2", content: "streamed 2" },
+    ];
+    const page = [...round("t1", "q1", "a1"), ...round("t2", "q2 persisted", "a2 persisted")];
+    const merged = mergeHistoryPage(current, page, "latest").turns;
+    const users = merged.filter((t) => t.role === "user");
+    expect(users.map((t) => t.content)).toEqual(["q1", "q2 persisted", "q2 in-flight"]);
+    const inflight = merged.find((t) => t.content === "q2 in-flight");
+    expect(inflight?.turnId).toBeUndefined();
+    expect(merged.filter((t) => t.content === "streamed 2")).toHaveLength(1);
+  });
+
   it("停止后短首页缺少当前中止轮时，不得丢掉上一轮和当前轮", () => {
     const current = [
       ...round("t1", "q1", "a1"),
@@ -82,6 +97,47 @@ describe("mergeHistoryPage", () => {
     const page = [{ role: "user", turnId: "t2", content: "q2" }];
     const result = mergeHistoryPage(current, page, "latest");
     expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "q2", "[用户已中止]"]);
+  });
+
+  it("页面版尾轮没有真实 assistant 行时，保留 runtime 版的真实回复", () => {
+    const current: ChatTurnDto[] = [
+      ...round("t1", "q1", "a1"),
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "runtime 回复" },
+    ];
+    const page: ChatTurnDto[] = [
+      ...round("t1", "q1", "a1"),
+      { role: "user", turnId: "t2", content: "q2" },
+    ];
+    const merged = mergeHistoryPage(current, page, "latest").turns;
+    expect(merged.map((t) => t.content)).toEqual(["q1", "a1", "q2", "runtime 回复"]);
+    expect(merged.filter((t) => t.content === "runtime 回复")).toHaveLength(1);
+  });
+
+  it("页面版尾轮只有空串占位 assistant 行时，仍保留 runtime 版的真实回复", () => {
+    const current: ChatTurnDto[] = [
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "runtime 回复" },
+    ];
+    const page: ChatTurnDto[] = [
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "" },
+    ];
+    const merged = mergeHistoryPage(current, page, "latest").turns;
+    expect(merged.map((t) => t.content)).toEqual(["q2", "runtime 回复"]);
+  });
+
+  it("页面版尾轮含真实 assistant 行时，仍按整轮替换为页面版本", () => {
+    const current: ChatTurnDto[] = [
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "runtime 回复" },
+    ];
+    const page: ChatTurnDto[] = [
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", turnId: "t2", content: "persisted 回复" },
+    ];
+    const merged = mergeHistoryPage(current, page, "latest").turns;
+    expect(merged.map((t) => t.content)).toEqual(["q2", "persisted 回复"]);
   });
 });
 
@@ -121,6 +177,7 @@ describe("chat-store history pagination", () => {
       historyBeforeSeq: null,
       historyHasMore: false,
       historyLoading: false,
+      deletedTurnIds: [],
     });
   });
 
@@ -169,6 +226,28 @@ describe("chat-store history pagination", () => {
     const rt = useChatStore.getState().bySession.s1!;
     expect(rt.history.at(-1)?.content).toBe("sending");
     expect(rt.history.filter((t) => t.content === "sending")).toHaveLength(1);
+  });
+
+  it("第 2 轮进行中时 replaceHistoryPage 合并后保留第 2 轮乐观 user 行且不带第 1 轮 turnId", () => {
+    const store = useChatStore.getState();
+    store.setHistory(
+      [
+        ...round("t1", "q1", "a1"),
+        { role: "user", content: "q2 optimistic" },
+      ],
+      "s1",
+    );
+    store.replaceHistoryPage(
+      [...round("t1", "q1", "a1"), ...round("t2", "q2 persisted", "a2 persisted")],
+      2,
+      true,
+      "s1",
+    );
+    const rt = useChatStore.getState().bySession.s1!;
+    const optimistic = rt.history.find((t) => t.content === "q2 optimistic");
+    expect(optimistic).toBeDefined();
+    expect(optimistic?.turnId).not.toBe("t1");
+    expect(rt.history.map((t) => t.turnId ?? "none")).toEqual(["t1", "t1", "t2", "t2", "none"]);
   });
 
   it("已加载更早页后发送新消息：首页刷新不丢更早页、不重置游标", () => {
@@ -373,4 +452,23 @@ describe("chat-store history pagination", () => {
     store.setHistory([...round("t1", "q1", "a1"), ...round("t3", "q3", "a3")], "s1");
     const rt = useChatStore.getState().bySession.s1!;
     expect(rt.history.map((t) => t.turnId)).toEqual(["t1", "t1", "t3", "t3"]);
+  });
+
+  it("第 2 轮进行中 replaceHistoryPage 合并后不丢弃第 2 轮输入且不盖上第 1 轮 turnId", () => {
+    const store = useChatStore.getState();
+    store.setHistory(
+      [
+        { role: "user", turnId: "t1", content: "q1" },
+        { role: "assistant", turnId: "t1", content: "a1" },
+        { role: "user", content: "q2" },
+      ],
+      "s1",
+    );
+    store.replaceHistoryPage([...round("t1", "q1", "a1")], 1, false, "s1");
+    const rt = useChatStore.getState().bySession.s1!;
+    expect(rt.history.map((t) => `${t.role}:${t.turnId ?? "none"}:${t.content}`)).toEqual([
+      "user:t1:q1",
+      "assistant:t1:a1",
+      "user:none:q2",
+    ]);
   });

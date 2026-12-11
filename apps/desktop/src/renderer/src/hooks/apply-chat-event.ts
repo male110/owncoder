@@ -55,6 +55,26 @@ function isDecomposing(chat: ChatStore, sid: string | undefined): boolean {
 }
 
 /**
+ * 迟到流式 delta 守卫：判定当前轮是否已收口结束。
+ *
+ * 正常收尾路径都会终结流式思考块：turn_complete 经 sealLiveEventsAfterTurn
+ * 移除 thinking，finishChatRun / onCancel 经 sealAllStreaming 复位 streaming。
+ * 但若一个 delta 在所有 seal 之后才迟到，upsertThinkingFn / upsertTextFn 会
+ * 重新创建 streaming 事件，而此后再无 seal 动作，导致「思考中…」折叠块在
+ * 任务结束后仍挂在 chat-log-live-footer。
+ *
+ * 判定条件：不在发送中（sending === false）且已有已提交历史（history 非空，
+ * 说明上一轮已落盘结束）。二者同时成立才视为已收口——仅 sending === false
+ * 不足以判定（测试与初始态常为 sending=false 且无历史，此时 delta 仍需正常
+ * 生效）。其正文早已随已提交 history 落盘，不应再灌回实时流。
+ */
+function isTurnClosed(chat: ChatStore, sid: string | undefined): boolean {
+  const runtime = sid && sid !== chat.activeSessionId ? chat.bySession[sid] : chat;
+  if (!runtime) return false;
+  return runtime.sending === false && runtime.history.length > 0;
+}
+
+/**
  * 轮次收口后保留的实时事件集合：只留任务分解卡片。
  *
  * 工具 / subagent 过程在轮次结束后由已提交 history 经 buildLogBlocks 出块，
@@ -93,6 +113,8 @@ export function applyChatEvent(
 
   // ── thinking_delta ────────────────────────────────────────────────────
   if (ev.type === "thinking_delta") {
+    // 轮次已收口后迟到的思考 delta：丢弃，避免重建 streaming 思考块。
+    if (isTurnClosed(chat, sid)) return;
     // 任务分解阶段的思考过程：允许前端展示渐进反馈，让用户知道
     // 模型正在工作（而非长时间无输出）。思考内容通过独立的
     // ThinkingBlock 渲染，不会混入 intent/tasks 等结构化字段。
@@ -107,6 +129,8 @@ export function applyChatEvent(
 
   // ── assistant_delta ───────────────────────────────────────────────────
   if (ev.type === "assistant_delta") {
+    // 轮次已收口后迟到的正文 delta：丢弃，避免重建 streaming 文本块。
+    if (isTurnClosed(chat, sid)) return;
     if (isDecomposing(chat, sid)) return;
     chat.patchLiveState((rt) => ({
       liveEvents: upsertTextFn(sealThinkingFn(rt.liveEvents), ev.text),

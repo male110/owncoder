@@ -152,6 +152,48 @@ describe("新建对话的项目归属", () => {
     expect(rt.history.map((t) => `${t.role}:${t.content}`)).toEqual(["user:sqlite-input", "assistant:sqlite-reply"]);
   });
 
+  it("目标会话进行中时切换，不用首页替换 runtime 历史、不清空实时事件", async () => {
+    useSessionStore.setState({
+      sessionsByProject: { [projectA.root]: [originalSession] },
+      activeSessionIdByProject: {},
+    });
+    useChatStore.setState({
+      bySession: {
+        A1: {
+          ...useChatStore.getState().bySession["A1"]!,
+          sending: true,
+          status: "running",
+          history: [
+            { role: "user", turnId: "t1", content: "q1" },
+            { role: "assistant", turnId: "t1", content: "a1" },
+            { role: "user", content: "in-flight input" },
+          ],
+          liveEvents: [{ kind: "text", id: "live-1", text: "streaming", streaming: true }],
+        },
+      },
+    });
+    ipc.switchChatSession = vi.fn(async () => ({
+      state: { mode: "agent", sessionTitle: originalSession.title, queuedMessages: [] },
+      history: [],
+      terminal: [],
+    }));
+    ipc.getChatHistoryPage = vi.fn(async () => ({
+      turns: [
+        { role: "user", turnId: "t1", content: "q1" },
+        { role: "assistant", turnId: "t1", content: "a1" },
+      ],
+      beforeSeq: null,
+      hasMore: false,
+    }));
+
+    await api.onSwitchSession("A1", projectA.root);
+
+    const rt = useChatStore.getState().bySession["A1"]!;
+    expect(rt.history.some((t) => t.content === "in-flight input")).toBe(true);
+    expect(rt.liveEvents.some((e) => e.kind === "text")).toBe(true);
+    expect(ipc.getChatHistoryPage).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("打开新项目 B 后保留草稿并归属 B（先选择 A：%s）", async (selectAFirst) => {
     await api.onNewSession();
     if (selectAFirst) await api.onSelectProject(projectA.root);

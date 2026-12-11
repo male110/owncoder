@@ -660,9 +660,129 @@ function httpError(ref: ModelRef, status: number, text: string, apiKey?: string 
   return new Error(`LLM HTTP ${status}: ${text}`);
 }
 
+const LLM_ERROR_LOG_FILE = "llm-error.log";
+
+/**
+ * 请求体超过模型上下文上限（网关返回 400 context_length_exceeded）。
+ * 这类错误是确定性失败，重试多少次结果都一样，需要单独记录以便定位是哪个调用点
+ * 把 prompt 撑爆的。兼容不同网关的错误码/消息写法。
+ */
+export function isContextLengthExceededError(status: number, text: string): boolean {
+  if (status !== 400 && status !== 413) return false;
+  return (
+    text.includes("context_length_exceeded") ||
+    text.includes("context window") ||
+    text.includes("Prompt exceeds max length") ||
+    text.includes("prompt is too long") ||
+    text.includes("maximum context length") ||
+    text.includes("too many tokens")
+  );
+}
+
+/** prompt 估算长度：字符数 / 估算 token 数（按 4 字符≈1 token 粗估），以及各角色消息数 */
+function estimatePromptSize(messages: ChatMessage[]): {
+  chars: number;
+  estTokens: number;
+  messageCount: number;
+  perRole: Record<string, { count: number; chars: number }>;
+} {
+  let chars = 0;
+  const perRole: Record<string, { count: number; chars: number }> = {};
+  for (const msg of messages) {
+    let msgChars = 0;
+    if (typeof msg.content === "string") {
+      msgChars = msg.content.length;
+    } else if (Array.isArray(msg.content)) {
+      for (const part of msg.content as unknown[]) {
+        if (typeof part === "string") msgChars += part.length;
+        else if (part && typeof part === "object" && "text" in part) {
+          const t = (part as { text?: unknown }).text;
+          if (typeof t === "string") msgChars += t.length;
+        }
+      }
+    }
+    chars += msgChars;
+    const role = msg.role ?? "unknown";
+    const bucket = (perRole[role] ??= { count: 0, chars: 0 });
+    bucket.count++;
+    bucket.chars += msgChars;
+  }
+  return { chars, estTokens: Math.ceil(chars / 4), messageCount: messages.length, perRole };
+}
+
+/** 从响应体中提取网关错误码（兼容 OpenAI / Anthropic 两种 JSON 结构） */
+function extractErrorCode(text: string): string {
+  try {
+    const parsed = JSON.parse(text) as {
+      error?: { code?: string; type?: string };
+      code?: string;
+      type?: string;
+    };
+    return parsed.error?.code ?? parsed.error?.type ?? parsed.code ?? parsed.type ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * 把 context_length_exceeded 写入独立 error 日志文件（`<日志目录>/llm-error.log`），
+ * 不混入普通日志，也不受 fileLogEnabled（仅开发环境）限制——这类错误在生产环境才最需要定位。
+ * 文件名不以日期开头，因此不会被 cleanOldLogs 的 3 天清理删除。
+ */
+async function writeContextLengthErrorLog(entry: {
+  status: number;
+  text: string;
+  purpose: string;
+  taskId?: string;
+  model: { baseUrl: string; model: string };
+  messages: ChatMessage[];
+  streaming: boolean;
+  attempt: number;
+  maxRetries: number;
+}): Promise<void> {
+  const targetLogDir = entry.taskId ? taskLogDirs.get(entry.taskId) : undefined;
+  const dir = targetLogDir ?? logDir;
+  if (!dir) return;
+
+  const size = estimatePromptSize(entry.messages);
+  const lines = [
+    formatLogLine("llm", "ERROR", "ContextLengthExceeded", "LLM 请求超出模型上下文上限"),
+    `  status        : ${entry.status}`,
+    `  error_code    : ${extractErrorCode(entry.text)}`,
+    `  error_message : ${entry.text.length > 500 ? entry.text.slice(0, 500) + "…(truncated)" : entry.text}`,
+    `  purpose       : ${entry.purpose}`,
+    `  taskId        : ${entry.taskId ?? "(none)"}`,
+    `  model         : ${entry.model.model}`,
+    `  baseUrl       : ${entry.model.baseUrl}`,
+    `  streaming     : ${entry.streaming}`,
+    `  attempt       : ${entry.attempt}/${entry.maxRetries}`,
+    `  prompt_chars  : ${size.chars}`,
+    `  prompt_tokens : ~${size.estTokens} (估算: chars/4)`,
+    `  messages      : ${size.messageCount} (${Object.entries(size.perRole)
+      .map(([role, s]) => `${role}=${s.count}/${s.chars}chars`)
+      .join(", ")})`,
+    "",
+  ];
+  try {
+    await mkdir(dir, { recursive: true });
+    await appendLogEntry(join(dir, LLM_ERROR_LOG_FILE), lines.join("\n"));
+  } catch (e) {
+    console.warn(`[llm log] 写入 ${LLM_ERROR_LOG_FILE} 失败: ${(e as Error).message}`);
+  }
+}
+
 /** 常见网关请求体上限为 16MB（16777216 字节）。发送前预检并预留余量，
  * 避免把超过上限的整包上传后才收到 HTTP 413。 */
 const MAX_REQUEST_BODY_BYTES = 15 * 1024 * 1024;
+
+function recordContextLengthError(
+  status: number,
+  text: string,
+  entry: Omit<Parameters<typeof writeContextLengthErrorLog>[0], "status" | "text">,
+): Promise<void> {
+  if (!isContextLengthExceededError(status, text)) return Promise.resolve();
+  return writeContextLengthErrorLog({ status, text, ...entry });
+}
 
 /** 请求体大小预检：超限时在发起 fetch 前直接抛错（含 HTTP 413 字样，
  * 使上层重试逻辑按不可重试状态处理，不再无谓重发同一超大请求体）。 */
@@ -910,7 +1030,16 @@ export async function chatCompletion(
           cs.signal.throwIfAborted();
           cs.stopTimeout();
           const err = httpError(ref, res.status, text, opts?.apiKey);
-          
+          void recordContextLengthError(res.status, text, {
+            purpose: opts?.purpose ?? "unknown",
+            taskId: opts?.taskId,
+            model: logModel(ref),
+            messages,
+            streaming: false,
+            attempt,
+            maxRetries,
+          });
+
           // 如果是可重试的错误且还有重试机会，则延迟后重试
           if (isRetryableStatus(res.status, text) && attempt < maxRetries) {
             const retryDelay = (attempt + 1) * 3000; // 第1次3秒，第2次6秒，第3次9秒
@@ -1207,12 +1336,42 @@ export async function chatCompletionStream(
 
       if (!res.ok) {
         const text = errorBody;
+        // 上下文超限是确定性失败：重发或回退非流式都只会得到同样的 400，
+        // 这里直接记录 error 日志并抛出，不走回退/重试。
+        if (isContextLengthExceededError(res.status, text)) {
+          void recordContextLengthError(res.status, text, {
+            purpose: opts?.purpose ?? "unknown",
+            taskId: opts?.taskId,
+            model: logModel(ref),
+            messages,
+            streaming: true,
+            attempt,
+            maxRetries,
+          });
+          writeCallLog({
+            seq,
+            timestamp: timestampStr(),
+            purpose: opts?.purpose ?? "unknown",
+            model: logModel(ref),
+            messages,
+            tools: opts?.tools,
+            temperature: opts?.temperature,
+            maxTokens: opts?.maxTokens,
+            response: null,
+            streaming: true,
+            durationMs: Date.now() - startTime,
+            error: httpError(ref, res.status, text, opts?.apiKey).message,
+            taskId: opts?.taskId,
+          });
+          const err = httpError(ref, res.status, text, opts?.apiKey);
+          throw err;
+        }
         if (codec.shouldFallbackToNonStream(res.status, text)) {
           return chatCompletion(ref, messages, opts);
         }
         
         const err = httpError(ref, res.status, text, opts?.apiKey);
-        
+
         // 如果是可重试的错误且还有重试机会，则延迟后重试
         if (isRetryableStatus(res.status, text) && attempt < maxRetries) {
           const retryDelay = (attempt + 1) * 3000; // 第1次3秒，第2次6秒，第3次9秒

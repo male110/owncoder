@@ -7,6 +7,7 @@ import {
   deriveLiveStatus,
   isActivationEdge,
   isInitialScrollReady,
+  shouldInitHistoryPage,
   toolLabel,
 } from "./chat-log-model";
 
@@ -25,6 +26,31 @@ function userTurn(content: string): ChatTurnDto {
     content,
   };
 }
+
+describe("面板激活时分页初始化的守卫", () => {
+  const base = { isActive: true, historyLength: 4, historyBeforeSeq: null, historyHasMore: false, historyLoading: false, sending: false };
+
+  it("第 2 轮进行中切回会话：不用 SQLite 首页覆盖含本轮输入与流式输出的 history", () => {
+    // 第 1 轮已落盘，第 2 轮用户行 + 流式输出仅在 runtime；首页不含进行中轮
+    expect(shouldInitHistoryPage({ ...base, sending: true }, null, "s1")).toBe(false);
+  });
+
+  it("轮次结束后才允许对齐首页并初始化游标", () => {
+    expect(shouldInitHistoryPage(base, null, "s1")).toBe(true);
+  });
+
+  it("已初始化过游标或已对齐过的会话不重复拉取", () => {
+    expect(shouldInitHistoryPage({ ...base, historyBeforeSeq: 12 }, null, "s1")).toBe(false);
+    expect(shouldInitHistoryPage({ ...base, historyHasMore: true }, null, "s1")).toBe(false);
+    expect(shouldInitHistoryPage(base, "s1", "s1")).toBe(false);
+  });
+
+  it("非激活面板、无历史或正在加载时不触发", () => {
+    expect(shouldInitHistoryPage({ ...base, isActive: false }, null, "s1")).toBe(false);
+    expect(shouldInitHistoryPage({ ...base, historyLength: 0 }, null, "s1")).toBe(false);
+    expect(shouldInitHistoryPage({ ...base, historyLoading: true }, null, "s1")).toBe(false);
+  });
+});
 
 describe("切换会话后虚拟列表贴底", () => {
   it("异步加载 B 的消息后，必须等最后一条虚拟行渲染且容器贴底才结束定位", () => {
