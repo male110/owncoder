@@ -125,6 +125,48 @@ describe("新建对话的项目归属", () => {
     expect(ipc.switchChatSession).toHaveBeenCalledWith("B1", projectB.root);
   });
 
+  it("跨项目切走后继续更新运行会话，切回仍使用原运行状态", async () => {
+    const b1 = { id: "B1", title: "B 的任务", updatedAt: "2026-01-01", pinned: false, projectRoot: projectB.root };
+    useSessionStore.getState().setSessionsByProject((prev) => ({ ...prev, [projectB.root]: [b1] }));
+    ipc.switchChatSession = vi.fn(async () => ({
+      state: { mode: "agent", sessionTitle: b1.title, queuedMessages: [] },
+      history: [],
+      terminal: [],
+    }));
+    ipc.getChatHistoryPage = vi.fn(async () => ({ turns: [], beforeSeq: null, hasMore: false }));
+    const chat = useChatStore.getState();
+    chat.setSending(true, "A1");
+    chat.setLiveEvents([{ kind: "text", id: "live-1", text: "开始", streaming: true }], "A1");
+
+    await api.onSelectProject(projectB.root, "B1");
+    expect(useSessionStore.getState().activeSessionId).toBe("B1");
+    expect(ipc.getChatHistoryPage).toHaveBeenCalledWith("B1", undefined, 10);
+    expect(useChatStore.getState().bySession.A1.liveEvents).toEqual([
+      expect.objectContaining({ text: "开始" }),
+    ]);
+
+    chat.setLiveEvents([{ kind: "text", id: "live-1", text: "继续输出", streaming: true }], "A1");
+    expect(useChatStore.getState().bySession.B1.liveEvents).toEqual([]);
+    await api.onSelectProject(projectA.root, "A1");
+
+    expect(useSessionStore.getState().activeSessionId).toBe("A1");
+    expect(ipc.switchChatSession).toHaveBeenCalledWith("A1", projectA.root);
+    expect(ipc.getChatHistoryPage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().bySession.A1).toMatchObject({
+      sending: true,
+      liveEvents: [{ id: "live-1", text: "继续输出", streaming: true }],
+    });
+
+    chat.setSending(false, "A1");
+    await api.onSelectProject(projectB.root, "B1");
+    expect(useChatStore.getState().bySession.A1).toMatchObject({
+      sending: false,
+      status: "completed",
+    });
+    await api.onSelectProject(projectA.root, "A1");
+    expect(ipc.getChatHistoryPage).toHaveBeenLastCalledWith("A1", undefined, 10);
+  });
+
   it("切换会话时历史一律取 sqlite 分页，不应用 runtime/session.json 快照", async () => {
     useSessionStore.setState({
       sessionsByProject: { [projectA.root]: [originalSession] },

@@ -411,10 +411,20 @@ export function ChatLog({
       : liveEvents.filter((e): e is Extract<LiveEvent, { kind: "decompose" }> => e.kind === "decompose"),
     [liveEvents, historyHasDecomposition],
   );
-  const nonDecomposeLiveEvents = useMemo(
-    () => liveEvents.filter((e) => e.kind !== "decompose"),
-    [liveEvents],
-  );
+  const nonDecomposeLiveEvents = useMemo(() => {
+    // A completion event bridges the gap until this round's reply is visible
+    // in history. Older replies must not hide the current live completion.
+    let hasFinalReply = false;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const block = blocks[i];
+      if (block?.kind === "user") break;
+      if (block?.kind === "assistant") {
+        hasFinalReply = true;
+        break;
+      }
+    }
+    return liveEvents.filter((event) => event.kind !== "decompose" && !(hasFinalReply && event.kind === "structured"));
+  }, [liveEvents, blocks]);
 
   return (
     <div className="chat-log wide">

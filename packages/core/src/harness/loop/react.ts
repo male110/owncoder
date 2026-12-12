@@ -333,7 +333,8 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     if (compressedReads > 0) {
       writeEventLog({
         category: "react_loop",
-        message: "已压缩大 read_file 结果（save_extract 摘录或无内容占位）",
+        level: "INFO",
+        message: "已压缩 read_file 结果（save_extract 摘录或无内容占位）",
         details: { stageId, iteration: i, compressedToolResults: compressedReads },
       });
     }

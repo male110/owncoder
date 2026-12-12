@@ -321,7 +321,14 @@ export function App() {
   // 运行中的会话 id 列表（拼成稳定字符串，只在集合变化时触发重算）。
   const busySessionKey = useChatStore((s) =>
     Object.entries(s.bySession)
-      .filter(([, rt]) => rt.sending || rt.status === "running" || rt.status === "needs_confirmation" || (rt.queuedMessages?.length ?? 0) > 0)
+      .filter(([, rt]) =>
+        rt.sending ||
+        rt.status === "running" ||
+        rt.status === "needs_confirmation" ||
+        (rt.queuedMessages?.length ?? 0) > 0 ||
+        (rt.dangerousConfirmations?.length ?? 0) > 0 ||
+        (rt.askRequests?.length ?? 0) > 0,
+      )
       .map(([id]) => id)
       .sort()
       .join(","),
@@ -389,13 +396,15 @@ export function App() {
   const handleAddProject = useCallback(() => { void onAddProject(); }, [onAddProject]);
 
   // ── Chat panel ────────────────────────────────────────────────────────────────
+  // 空白页只隐藏忙碌面板，避免切回时重建仍在输出的聊天列表。
+  const mountedPanelSessions = showBlank ? busySessionKey.split(",").filter(Boolean) : panelSessions;
   const chatPanel = (
     <>
-      {!showBlank && panelSessions.map((sid) => (
+      {mountedPanelSessions.map((sid) => (
         <SessionChatPanel
           key={sid}
           sessionId={sid}
-          isActive={sid === activeSessionId}
+          isActive={!showBlank && sid === activeSessionId}
           llmConfigured={llmConfigured}
           onRegenerate={() => void onRegenerate()}
           onOpenFile={openEditorFile}

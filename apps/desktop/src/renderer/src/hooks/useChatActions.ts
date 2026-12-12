@@ -14,7 +14,7 @@ import { getFocusSessionId } from "../store/focus-session";
 import { resolveComposerDraftText, useUiStore } from "../store/ui-store";
 import { isVerificationGateError, toAppError } from "../components/ErrorBanner";
 import { isDefaultSessionTitle } from "../utils/sessionTitle";
-import { sealLiveEventsAfterTurn } from "./apply-chat-event";
+import { retainCompletionEvents } from "./apply-chat-event";
 import { dropDeletedTurns } from "../store/chat-store";
 import {
   dequeueMessage,
@@ -275,26 +275,20 @@ export function useChatActions(deps: {
       res.history.filter((t) => !(t.role === "assistant" && t.content.startsWith("Error:"))),
       useChatStore.getState().bySession[sid]?.deletedTurnIds ?? [],
     );
-    const historyCarriesDecompose = incoming.some((t) => t.taskDecomposition);
-    chat.setLiveEvents(historyCarriesDecompose ? [] : sealLiveEventsAfterTurn, sid);
-    // History-protection: never let `applyChatResult` wipe a non-empty
-    // conversation. The backend is expected to return the full session
-    // history in `res.history`, but if it returns a shorter list (backend
-    // regression, race with the previous turn resolving concurrently, or
-    // a partial result) the naive `setHistory(res.history)` would replace
-    // the visible history with the truncated result — a silent, irreversible
-    // data loss for the user. Only accept the backend's history when it is
-    // at least as complete as what we currently have; otherwise keep the
-    // existing history (the assistant's streamed response is still visible
-    // in the just-sealed liveEvents on the caller side).
-    // 墓碑轮的行必须在合并前从 incoming 里剔除：mergeIncomingHistory 会把
-    // current 中找不到的行追加到末尾，一旦墓碑轮的 user 行已本地移除，它
-    // 不带 turnId 的 assistant 行就会以孤儿行形式落到列表底部。
     const returnedUser = lastUserTurn(incoming);
     const incomingHasNewUser = returnedUser !== undefined &&
       (previousUser === undefined || (returnedUser.turnId && previousUser.turnId
         ? returnedUser.turnId !== previousUser.turnId
         : !sameChatTurn(returnedUser, previousUser)));
+    const returnedUserIndex = returnedUser ? incoming.lastIndexOf(returnedUser) : -1;
+    const hasReturnedAssistant = returnedUserIndex >= 0 && incoming
+      .slice(returnedUserIndex + 1)
+      .some((t) => t.role === "assistant" && t.content.trim().length > 0);
+    const historyCarriesDecompose = incoming.some((t) => t.taskDecomposition);
+    chat.setLiveEvents(
+      historyCarriesDecompose || hasReturnedAssistant ? [] : retainCompletionEvents,
+      sid,
+    );
     const currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
     // 在合并前读取删除意图：用户在「正在停止…」窗口已删除本轮，乐观行已被
     // 本地移除，待这次返回的持久化 history 把 cancelled 轮带回来后补做物理删除。

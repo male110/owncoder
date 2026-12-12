@@ -85,6 +85,10 @@ export function sealLiveEventsAfterTurn<T extends { kind: string }>(events: T[])
   return events.filter((event) => event.kind === "decompose");
 }
 
+export function retainCompletionEvents<T extends { kind: string }>(events: T[]): T[] {
+  return events.filter((event) => event.kind === "decompose" || event.kind === "structured");
+}
+
 function notifyDecomposeFailure(chat: ChatStore, sid: string | undefined): void {
   chat.patchLiveState((rt) => {
     if (rt.stopping || rt.decomposeFailureNotified) return {};
@@ -374,11 +378,9 @@ export function applyChatEvent(
     if (ev.metadata?.aborted === true) return;
     // 正文由 sendChat 的已提交 history 渲染；structured 只在实时结果先于 history 时暂存。
     chat.pushStructuredMessage(ev.parts, ev.metadata, sid);
-    // 清除流式正文、旧过程快照、结构化临时副本以及工具 / subagent 过程卡片。
-    // 完成的工具过程统一由已提交 history 构造折叠块，避免在最终报告下方重复出现。
-    // 保留 decompose 事件：任务分解折叠条在回合结束后仍常驻，
-    // 下一次分解会经 pushDecompose 替换旧的。
-    chat.setLiveEvents(sealLiveEventsAfterTurn, sid);
+    // 清除流式正文与旧过程快照，但在持久化 history 到达前保留最终结构化回复。
+    // 空的收尾事件没有可显示内容，仍按普通收口清理。
+    chat.setLiveEvents(ev.parts.length > 0 ? retainCompletionEvents : sealLiveEventsAfterTurn, sid);
     chat.markSessionCompleted(sid);
   }
 }

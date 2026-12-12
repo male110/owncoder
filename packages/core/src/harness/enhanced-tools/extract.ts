@@ -24,7 +24,7 @@ export const SAVE_EXTRACT_TOOL_DEF: ToolDef = {
       type: "object",
       properties: {
         path: { type: "string", description: "Workspace-relative path of the file that was read, exactly as passed to read_file." },
-        lineRange: { type: "string", description: "Line range of the read_file result this record is about, e.g. '10-42'." },
+        lineRange: { type: "string", description: "Line numbers or ranges from the read_file result, comma-separated as needed, e.g. '10-42,55-59'." },
         notes: {
           type: "string",
           description:

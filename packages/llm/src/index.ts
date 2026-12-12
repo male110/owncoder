@@ -461,6 +461,8 @@ export function writeEventLog(event: {
     | "checkpoint"
     | "turn_separator"  // 新增：轮次分隔符
     | "other";
+  /** 覆盖分类的默认日志级别 */
+  level?: "INFO" | "WARN" | "ERROR";
   /** 简短描述 */
   message: string;
   /** 可选的结构化细节，会被安全序列化为 JSON */
@@ -490,18 +492,19 @@ export function writeEventLog(event: {
     event.category === "stage_error" ||
     event.category === "tool_error" ||
     event.category === "react_loop";
-  const level: "INFO" | "WARN" | "ERROR" = isError
+  const level = event.level ?? (isError
     ? event.category === "react_loop"
       ? "WARN"
       : "ERROR"
-    : "INFO";
+    : "INFO");
+  const isErrorLevel = level !== "INFO";
   const logger = "event";
 
   // ── 控制台简明输出 ──
   if (consoleLogEnabled) {
-    const prefix = isError ? "❌" : "ℹ️";
+    const prefix = isErrorLevel ? "❌" : "ℹ️";
     const line = `${prefix} [${event.category}] ${event.message}`;
-    if (isError) console.error(line);
+    if (isErrorLevel) console.error(line);
     else console.log(line);
   }
 

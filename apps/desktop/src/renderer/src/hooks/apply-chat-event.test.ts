@@ -324,9 +324,9 @@ describe("applyChatEvent streaming / turn_complete", () => {
 
     const next = useChatStore.getState();
     expect(next.sending).toBe(true);
-    expect(next.liveEvents).toHaveLength(1);
+    expect(next.liveEvents).toHaveLength(2);
     expect(next.liveEvents[0]).toMatchObject({ kind: "decompose" });
-    expect(next.liveEvents.some((event) => event.kind === "text" || event.kind === "thinking" || event.kind === "structured")).toBe(false);
+    expect(next.liveEvents[1]).toMatchObject({ kind: "structured" });
   });
 
   it("轮次收口后迟到的 thinking_delta 不重建 streaming 思考块", () => {

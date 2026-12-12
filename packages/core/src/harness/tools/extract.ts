@@ -2,11 +2,31 @@ import { fail, ok } from "./shared.ts";
 import { validateExtractNotes } from "../loop/extract-store.ts";
 import type { ToolContext, ToolResult } from "./types.ts";
 
-/**
- * save_extract：登记模型对某个 read_file 结果仍需要的信息（逐字摘录，或「这里没有我
- * 需要的内容」）。真正的替换发生在后续迭代的 apply()（见 loop/react.ts），此处只校验
- * 并写入循环外存储。
- */
+function normalizeLineRange(value: string): string | undefined {
+  const ranges: Array<[number, number]> = [];
+  for (const part of value.split(",")) {
+    const match = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(part);
+    if (!match) return undefined;
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
+      return undefined;
+    }
+    ranges.push([start, end]);
+  }
+  if (!ranges.length) return undefined;
+  ranges.sort(([a], [b]) => a - b);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of ranges) {
+    const previous = merged[merged.length - 1];
+    if (previous && start <= previous[1] + 1) {
+      previous[1] = Math.max(previous[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged.map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`)).join(",");
+}
 export async function toolSaveExtract(
   ctx: ToolContext,
   path: string,
@@ -15,10 +35,9 @@ export async function toolSaveExtract(
 ): Promise<ToolResult> {
   const store = ctx.extractStore;
   if (!store) return fail("save_extract 当前不可用：宿主未注入摘录存储。");
-  const range = lineRange.trim();
-  if (!range) return fail("save_extract 参数错误：lineRange 不能为空，例如 \"10-42\"。");
-  if (!/^\d+\s*-\s*\d+$|^\d+$/.test(range)) {
-    return fail("save_extract 参数错误：lineRange 必须形如 \"10-42\" 或单个行号。");
+  const range = normalizeLineRange(lineRange);
+  if (range === undefined) {
+    return fail("save_extract 参数错误：lineRange 必须是正整数行号或起始行不大于结束行的范围，可用逗号分隔多段，例如 \"7,10-42,55-59\"。");
   }
   const invalid = validateExtractNotes(notes);
   if (invalid) return fail(`save_extract 参数错误：${invalid}`);

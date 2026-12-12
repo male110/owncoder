@@ -51,6 +51,27 @@ describe("ChatLog visible conversation", () => {
     expect(html).not.toContain('class="live-status"');
   });
 
+  it("当前会话不切换，历史答复到达前就渲染完成事件的正文", () => {
+    const completion: LiveEvent = {
+      kind: "structured",
+      id: "completion",
+      parts: [{ type: "thinking", text: "内部思考" }, { type: "text", text: "最后一轮答复" }],
+      metadata: {},
+    };
+    for (const sending of [true, false]) {
+      const html = renderToStaticMarkup(createElement(ChatLog, {
+        turns: [user], active: true, sending, liveEvents: [completion],
+      }));
+      expect(html).toContain("最后一轮答复");
+      expect(html).not.toContain("内部思考");
+    }
+    const html = renderToStaticMarkup(createElement(ChatLog, {
+      turns: [user, { id: "final", role: "assistant", content: "最后一轮答复" }],
+      active: true, sending: false, liveEvents: [completion],
+    }));
+    expect(html.match(/最后一轮答复/g)).toHaveLength(1);
+  });
+
   it("在回复最上方渲染任务分解折叠块，内容紧跟其后", () => {
     const html = render([user], true);
     expect(html).toContain('class="chat-log-decomposition"');

@@ -291,7 +291,7 @@ export function buildChatItems(blocks: LogBlock[]): ChatItem[] {
     }
     if (b.kind !== "user" && b.kind !== "assistant" && b.kind !== "decompose") continue;
     // 同理，无 id 的行退回 turnId（durable 轮 id）而不是下标，保证 prepend 后 key 稳定。
-    const key = b.turn.id ?? (b.turn.turnId ? `${b.kind}-${b.turn.turnId}` : `b-${b.kind}-${b.turn.content.slice(0, 24)}`);
+    const key = b.turn.id ? `${b.kind}:id:${b.turn.id}` : (b.turn.turnId ? `${b.kind}-${b.turn.turnId}` : `b-${b.kind}-${b.turn.content.slice(0, 24)}`);
     items.push({ kind: "block", block: b, key });
   }
   return items;
