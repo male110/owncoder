@@ -338,6 +338,8 @@ export function useChatActions(deps: {
     }
 
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);
+    const latestRuntime = useChatStore.getState().bySession[sid];
+    merged = dropDeletedTurns(merged, latestRuntime?.deletedTurnIds ?? []);
     chat.setHistory(merged, sid);
 
     // Refresh pagination metadata from the durable conversation store. Live

@@ -425,6 +425,50 @@ describe("新会话输入到发送载荷", () => {
     expect(done.liveEvents).toEqual([]);
   });
 
+  it("applyChatResult 删除等待期间被删的历史轮次，不用旧合并快照复活", async () => {
+    const sid = "deleted-round-race";
+    syncFocusSession(sid);
+    const firstRound = [
+      { role: "user" as const, id: "u1", turnId: "turn-1", content: "第一轮" },
+      { role: "assistant" as const, id: "a1", turnId: "turn-1", content: "第一轮回复" },
+    ];
+    const sendResult = {
+      ok: true as const,
+      history: [
+        ...firstRound,
+        { role: "user" as const, id: "u2", turnId: "turn-2", content: "新请求" },
+        { role: "assistant" as const, id: "a2", turnId: "turn-2", content: "新回复" },
+      ],
+      sessionId: sid,
+      sessionTitle: null,
+    };
+    const send = deferred<typeof sendResult>();
+    const deleteRequest = deferred<void>();
+    ipc.sendChat = vi.fn(() => send.promise);
+    ipc.deleteChatTurn = vi.fn(() => deleteRequest.promise);
+    ipc.getChatHistoryPage = vi.fn(async () => ({ turns: [], beforeSeq: 1, hasMore: false }));
+
+    useChatStore.getState().setHistory(firstRound, sid);
+    input().change("新请求");
+    const sending = actions.onSend();
+    await vi.runAllTimersAsync();
+    useChatStore.getState().setStopping(true, sid);
+    useChatStore.getState().discardInflightTurn(sid);
+    send.resolve(sendResult);
+    await vi.waitFor(() => expect(ipc.deleteChatTurn).toHaveBeenCalledWith("turn-2", sid));
+
+    useChatStore.getState().removeTurnFromHistory("turn-1", sid);
+    deleteRequest.resolve();
+    await sending;
+    await vi.runAllTimersAsync();
+
+    const runtime = useChatStore.getState().bySession[sid]!;
+    expect(runtime.history).toEqual([]);
+    expect(runtime.deletedTurnIds).toContain("turn-1");
+    expect(runtime.deletedTurnIds).toContain("turn-2");
+    expect(ipc.deleteChatTurn).toHaveBeenCalledWith("turn-2", sid);
+  });
+
   it("applyChatResult 用返回最新轮 turnId 回填尾部无 turnId 的乐观 user 行", async () => {
     const sid = "backfill-session";
     syncFocusSession(sid);
