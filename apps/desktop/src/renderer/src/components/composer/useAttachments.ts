@@ -4,6 +4,8 @@ import type { AvailableModel, Provider } from "@owncoder/settings";
 import type { ChatAttachmentDto } from "../../../../preload/index";
 import type { AttachmentItem } from "./types";
 
+import { onAttachmentDraftDeleted } from "../../store/attachment-drafts";
+
 export interface AttachmentsApi {
   attachments: AttachmentItem[];
   /** "uploading" | "error" | "success" | "idle" —— 发送/上传按钮据此禁用。 */
@@ -11,7 +13,7 @@ export interface AttachmentsApi {
   previewUrl: string | null;
   setPreviewUrl: (url: string | null) => void;
   attachmentImageSrc: (item: AttachmentItem) => string | null;
-  uploadFile: (file: File) => Promise<void>;
+  retryUpload: (item: AttachmentItem) => Promise<void>;
   onFileSelected: (e: ChangeEvent<HTMLInputElement>) => void;
   removeAttachment: (item: AttachmentItem) => void;
   clearAttachments: () => void;
@@ -21,9 +23,33 @@ export interface AttachmentsApi {
  * 附件上传：为图片附件生成本地预览地址；上传成功后优先使用服务器返回的 url。
  * Anthropic 协议模型不接受外链图片，转 base64 data URL 内联。
  */
-export function useAttachments(availableModels: AvailableModel[], providers: Provider[]): AttachmentsApi {
-  const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+const EMPTY_ATTACHMENTS: AttachmentItem[] = [];
+
+export function useAttachments(availableModels: AvailableModel[], providers: Provider[], draftKey: string): AttachmentsApi {
+  const [drafts, setDrafts] = useState(() => new Map<string, AttachmentItem[]>());
+  const attachments = drafts.get(draftKey) ?? EMPTY_ATTACHMENTS;
+  const [preview, setPreview] = useState<{ key: string; id: string } | null>(null);
+  useEffect(() => setPreview(null), [draftKey]);
+  useEffect(() => onAttachmentDraftDeleted((key) => {
+    setDrafts((previous) => {
+      if (!previous.has(key)) return previous;
+      const next = new Map(previous);
+      next.delete(key);
+      return next;
+    });
+  }), []);
+
+  // 上传完成时仍写回发起上传的草稿，不依赖当前焦点。
+  const setAttachments = useCallback((update: (items: AttachmentItem[]) => AttachmentItem[]) => {
+    setDrafts((previous) => {
+      const items = update(previous.get(draftKey) ?? EMPTY_ATTACHMENTS);
+      if (!items.length && !previous.has(draftKey)) return previous;
+      const next = new Map(previous);
+      if (items.length) next.set(draftKey, items);
+      else next.delete(draftKey);
+      return next;
+    });
+  }, [draftKey]);
 
   const objectUrls = useMemo(() => {
     const map = new Map<File, string>();
@@ -53,9 +79,17 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
         ? "success"
         : "idle";
 
+  const [retried] = useState(() => new WeakSet<AttachmentItem>());
   const uploadFile = useCallback(
-    async (file: File) => {
-      setAttachments((items) => [...items, { file, status: "uploading" }]);
+    async (file: File, failed?: AttachmentItem) => {
+      if (failed) {
+        if (failed.status !== "error" || retried.has(failed)) return;
+        retried.add(failed);
+      }
+      const pending: AttachmentItem = { id: failed?.id ?? crypto.randomUUID(), file, status: "uploading" };
+      setAttachments((items) => failed
+        ? items.map((item) => item === failed ? pending : item)
+        : [...items, pending]);
       try {
         // 获取当前选中模型的协议类型
         const currentModel = availableModels[0];
@@ -88,19 +122,19 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
         }
 
         setAttachments((items) =>
-          items.map((item) => (item.file === file ? { ...item, status: "success", result: attachment } : item)),
+          items.map((item) => (item === pending ? { ...item, status: "success", result: attachment } : item)),
         );
       } catch (error) {
         setAttachments((items) =>
           items.map((item) =>
-            item.file === file
+            item === pending
               ? { ...item, status: "error", error: error instanceof Error ? error.message : "上传失败，请重试" }
               : item,
           ),
         );
       }
     },
-    [availableModels, providers],
+    [availableModels, providers, retried, setAttachments],
   );
 
   const onFileSelected = useCallback(
@@ -114,9 +148,15 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
 
   const removeAttachment = useCallback((item: AttachmentItem) => {
     setAttachments((xs) => xs.filter((x) => x !== item));
-  }, []);
+  }, [setAttachments]);
 
-  const clearAttachments = useCallback(() => setAttachments([]), []);
+  const clearAttachments = useCallback(() => setAttachments(() => []), [setAttachments]);
+  const selected = preview?.key === draftKey ? attachments.find((item) => item.id === preview.id) : null;
+  const previewUrl = selected ? attachmentImageSrc(selected) : null;
+  const setPreviewUrl = (url: string | null) => {
+    const item = url && attachments.find((entry) => attachmentImageSrc(entry) === url);
+    setPreview(item ? { key: draftKey, id: item.id } : null);
+  };
 
   return {
     attachments,
@@ -124,7 +164,7 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
     previewUrl,
     setPreviewUrl,
     attachmentImageSrc,
-    uploadFile,
+    retryUpload: (item) => uploadFile(item.file, item),
     onFileSelected,
     removeAttachment,
     clearAttachments,

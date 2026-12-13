@@ -104,7 +104,7 @@ export function mergeIncomingHistory(current: ChatTurnDto[], incoming: ChatTurnD
 type SendResult = Awaited<ReturnType<Window["owncoder"]["sendChat"]>>;
 
 const specActionsRunning = new Set<string>();
-const deferredQueueStarts = new Set<string>();
+
 // 键是会话 ID，值标识该会话当前的发送、重生成或 Spec 批次。
 const activeChatRuns = new Map<string, { stopping: boolean; kind: "send" | "regenerate" | "spec" }>();
 
@@ -262,9 +262,7 @@ export function useChatActions(deps: {
   ) => {
     console.log(`[applyChatResult] sid=${sid} ok=${res.ok} incoming.length=${res.history.length}`);
     
-    // The durable history returned by sendChat is authoritative. Clear the
-    // streamed turn before applying it; otherwise a late turn_complete event
-    // can leave the old assistant text beside the committed reply.
+    // 返回值可能只包含上一轮，不能据此清除本轮的实时回复。
     // 保留 decompose 事件：任务分解折叠条在回合结束、最终报告之后仍常驻
     // （与 apply-chat-event 的 turn_complete 分支保持一致），下一次分解会经
     // pushDecompose 替换旧卡片。
@@ -280,15 +278,8 @@ export function useChatActions(deps: {
       (previousUser === undefined || (returnedUser.turnId && previousUser.turnId
         ? returnedUser.turnId !== previousUser.turnId
         : !sameChatTurn(returnedUser, previousUser)));
-    const returnedUserIndex = returnedUser ? incoming.lastIndexOf(returnedUser) : -1;
-    const hasReturnedAssistant = returnedUserIndex >= 0 && incoming
-      .slice(returnedUserIndex + 1)
-      .some((t) => t.role === "assistant" && t.content.trim().length > 0);
-    const historyCarriesDecompose = incoming.some((t) => t.taskDecomposition);
-    chat.setLiveEvents(
-      historyCarriesDecompose || hasReturnedAssistant ? [] : retainCompletionEvents,
-      sid,
-    );
+
+
     const currentHistory = useChatStore.getState().bySession[sid]?.history ?? [];
     // 在合并前读取删除意图：用户在「正在停止…」窗口已删除本轮，乐观行已被
     // 本地移除，待这次返回的持久化 history 把 cancelled 轮带回来后补做物理删除。
@@ -304,7 +295,9 @@ export function useChatActions(deps: {
     // 还会删错轮）。
     if (tailTurnId && incomingHasNewUser && optimisticUser && !optimisticUser.turnId &&
       returnedUser?.content === optimisticUser.content) {
-      const at = merged.findIndex((turn) => turn.role === "user" && !turn.turnId && turn.content === optimisticUser.content);
+      const tailUser = lastUserTurn(merged);
+      const at = tailUser && !tailUser.turnId && tailUser.content === optimisticUser.content
+        ? merged.lastIndexOf(tailUser) : -1;
       if (at >= 0) merged = merged.map((turn, i) => (i === at ? { ...turn, turnId: tailTurnId } : turn));
     }
     // pendingDelete 为真时无论乐观行是否存在（regenerate 不传 optimisticUser），
@@ -340,14 +333,35 @@ export function useChatActions(deps: {
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);
     const latestRuntime = useChatStore.getState().bySession[sid];
     merged = dropDeletedTurns(merged, latestRuntime?.deletedTurnIds ?? []);
+    const user = lastUserTurn(merged);
+    const round = user ? merged.slice(merged.lastIndexOf(user) + 1) : [];
+    let hasReply = round.some((turn) => turn.role === "assistant" &&
+      (turn.content.trim().length > 0 || !!turn.parts?.length));
+    if (!hasReply && res.ok && !wasPendingDelete && optimisticUser && user &&
+      user.content === optimisticUser.content && user !== previousUser) {
+      const events = latestRuntime?.liveEvents ?? [];
+      const final = events.filter((event) => event.kind === "structured").at(-1);
+      const text = events.filter((event) => event.kind === "text").at(-1);
+      if (final?.parts.length || text?.text.trim()) {
+        merged = [...merged, {
+          role: "assistant", turnId: user.turnId, content: text?.text ?? "",
+          ...(final ? { parts: final.parts, metadata: final.metadata } : {}),
+        }];
+        hasReply = true;
+      }
+    }
     chat.setHistory(merged, sid);
+    if (hasReply) chat.setLiveEvents([], sid);
+    else if (round.some((turn) => turn.taskDecomposition)) chat.setLiveEvents(retainCompletionEvents, sid);
 
     // Refresh pagination metadata from the durable conversation store. Live
     // turns append to runtime history without updating historyHasMore; without
     // this, the "加载更早消息" control stays hidden after the conversation grows
     // past the first page (or after a truncated first-page seed).
+    const requestedHistory = useChatStore.getState().bySession[sid]?.history;
     void window.owncoder.getChatHistoryPage(sid, undefined, 10).then((page) => {
       const rt = useChatStore.getState().bySession[sid];
+      if (!rt || rt.history !== requestedHistory) return;
       // 请求期间该会话又开始了新一轮（队列连发 / 立即发送）：进行中的乐观行和
       // 流式输出只在 runtime，SQLite 首页不含它，此时替换会丢掉本轮输入。
       if (rt?.sending) return;
@@ -499,13 +513,13 @@ export function useChatActions(deps: {
       content: next.text,
       ...(next.attachments?.length ? { attachments: next.attachments } : {}),
     };
-    if (!taskRef) startChatRun(sid, "send");
-    else chat.setSending(true, sid);
     try {
       chat.resetTurnState(sid);
-      // 发送时尚不知道会进入哪个阶段（可能先生成项目信息）：用中性文案，真实阶段由 stage_start 事件覆盖。
-      chat.setLiveStatus(t("正在思考…"), sid);
       chat.setHistory((h) => [...h, optimisticUser], sid);
+      if (!taskRef) startChatRun(sid, "send");
+      else chat.setSending(true, sid);
+      // 真实阶段由 stage_start 事件覆盖。
+      chat.setLiveStatus(t("正在思考…"), sid);
       applyProvisionalTitleIfNeeded(sid, next.text);
       const res = taskRef
         ? await window.owncoder.sendChat(next.text, sid, next.attachments, taskRef)
@@ -527,26 +541,20 @@ export function useChatActions(deps: {
     }
   }, [applyChatResult, finishChatRun, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const runQueue = useCallback(async (sid: string, oneOnly = false) => {
+  const runQueue = useCallback(async (sid: string) => {
     if (isQueueRunning(sid) || isStopRequested(sid)) return;
     markQueueRunning(sid, true);
     try {
-      while (!isStopRequested(sid)) {
-        const next = dequeueMessage(sid);
-        if (!next) break;
-        await sendTurn(sid, next);
-        if (oneOnly) break;
-      }
+      if (isStopRequested(sid)) return;
+      const next = dequeueMessage(sid);
+      if (next) await sendTurn(sid, next);
     } finally {
       markQueueRunning(sid, false);
     }
   }, [sendTurn]);
 
   const startQueue = useCallback((sid: string) => {
-    if (specActionsRunning.has(sid) || activeChatRuns.get(sid)?.kind === "regenerate") {
-      deferredQueueStarts.add(sid);
-      return;
-    }
+    if (specActionsRunning.has(sid) || activeChatRuns.has(sid)) return;
     clearStopRequest(sid);
     void runQueue(sid);
   }, [runQueue]);
@@ -554,8 +562,7 @@ export function useChatActions(deps: {
   const finishSpecAction = useCallback((sid: string) => {
     specActionsRunning.delete(sid);
     markQueueRunning(sid, false);
-    if (deferredQueueStarts.delete(sid) && !isStopRequested(sid)) void runQueue(sid);
-  }, [runQueue]);
+  }, []);
 
   const sendQueued = useCallback((sid: string, index: number) => {
     sendQueuedMessage(sid, index);
@@ -716,16 +723,14 @@ export function useChatActions(deps: {
         useSessionStore.getState().touchSessionUpdatedAt(sid);
         void sendQueuedMessage(sid, 0);
       } else if (busy) {
-        // 正常运行中：保持既有 FIFO 排队语义，任务正常结束后按序自动发送。
+        // 忙时只保存待发送项，结束事件不代表用户重新确认发送。
         enqueueMessage(sid, text, attachments);
-        // 消息实际入队后才更新排序时间。
         useSessionStore.getState().touchSessionUpdatedAt(sid);
-        startQueue(sid);
       } else {
         // 空闲 / 异常结束（abort、报错、中断）后残留队列：手动回车必须立即
         // 发送当前输入，而不是让 runQueue 从队头把旧消息先发、当前输入滞留
         // 队尾。插到队首后经 startQueue 清除残留 stop 标记并从队头发送；
-        // 本轮正常结束后其余排队消息仍按既有行为自动续发。
+        // 只执行本次提交，保留其他待发送项。
         enqueueMessageFront(sid, text, attachments);
         useSessionStore.getState().touchSessionUpdatedAt(sid);
         startQueue(sid);
@@ -769,9 +774,8 @@ export function useChatActions(deps: {
     } finally {
       finishChatRun(sid);
       markQueueRunning(sid, false);
-      if (deferredQueueStarts.delete(sid) && !isStopRequested(sid)) void runQueue(sid);
     }
-  }, [applyChatResult, finishChatRun, runQueue, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyChatResult, finishChatRun, showError, startChatRun]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Spec task execution ───────────────────────────────────────────────────
 
@@ -833,7 +837,7 @@ export function useChatActions(deps: {
       if (!isStopRequested(sid)) showError(e, sid);
     } finally {
       // 执行 Spec 任务不自动恢复此前暂停的普通消息。
-      if (queueWasPaused && !deferredQueueStarts.has(sid)) requestStop(sid);
+      if (queueWasPaused) requestStop(sid);
       finishChatRun(sid);
       finishSpecAction(sid);
     }

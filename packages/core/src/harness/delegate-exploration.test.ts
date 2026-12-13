@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { PARALLEL_SAFE_TOOLS, allEnhancedTools } from "./enhanced-tools.ts";
 
 /**
- * 探索外包契约（ZCode 式）：主 executor 循环（delegateExploration）不注册
+ * 探索委派契约：主 executor 循环（delegateExploration）不注册
  * 任何发现类搜索工具——定位文件/符号/调用链/外部资料必须走 dispatch_agent
  * （Explore 子代理），主循环只保留已知路径直读与执行工具。
  * 工具集在同一装配点过滤，模型可见列表、toolCtx.availableTools 执行边界、

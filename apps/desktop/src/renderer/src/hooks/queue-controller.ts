@@ -131,7 +131,7 @@ export function dequeueMessage(sid: string): QueueEntry | undefined {
 /**
  * 立即发送一条排队消息（手动提升）。
  *
- * 语义参考 ZCode-main 的 sendQueuedNow：正在执行其它轮次时，先中止当前
+ * 立即发送排队消息时，若正在执行其它轮次时，先中止当前
  * 轮次（用户通常是对当前任务的补充纠正），等它落盘收口、队列循环退出
  * 后，再把这条消息作为普通用户消息发送；空闲时直接插队发送。
  * 其余排队消息保持不动。

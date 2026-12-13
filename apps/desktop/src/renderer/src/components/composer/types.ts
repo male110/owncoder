@@ -46,6 +46,7 @@ export interface ComposerProps {
 }
 
 export interface AttachmentItem {
+  id: string;
   file: File;
   status: "uploading" | "error" | "success";
   result?: ChatAttachmentDto;

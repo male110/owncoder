@@ -363,6 +363,36 @@ describe("新会话输入到发送载荷", () => {
     expect(live[0]).toMatchObject({ kind: "decompose", decomposition: { intent: "第二轮" } });
   });
 
+  it("发送接口只返回旧历史时保留本轮回复，下一轮开始前后顺序不变", async () => {
+    const sid = "missing-tail";
+    syncFocusSession(sid);
+    useChatStore.setState({ bySession: {} });
+    const history = [
+      { role: "user" as const, turnId: "turn-1", content: "第一轮" },
+      { role: "assistant" as const, turnId: "turn-1", content: "第一轮回复" },
+    ];
+    const response = { ok: true as const, history, sessionId: sid, sessionTitle: null };
+    const pending = deferred<typeof response>();
+    ipc.sendChat = vi.fn(() => pending.promise);
+    const runtime = () => useChatStore.getState().bySession[sid];
+    const contents = () => runtime()?.history.map((turn) => turn.content);
+    useChatStore.getState().setHistory(history, sid);
+
+    input().change("第二轮");
+    const sending = actions.onSend();
+    await vi.runAllTimersAsync();
+    expect(runtime()?.sending).toBe(true);
+    expect(contents()).toEqual(["第一轮", "第一轮回复", "第二轮"]);
+    useChatStore.getState().setLiveEvents([
+      { kind: "text", id: "live-reply", text: "第二轮回复", streaming: false },
+    ], sid);
+
+    pending.resolve(response);
+    await sending;
+    expect(contents()).toEqual(["第一轮", "第一轮回复", "第二轮", "第二轮回复"]);
+    expect(runtime()?.liveEvents).toEqual([]);
+  });
+
   it("第 2 轮进行中切回会话：首轮对齐不覆盖本轮输入，返回历史带分解时实时卡不重复", async () => {
     const sid = "running-session";
     syncFocusSession(sid);
@@ -814,7 +844,7 @@ describe("spec task orchestration", () => {
     await vi.waitFor(() => expect(ipc.sendChat).toHaveBeenNthCalledWith(2, "ordinary", sid, undefined));
   });
 
-  it("runs an ordinary message explicitly submitted during a batch only after the batch releases the lock", async () => {
+  it("批量任务结束后保留待发送项和新草稿", async () => {
     const initial = latest!;
     const turn = deferred<ReturnType<typeof completed>>();
     ipc.sendChat!.mockImplementationOnce(() => turn.promise);
@@ -824,8 +854,11 @@ describe("spec task orchestration", () => {
     await actions.onSend();
     expect(ipc.sendChat).toHaveBeenCalledTimes(1);
     turn.resolve(completed());
+    useUiStore.getState().setDraft("继续编辑", sid);
     await run;
-    await vi.waitFor(() => expect(ipc.sendChat).toHaveBeenNthCalledWith(2, "ordinary", sid, undefined));
+    expect(ipc.sendChat).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().bySession[sid]?.queuedMessages).toMatchObject([{ text: "ordinary" }]);
+    expect(useUiStore.getState().drafts[sid]).toBe("继续编辑");
   });
 
   it("does not unpause ordinary messages when starting a fresh spec action", async () => {

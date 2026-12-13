@@ -38,7 +38,7 @@ test("Explore prompt: 角色与工具能力保留，命令搜索引导全部移�
   }
 });
 
-test("Explore prompt: ZCode 式速度优先框架与并行批次指令（机制层 PARALLEL_SAFE_TOOLS 并发执行同批只读调用）", () => {
+test("Explore prompt: 速度优先框架与并行批次指令（机制层 PARALLEL_SAFE_TOOLS 并发执行同批只读调用）", () => {
   const prompt = buildExploreSubagentPrompt();
   // 速度优先：fast agent 定位 + 聪明选择工具。
   assert.ok(prompt.includes("fast agent that returns output as quickly as possible"));
@@ -142,7 +142,7 @@ test("Explore prompt 把 submit_report 声明为唯一成功出口", () => {
   assert.ok(/submit anyway rather than searching further/.test(prompt));
 });
 
-test("Explore prompt 范围纪律：命名锚点之外即越界（对齐 Codex well-scoped delegation 的子代理侧兜底）", () => {
+test("Explore prompt 范围纪律：命名锚点之外即越界（子代理侧的范围限制）", () => {
   const prompt = buildExploreSubagentPrompt();
   for (const text of [
     "Scope discipline (mandatory)",

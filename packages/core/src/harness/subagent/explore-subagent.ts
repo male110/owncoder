@@ -30,17 +30,15 @@ export interface ExplorePromptEnv {
 /**
  * 构建 Explore 子智能体的系统提示词。
  *
- * 结构参考 ZCode Explore：速度优先框架（"fast agent that returns output
- * as quickly as possible"）、一批并行调用指令（机制层 PARALLEL_SAFE_TOOLS
- * 会并发执行同批只读调用）、显式只读禁令清单、"读节选而非整文件——
- * 定位代码而不是评审代码"的范围声明。
+ * 提示词包含速度优先指引、并行调用指令（机制层 PARALLEL_SAFE_TOOLS
+ * 会并发执行同批只读调用）、显式只读禁令清单，以及“读取节选以定位代码，
+ * 不对代码进行评审”的范围声明。
  *
- * Scope discipline 块是子代理侧的越界兜底（对齐 Codex 的 well-scoped
- * delegation：范围窄主要靠委派侧把任务写窄，见
+ * Scope discipline 块是子代理侧的越界兜底（范围窄主要靠委派侧把任务写窄，见
  * enhanced-tools/subagent.ts 的工具描述；子代理侧再把「命名锚点之外
  * 即越界、范围外命中是噪声、生成物/依赖树永不在范围内」写成硬规则）。
  *
- * Task intake 块是子代理侧的任务细化：对照 Codex「先规划再派发」的
+ * Task intake 块是子代理侧的任务细化：按照「先规划再派发」的
  * 规则，子代理收到上游 brief 后先快速分析任务（复述交付物、拆核心/
  * 支线、核对锚点、定第一个动作），把上游写粗的任务在自身上下文里
  * 锐化一次，锚点修正随报告回到父级。

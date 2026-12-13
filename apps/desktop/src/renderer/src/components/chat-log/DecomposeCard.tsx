@@ -4,7 +4,7 @@ import type { DecompositionSnapshot } from "../../store/chat-store";
 import { useI18n } from "../../i18n";
 
 // ── DecomposeCard: task_decompose result (intent + tasks) ───────────────────
-// 参照 ZCode-main 的 run-line：默认折叠成一条单行状态条
+// 任务卡片默认折叠成一条单行状态条
 // （图标 + 灯点轨道 + 当前任务一句话 + n/m），点击展开精简卡片
 // （意图一行 + 任务行：状态灯 + 标题/描述）。任务依赖 / 相关历史等
 // 次级信息收入任务行下的 <details>，不再平铺。

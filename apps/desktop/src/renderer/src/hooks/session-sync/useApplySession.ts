@@ -18,8 +18,8 @@ import { useSessionStore } from "../../store/session-store";
 import { useChatStore } from "../../store/chat-store";
 import { getFocusSessionId, syncFocusSession } from "../../store/focus-session";
 import { extractHistoryError } from "../../components/ErrorBanner";
-import { hasLocalQueueChanges, hydrateQueue, resumeQueue } from "../queue-controller";
-import { isSessionBusy, watchIdleSession } from "./session-snapshot";
+import { hasLocalQueueChanges, hydrateQueue } from "../queue-controller";
+import { watchIdleSession } from "./session-snapshot";
 import { setLocalePref } from "../../i18n";
 import { t, type LocalePref } from "../../../../shared/i18n/core";
 import type { ChatTurnDto } from "../../../../preload/index";
@@ -201,9 +201,7 @@ export function useApplySession(ctx: SessionSyncContext, refreshers: SyncRefresh
         if (state.activeSessionId === sid && !hasLocalQueueChanges(sid)) {
           hydrateQueue(sid, state.queuedMessages ?? []);
         }
-        if (useSessionStore.getState().llmConfigured && workspaceRef.current && !isSessionBusy(sid)) {
-          resumeQueue(sid);
-        }
+
 
         const canApplyPlan = watchIdleSession(sid, isCurrent);
         const previousPlan = useSessionStore.getState().activePlanMetaBySession[sid];

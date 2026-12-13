@@ -5,6 +5,7 @@ import type { ComposerProps } from "./composer/types";
 import { useComposerTextarea } from "./composer/useComposerTextarea";
 import { useGroupedModels } from "./composer/useGroupedModels";
 import { useAttachments } from "./composer/useAttachments";
+import { attachmentDraftKey } from "../store/attachment-drafts";
 import { useMention } from "./composer/useMention";
 import { useContextMenu } from "./composer/useContextMenu";
 import { WorkspacePicker } from "./composer/WorkspacePicker";
@@ -74,14 +75,18 @@ function ComposerImpl({
   const {
     attachments,
     uploadStatus,
-    uploadFile,
+    retryUpload,
     onFileSelected,
     attachmentImageSrc,
     previewUrl,
     setPreviewUrl,
     removeAttachment,
     clearAttachments,
-  } = useAttachments(availableModels, providers);
+  } = useAttachments(
+    availableModels,
+    providers,
+    attachmentDraftKey(workspaceRoot, pendingNewSession ? null : activeSessionId),
+  );
   const mention = useMention(draft, onDraft, textareaRef);
   const ctx = useContextMenu(draft, onDraft, textareaRef);
 
@@ -141,7 +146,7 @@ function ComposerImpl({
         attachments={attachments}
         attachmentImageSrc={attachmentImageSrc}
         onRemoveAttachment={removeAttachment}
-        onRetryUpload={uploadFile}
+        onRetryUpload={retryUpload}
         onPreviewAttachment={setPreviewUrl}
         onNewSession={onNewSession}
       />

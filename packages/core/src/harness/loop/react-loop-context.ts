@@ -121,8 +121,8 @@ export interface ReActLoopContext {
   prevIterHadToolCalls: boolean;
   gitSnapshotWarned: boolean;
   /**
-   * 本轮的 git 快照只在首个含文件修改工具的迭代前建一次（ZCode 式：
-   * 用户仓库 hidden ref，零拷贝）。此前每个迭代都建一份，ref 池会被
+   * 本轮的 git 快照只在首个含文件修改工具的迭代前建一次，使用用户仓库的
+   * 隐藏引用复用 Git 对象。此前每个迭代都建一份，ref 池会被
    * 无消费者的迭代快照挤占，把 turn 级检查点顶出 prune 上限。
    */
   gitSnapshotTaken: boolean;

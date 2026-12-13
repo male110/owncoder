@@ -323,10 +323,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
   memory.setGoal(opts.userMessage.slice(0, 200));
 
   // ── Explore 子代理续接线程表（本父轮次作用域）──────────────────────────
-  // 对齐 ZCode SendMessage：「continue a previously spawned agent with its
-  // context intact」——派发结束后保留子代理的消息转录，后续带 continueAgentId
-  // 的派发以之为 initialMessages，子代理读过的内容与结论全部保留，追问无需
-  // 重搜。线程只在本父轮次存活，不跨用户轮次持久化（v1 边界）。
+  // 派发结束后保留子代理的消息转录，后续带 continueAgentId 的派发以之为
+  // initialMessages，子代理读过的内容与结论全部保留，追问无需重搜。线程只在
+  // 本父轮次存活，不跨用户轮次持久化（v1 边界）。
   const subagentThreads = new Map<string, ChatMessage[]>();
   let subagentThreadSeq = 0;
   /** 收尾补记：submit_report 的工具结果只是确认串、报告原文不在 messages 里，
@@ -526,7 +525,7 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
       presentChanges:
         opts.mode === "agent" ? presentNodes.length > 0 && !autoKeep : undefined,
       documentWorkflow: state.documentWorkflow,
-      // 透传本轮 git 快照锚点：turn 层 persistCheckpoint 引用它（ZCode 式）。
+      // 透传本轮 git 快照锚点，供 turn 层 persistCheckpoint 引用。
       snapshotRef: state.snapshotRef ?? undefined,
       reasoningTrace,
       traceSummary,

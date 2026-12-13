@@ -54,3 +54,4 @@ pnpm-lock.yaml
 .zcode/
 /.openidea
 .vitest/
+.codex-plus/

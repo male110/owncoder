@@ -42,21 +42,23 @@ describe("待执行队列编辑（editMessage）", () => {
     enqueueMessage(SID, "第二条");
     enqueueMessage(SID, "第三条");
 
+    const original = { ...queueOf()[1] };
     expect(editMessage(SID, 1, "第二条（改）")).toBe(true);
 
     const q = queueOf();
     expect(q.map((m) => m.text)).toEqual(["第一条", "第二条（改）", "第三条"]);
     // 位置保持不变
-    expect(q[1]).toEqual({ text: "第二条（改）" });
+    expect(q[1]).toEqual({ ...original, text: "第二条（改）" });
     // 立即持久化
-    expect(persisted.get(SID)).toEqual(q);
+    expect(persisted.get(SID)).toEqual(q.map(({ text, attachments }) => ({ text, ...(attachments ? { attachments } : {}) })));
   });
 
   it("编辑不改附件", () => {
     const attachments = [{ name: "a.txt", mimeType: "text/plain", url: "file:///a.txt" }];
     enqueueMessage(SID, "带附件", attachments);
+    const original = { ...queueOf()[0] };
     expect(editMessage(SID, 0, "新文案")).toBe(true);
-    expect(queueOf()[0]).toEqual({ text: "新文案", attachments });
+    expect(queueOf()[0]).toEqual({ ...original, text: "新文案", attachments });
   });
 
   it("空文本拒绝编辑", () => {
