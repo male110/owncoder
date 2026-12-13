@@ -75,6 +75,25 @@ describe("selectGuardedReplay", () => {
     })).toEqual({ kind: "fallback", reason: "step_limit_reached" });
   });
 
+  it("本次运行已回放过的记录不再回放（防止自匹配连续重放）", () => {
+    const receipt = { tool: "read_file", arguments: predecessorArguments, result: { ok: true, output: "source" } };
+    expect(selectGuardedReplay({
+      records: [record()],
+      receipt,
+      consecutiveSteps: 0,
+      aborted: false,
+      slowModelUsage: providerUsage,
+    })).toMatchObject({ kind: "execute" });
+    expect(selectGuardedReplay({
+      records: [record()],
+      receipt,
+      consecutiveSteps: 1,
+      aborted: false,
+      slowModelUsage: providerUsage,
+      alreadyReplayedRecordIds: new Set(["read-next-range"]),
+    })).toEqual({ kind: "fallback", reason: "record_already_completed" });
+  });
+
   it("中止时不选择自动续跑", () => {
     expect(selectGuardedReplay({
       records: [record()],

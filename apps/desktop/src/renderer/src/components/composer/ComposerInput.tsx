@@ -17,7 +17,7 @@ interface ComposerInputProps {
   attachments: AttachmentItem[];
   attachmentImageSrc: (item: AttachmentItem) => string | null;
   onRemoveAttachment: (item: AttachmentItem) => void;
-  onRetryUpload: (file: File) => void;
+  onRetryUpload: (item: AttachmentItem) => void;
   onPreviewAttachment: (src: string) => void;
   onNewSession: () => void;
 }
@@ -49,7 +49,7 @@ export function ComposerInput({
           {attachments.map((item) => {
             const src = attachmentImageSrc(item);
             return (
-              <div key={`${item.file.name}-${item.file.lastModified}`} className={`attachment-thumb ${item.status} ${src ? "is-image" : ""}`}>
+              <div key={item.id} className={`attachment-thumb ${item.status} ${src ? "is-image" : ""}`}>
                 {src ? (
                   <button
                     type="button"
@@ -64,7 +64,7 @@ export function ComposerInput({
                   <span className="attachment-file-label">{item.status === "uploading" ? t("上传中") : t("文件")}</span>
                 )}
                 {item.status === "error" ? (
-                  <button type="button" className="attachment-action" title={t("重试")} onClick={() => void onRetryUpload(item.file)}>
+                  <button type="button" className="attachment-action" title={t("重试")} onClick={() => onRetryUpload(item)}>
                     ↻
                   </button>
                 ) : null}

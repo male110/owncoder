@@ -41,6 +41,9 @@ export interface LoopState {
   // 🔥 NEW: Exploration completion tracking
   explorationSkipCount: number;       // Count of exploration tools skipped
   lastIterationHadExplorationSkip: boolean; // Track if previous turn had skips
+
+  /** 本轮 loop 内因"无进展工具循环"向模型注入提醒的次数（react-termination-check）。 */
+  toolLoopNudges?: number;
 }
 
 export interface ToolCallRecord {

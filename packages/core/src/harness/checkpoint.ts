@@ -44,8 +44,8 @@ export interface TurnCheckpoint {
   /**
    * Hidden ref in the user's own repository (refs/owncoder-checkpoint/<id>)
    * anchoring the pre-turn snapshot commit. When set, `files` is materialized
-   * from that ref on load instead of being copied at persist time (ZCode 式：
-   * 零拷贝，对象由 git 自身 GC 通过 ref 删除回收）。
+   * from that ref on load instead of being copied at persist time.
+   * 删除引用后，Git 可回收不再可达的对象。
    */
   ref?: string;
 }
@@ -53,7 +53,7 @@ export interface TurnCheckpoint {
 /**
  * Metadata JSON stored under `.owncoder/checkpoints/<sid>/metadata/<id>.json`.
  * Three storage shapes, in order of introduction:
- * 1. `ref`/`commit` — ZCode 式：内容在用户仓库的 hidden ref 上，零拷贝；
+ * 1. `ref`/`commit` — 内容在用户仓库的 hidden ref 上，零拷贝；
  * 2. `files` — 非 git 工作区退化路径：内容内联进 JSON；
  * 3. `commitHash` — legacy：内容在 session 私有的 isomorphic-git 仓库里，
  *    仅保留读取兼容。
@@ -121,7 +121,7 @@ export async function snapshotFileBeforeWrite(
 /**
  * Persist a turn checkpoint.
  *
- * With `snapshot` (the ZCode 式 git snapshot taken before the turn's first
+ * With `snapshot` (the git snapshot taken before the turn's first
  * file-modifying tool): only the metadata JSON is written — file contents live
  * in the user's repository at the snapshot ref, so nothing is copied.
  *
@@ -409,7 +409,7 @@ async function loadCheckpointFromMeta(
   sessionId: string,
   meta: CheckpointMetadata,
 ): Promise<TurnCheckpoint> {
-  // ZCode 式：内容在用户仓库的 hidden ref 上
+  // 内容在用户仓库的 hidden ref 上
   if (typeof meta.ref === "string" && meta.ref) {
     const verify = await runGit(workspaceRoot, ["rev-parse", "--verify", `${meta.ref}^{commit}`]);
     if (verify.code !== 0) {
@@ -530,7 +530,7 @@ async function loadCheckpointFromMeta(
   };
 }
 
-/** Restore files from a snapshot ref back into the working tree (ZCode 式). */
+/** 从快照引用恢复工作树中的文件。 */
 async function restoreFromGitRef(
   workspaceRoot: string,
   ref: string,
@@ -646,15 +646,14 @@ export type GitSnapshotResult =
   | { ok: false; reason: "not-a-repo" | "failed"; error?: string };
 
 /**
- * Snapshot the working tree into a hidden ref of the user's own repository
- * (ZCode 式：零拷贝复用 git 对象存储)。
+ * 用用户仓库的隐藏引用保存工作树快照，直接复用 Git 对象存储。
  *
  * NON-DESTRUCTIVE BY CONSTRUCTION: the working tree and the real index are
  * never touched. We build the snapshot in a throwaway index file
  * (`GIT_INDEX_FILE`), write a tree from it, and record that tree as a commit
  * under `refs/owncoder-checkpoint/<id>`.
  *
- * 预热策略（对齐 ZCode）：优先复制用户真实 index（stat cache 命中时未改动
+ * 预热策略：优先复制用户真实 index（stat cache 命中时未改动
  * 文件直接跳过读取与写对象，Windows + Defender 下大仓库 add 从数秒降到亚秒），
  * 失败再回落 read-tree HEAD，最差才是空 index。
  *

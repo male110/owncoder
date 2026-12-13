@@ -3,6 +3,7 @@ import type { PipelineNode } from "@owncoder/settings";
 import { extractMentionPaths, formatMentionsBlock, loadMentionedFiles } from "../../mentions.ts";
 import { contextBudgets, computeContextBudget, type ContextBudget, type FixedSegments } from "../budget.ts";
 import { estimateTokens, PerformanceTimer } from "../observability.ts";
+import { limitProjectInformation } from "./project-information.ts";
 import { IS_WINDOWS, OS_RELEASE, PLATFORM } from "../tools/shared.ts";
 import type { MemoryManager } from "../memory.ts";
 import { documentIntentContext } from "./document-workflow.ts";
@@ -493,10 +494,11 @@ export async function buildInitialContext(args: BuildContextArgs): Promise<Build
   const snapshot = opts.projectInformationSnapshot;
   let projectInformationShown = false;
   if (snapshot?.status === "available" && snapshot.text) {
+    const projectInformation = limitProjectInformation(snapshot.text);
     const nonMessageTokens = fixedSegments.userInput;
     const actualMessageTokens = messages.reduce((total, message) => total + estimateTokens(message.content ?? ""), 0);
-    if (actualMessageTokens + nonMessageTokens + estimateTokens(snapshot.text) <= tokenBudget.inputBudget) {
-      pushSystem(snapshot.text);
+    if (actualMessageTokens + nonMessageTokens + estimateTokens(projectInformation) <= tokenBudget.inputBudget) {
+      pushSystem(projectInformation);
       projectInformationShown = true;
     }
   }

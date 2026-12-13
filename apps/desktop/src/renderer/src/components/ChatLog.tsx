@@ -187,7 +187,8 @@ export function ChatLog({
   useEffect(() => {
     const prev = prevItemsRef.current;
     const firstKey = items[0]?.key;
-    const delta = items.length - prev.length;
+    // 只计入旧首项前面的条目，避免把同时追加到尾部的消息算成前插。
+    const delta = prev.firstKey ? items.findIndex((item) => item.key === prev.firstKey) : 0;
     prevItemsRef.current = { length: items.length, firstKey };
     if (prev.length === 0 && items.length > 0) {
       // A live footer may have settled before the asynchronous history arrived.
@@ -217,6 +218,11 @@ export function ChatLog({
     if (isActivationEdge(wasActive, active)) {
       initialBottomAppliedRef.current = false;
       lastRenderedIndexRef.current = null;
+      // 跨 effect 运行留存的钉底状态只有这几个 ref；userTookOver / startedAt /
+      // pinSuspended 是钉底 effect 的局部变量，deps 含 active，边沿后整段
+      // 重建即等价于重置截止时间并解除挂起。atBottomRef 若保留为 false，
+      // 流式跟随 effect 会在切回后直接返回，表现为不再贴底。
+      atBottomRef.current = true;
     }
   }, [active]);
 
@@ -385,20 +391,40 @@ export function ChatLog({
   // 本轮的分解结果卡片必须渲染在本轮回复之前：
   // LiveEventStream 会跳过 decompose 事件，由这里负责出块。
   // 历史区已渲染该轮分解（turn.taskDecomposition）时不再重复出卡。
-  const historyHasDecomposition = useMemo(
-    () => turns.some((turn) => turn.taskDecomposition),
-    [turns],
-  );
+  // 历史区已渲染【当前轮】分解时才不再重复出卡。不能看任意一轮：会话中途
+  // 刷新历史后，早先轮次的分解会让执行中的实时卡被整体隐藏，直到本轮结束
+  // 历史重新投影才重新出现。当前轮 = 最后一条用户消息起的范围（投影可能把
+  // 分解挂在该用户行上）。
+  const historyHasDecomposition = useMemo(() => {
+    let lastUser = -1;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]!.role === "user") {
+        lastUser = i;
+        break;
+      }
+    }
+    return turns.slice(Math.max(0, lastUser)).some((turn) => turn.taskDecomposition);
+  }, [turns]);
   const decompositionCards = useMemo(
     () => historyHasDecomposition
       ? []
       : liveEvents.filter((e): e is Extract<LiveEvent, { kind: "decompose" }> => e.kind === "decompose"),
     [liveEvents, historyHasDecomposition],
   );
-  const nonDecomposeLiveEvents = useMemo(
-    () => liveEvents.filter((e) => e.kind !== "decompose"),
-    [liveEvents],
-  );
+  const nonDecomposeLiveEvents = useMemo(() => {
+    // A completion event bridges the gap until this round's reply is visible
+    // in history. Older replies must not hide the current live completion.
+    let hasFinalReply = false;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const block = blocks[i];
+      if (block?.kind === "user") break;
+      if (block?.kind === "assistant") {
+        hasFinalReply = true;
+        break;
+      }
+    }
+    return liveEvents.filter((event) => event.kind !== "decompose" && !(hasFinalReply && event.kind === "structured"));
+  }, [liveEvents, blocks]);
 
   return (
     <div className="chat-log wide">

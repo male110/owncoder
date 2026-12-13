@@ -1,6 +1,5 @@
 /**
- * Explore 子代理续接机制测试（对齐 ZCode SendMessage：
- * 「continue a previously spawned agent with its context intact」）。
+ * Explore 子代理续接机制测试：续接时保留已有上下文。
  *
  * 锁住的语义：
  * - runExploreSubagent 带 initialMessages：跳过系统提示/导航块构建，

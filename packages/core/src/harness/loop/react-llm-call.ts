@@ -28,9 +28,11 @@ export interface FitRequestBodyResult {
   truncatedToolOutputs: number;
   /** 被移除的附件数。 */
   droppedAttachments: number;
+  originalBytes: number;
+  finalBytes: number;
 }
 
-function requestBodyBytes(messages: ChatMessage[], tools?: ToolDef[]): number {
+export function requestBodyBytes(messages: ChatMessage[], tools?: ToolDef[]): number {
   return new TextEncoder().encode(JSON.stringify({ messages, tools })).length;
 }
 
@@ -54,8 +56,9 @@ export function fitMessagesToRequestBody(
   tools?: ToolDef[],
   maxBytes = REQUEST_BODY_SOFT_LIMIT_BYTES,
 ): FitRequestBodyResult {
-  const result: FitRequestBodyResult = { messages, truncatedToolOutputs: 0, droppedAttachments: 0 };
-  let bytes = requestBodyBytes(messages, tools);
+  const originalBytes = requestBodyBytes(messages, tools);
+  const result: FitRequestBodyResult = { messages, truncatedToolOutputs: 0, droppedAttachments: 0, originalBytes, finalBytes: originalBytes };
+  let bytes = originalBytes;
   if (bytes <= maxBytes) return result;
 
   let next = messages;
@@ -97,6 +100,7 @@ export function fitMessagesToRequestBody(
   }
 
   result.messages = next;
+  result.finalBytes = bytes;
   return result;
 }
 
@@ -178,12 +182,33 @@ export async function callModelForIteration(
   // 发送前按真实字节兜底：语义压缩只看估算 token，拦不住工具输出 / base64 附件撑大请求体。
   const fitted = fitMessagesToRequestBody([...baseMessages, iterationHintMsg], ctx.toolsFinal);
   const messagesForCall = fitted.messages;
+  const finalRequestBytes = requestBodyBytes(messagesForCall, ctx.toolsFinal);
   if (fitted.truncatedToolOutputs || fitted.droppedAttachments) {
     writeEventLog({
       category: "react_loop",
       message: "请求体超过软上限，已裁剪本次调用的工具输出/附件",
-      details: { stageId: ctx.stageId, iteration: i, truncatedToolOutputs: fitted.truncatedToolOutputs, droppedAttachments: fitted.droppedAttachments },
+      details: { stageId: ctx.stageId, iteration: i, originalBytes: fitted.originalBytes, finalBytes: finalRequestBytes, thresholdBytes: REQUEST_BODY_SOFT_LIMIT_BYTES, truncatedToolOutputs: fitted.truncatedToolOutputs, droppedAttachments: fitted.droppedAttachments },
     });
+  }
+
+  if (finalRequestBytes > REQUEST_BODY_SOFT_LIMIT_BYTES) {
+    const msg = `ReAct 请求体为 ${finalRequestBytes} 字节，超过本地安全阈值 ${REQUEST_BODY_SOFT_LIMIT_BYTES} 字节；请求未发送。请缩小工作范围，或减少工具定义/附件数据后重试。`;
+    writeEventLog({
+      category: "react_loop",
+      message: "请求体超过本地安全阈值，已阻止发送",
+      details: { stageId: ctx.stageId, iteration: i, originalBytes: fitted.originalBytes, finalBytes: finalRequestBytes, thresholdBytes: REQUEST_BODY_SOFT_LIMIT_BYTES, truncatedToolOutputs: fitted.truncatedToolOutputs, droppedAttachments: fitted.droppedAttachments },
+    });
+    ctx.opts.onEvent?.({ type: "error", message: msg });
+    return {
+      kind: "exit",
+      result: finalizeTerminal(ctx, {
+        lastAssistant: ctx.lastAssistant,
+        aborted: false,
+        blocked: true,
+        blockedReason: msg,
+        correctionCount: ctx.correctionCount,
+      }, "failed"),
+    };
   }
 
   if (ctx.opts.budget) {

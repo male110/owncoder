@@ -29,6 +29,18 @@ function LiveEventStreamImpl({ events }: { events: LiveEvent[] }) {
         if (ev.kind === "tool") {
           return <LiveToolCard key={`tool-${ev.tool.id}`} tool={ev.tool} />;
         }
+        if (ev.kind === "structured") {
+          const text = ev.parts
+            .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
+            .map((part) => part.text)
+            .join("");
+          if (!text) return null;
+          return (
+            <div key={ev.id} className="msg assistant">
+              <Markdown content={assistantDisplayContent(text)} />
+            </div>
+          );
+        }
         // decompose events are rendered by ChatLog inside the current-turn
         // assistant container, before the live event stream; skip here.
         if (ev.kind === "decompose") return null;

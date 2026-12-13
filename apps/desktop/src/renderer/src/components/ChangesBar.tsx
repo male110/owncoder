@@ -1,10 +1,11 @@
-import { useState, useMemo } from "react";
+import { useEffect, useState, useMemo } from "react";
 import type { ChangeFileDto } from "../../../preload/index";
 import type { MsgId } from "../../../shared/i18n/core";
 import { useI18n } from "../i18n";
 
 interface Props {
   changes: ChangeFileDto[];
+  sending?: boolean;
   busy?: boolean;
   keepAllBusy?: boolean;
   onKeepAll: () => void;
@@ -72,6 +73,7 @@ function calculateDiffStats(before: string, after: string): { additions: number;
 /** Inline collapsible review bar shown above the composer. */
 export function ChangesBar({
   changes,
+  sending,
   busy,
   keepAllBusy,
   onKeepAll,
@@ -82,6 +84,9 @@ export function ChangesBar({
   onOpenFile,
 }: Props) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (sending) setOpen(false);
+  }, [sending]);
   const { t } = useI18n();
 
   // 计算每个文件的统计信息（使用 useMemo 避免重复计算）

@@ -324,9 +324,33 @@ describe("applyChatEvent streaming / turn_complete", () => {
 
     const next = useChatStore.getState();
     expect(next.sending).toBe(true);
-    expect(next.liveEvents).toHaveLength(1);
+    expect(next.liveEvents).toHaveLength(2);
     expect(next.liveEvents[0]).toMatchObject({ kind: "decompose" });
-    expect(next.liveEvents.some((event) => event.kind === "text" || event.kind === "thinking" || event.kind === "structured")).toBe(false);
+    expect(next.liveEvents[1]).toMatchObject({ kind: "structured" });
+  });
+
+  it("轮次收口后迟到的 thinking_delta 不重建 streaming 思考块", () => {
+    useChatStore.getState().ensureSession("s1");
+    useChatStore.getState().setSending(true, "s1");
+    apply({ type: "thinking_delta", sessionId: "s1", text: "想" });
+    expect(useChatStore.getState().bySession["s1"]?.liveEvents.some((e) => e.kind === "thinking" && e.streaming)).toBe(true);
+
+    // 收尾：turn_complete seal 掉 thinking，随后 finishChatRun 把 sending 翻 false。
+    apply({ type: "turn_complete", sessionId: "s1", parts: [{ type: "text", text: "done" }], metadata: {} });
+    useChatStore.getState().setSending(false, "s1");
+    // 已提交历史由 sendChat IPC 结果写入（applyChatResult），此处 seed 一条模拟收尾完成。
+    useChatStore.getState().setHistory([{ role: "assistant", content: "done", turnId: "t1" }], "s1");
+    const sealed = useChatStore.getState().bySession["s1"]!;
+    expect(sealed.sending).toBe(false);
+    expect(sealed.history.length).toBeGreaterThan(0);
+    expect(sealed.liveEvents.some((e) => e.kind === "thinking")).toBe(false);
+
+    // 迟到的思考 / 正文 delta：不得重新创建 streaming 块（否则「思考中…」残留）。
+    apply({ type: "thinking_delta", sessionId: "s1", text: "迟到的思考" });
+    apply({ type: "assistant_delta", sessionId: "s1", text: "迟到的正文" });
+    const rt = useChatStore.getState().bySession["s1"]!;
+    expect(rt.liveEvents.some((e) => e.kind === "thinking" && e.streaming)).toBe(false);
+    expect(rt.liveEvents.some((e) => e.kind === "text" && e.streaming)).toBe(false);
   });
 });
 

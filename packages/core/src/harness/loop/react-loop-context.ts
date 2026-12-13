@@ -27,6 +27,7 @@ import type {
 import type { LoopState, TerminationConfig } from "./termination.ts";
 import type { TaskReport } from "./task-reports.ts";
 import type { SpecTaskSubmission, SpecTaskReport } from "./single-spec-task.ts";
+import type { ExtractStore } from "./extract-store.ts";
 
 /** runReActLoop 的内部返回形状（与公开签名一致）。 */
 export type ReActReturn = {
@@ -120,8 +121,8 @@ export interface ReActLoopContext {
   prevIterHadToolCalls: boolean;
   gitSnapshotWarned: boolean;
   /**
-   * 本轮的 git 快照只在首个含文件修改工具的迭代前建一次（ZCode 式：
-   * 用户仓库 hidden ref，零拷贝）。此前每个迭代都建一份，ref 池会被
+   * 本轮的 git 快照只在首个含文件修改工具的迭代前建一次，使用用户仓库的
+   * 隐藏引用复用 Git 对象。此前每个迭代都建一份，ref 池会被
    * 无消费者的迭代快照挤占，把 turn 级检查点顶出 prune 上限。
    */
   gitSnapshotTaken: boolean;
@@ -146,4 +147,6 @@ export interface ReActLoopContext {
   submittedToolName: string | null;
   /** submit_report 提交的完整交付文本。 */
   submittedText: string;
+  /** 大 read_file 结果的摘录压缩存储（save_extract）；下一轮迭代开始时应用。 */
+  extractStore: ExtractStore;
 }

@@ -1418,7 +1418,7 @@ button.ghost.accent {
   font-size: 13px;
 }
 
-/* Model picker dropdown 鈥?ChatGPT / Claude style */
+/* 模型选择下拉菜单 */
 .model-picker {
   position: relative;
   z-index: 5;
@@ -2413,12 +2413,11 @@ button.ghost.accent {
 /* 计划卡片的部分内容预览（等宽、限高、底部渐隐）；完整内容由点击标题打开的标签页查看。 */
 
 
-/* 批准按钮悬浮在遮罩正文 bottom 居中（对齐 ZCode switch-mode 卡片动作层）。 */
+/* 批准按钮悬浮在遮罩正文底部并水平居中。 */
 
-/* 限高 + mask 渐隐必须落在同一节点，分层会导致渐隐按完整内容高度计算而失效
-   （借鉴 ZCode switch-mode.tsx 卡片预览）。 */
+/* 限高 + mask 渐隐必须落在同一节点，分层会导致渐隐按完整内容高度计算而失效。 */
 
-/* 批准操作：计划卡片正文上方（未加载时）或悬浮在遮罩正文之上（对齐 ZCode 计划卡片）。 */
+/* 批准操作：计划卡片正文上方（未加载时）或悬浮在遮罩正文之上。 */
 
 
 
@@ -3186,7 +3185,7 @@ button.ghost.accent {
   font-size: 10px;
 }
 
-/* 灯点轨道：6px 灯 + 1px 轨段，参照 ZCode-main WorkflowRunRail 的尺寸语言 */
+/* 灯点轨道：6px 灯 + 1px 轨段 */
 .decompose-rail {
   display: inline-flex;
   align-items: center;

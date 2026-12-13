@@ -86,6 +86,7 @@ export type GuardedReplayFallbackReason =
   | "dangerous_command"
   | "tool_not_allowlisted"
   | "step_limit_reached"
+  | "record_already_completed"
   | "guard_not_matched"
   | "replay_cost_missing"
   | "usage_not_provider"
@@ -260,15 +261,21 @@ export function isDangerousCommand(tool: string, arguments_: Record<string, unkn
  * dangerous commands, allowlist, step budget, guard evidence and a usable
  * declared replay cost. Mirrors the non-exemptible parts of upstream
  * `deterministicAdmission` (controller.mjs:L251-L261).
+ *
+ * OwnCoder 本地补充：一条记录在一次运行内只回放一次。已完成的记录若仍能匹配
+ * 自己刚产出的回执（前驱工具/参数与 next 相同），就会不经模型决策连续重放，
+ * 触发 loop 层「同工具+参数+结果重复」的循环终止。
  */
 function hardAdmissionFailure(record: GuardedReplayRecord, input: {
   receipt: GuardedReplayReceipt;
   consecutiveSteps: number;
   completedRecordIds: ReadonlySet<string>;
+  alreadyReplayedRecordIds?: ReadonlySet<string>;
 }): GuardedReplayFallbackReason | null {
   if (record.dependencyIds?.some((id) => !input.completedRecordIds.has(id))) return "dependency_missing";
   if (isDangerousCommand(record.nextTool, record.nextArguments)) return "dangerous_command";
   if (!isGuardedReplayToolAllowlisted(record.nextTool, record.nextArguments)) return "tool_not_allowlisted";
+  if (input.alreadyReplayedRecordIds?.has(record.id)) return "record_already_completed";
   if (
     !Number.isFinite(record.maxConsecutiveSteps) ||
     record.maxConsecutiveSteps <= 0 ||
@@ -303,6 +310,8 @@ export interface GuardedReplaySelectionInput {
   consecutiveSteps: number;
   aborted: boolean;
   completedRecordIds?: ReadonlySet<string>;
+  /** 本次运行内已经回放过的记录 id；一条记录只回放一次，防止自匹配重放。 */
+  alreadyReplayedRecordIds?: ReadonlySet<string>;
   slowModelUsage?: NormalizedUsage;
   /**
    * CHISEL_PLAN DAG candidates at the current position (controller.mjs:L489-L499).
@@ -328,6 +337,7 @@ function computeAdmission(records: readonly GuardedReplayRecord[], input: {
   receipt: GuardedReplayReceipt;
   consecutiveSteps: number;
   completedRecordIds: ReadonlySet<string>;
+  alreadyReplayedRecordIds?: ReadonlySet<string>;
   slowModelUsage?: NormalizedUsage;
 }) {
   const hard = records.map((record) => ({ record, failure: hardAdmissionFailure(record, input) }));
@@ -349,6 +359,7 @@ export function selectGuardedReplay(input: GuardedReplaySelectionInput): Guarded
     receipt,
     consecutiveSteps: input.consecutiveSteps,
     completedRecordIds,
+    alreadyReplayedRecordIds: input.alreadyReplayedRecordIds,
     slowModelUsage: input.slowModelUsage,
   });
   // Deterministic convergence: exactly one survivor of the hard filters commits
@@ -390,6 +401,7 @@ export async function selectGuardedReplayWithSelector(input: GuardedReplaySelect
     receipt,
     consecutiveSteps: input.consecutiveSteps,
     completedRecordIds: input.completedRecordIds ?? new Set<string>(),
+    alreadyReplayedRecordIds: input.alreadyReplayedRecordIds,
     slowModelUsage: input.slowModelUsage,
   });
   const timeoutMs = Number.isFinite(input.selectorTimeoutMs) && input.selectorTimeoutMs! > 0

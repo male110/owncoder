@@ -13,7 +13,7 @@ import { useCallback } from "react";
 import { useChatStore } from "../../store/chat-store";
 import { useSessionStore } from "../../store/session-store";
 import { getFocusSessionId, syncFocusSession } from "../../store/focus-session";
-import { dropQueue, hasLocalQueueChanges, hydrateQueue, resumeQueue } from "../queue-controller";
+import { dropQueue, hasLocalQueueChanges, hydrateQueue } from "../queue-controller";
 import { isSessionBusy, watchIdleSession } from "./session-snapshot";
 import { sessionStateMachine } from "../../store/session-state-machine";
 import type { SessionSyncContext } from "./types";
@@ -119,9 +119,7 @@ export function useSessionSwitch(
           if (useSessionStore.getState().sessionTitle === titleAtStart) {
             session.setSessionTitle(backendData.state.sessionTitle);
           }
-          if (useSessionStore.getState().llmConfigured && workspaceRef.current && !isSessionBusy(id)) {
-            resumeQueue(id);
-          }
+
 
           // Bound renderer heap: drop idle session runtimes with no in-flight work.
           const store = useChatStore.getState();

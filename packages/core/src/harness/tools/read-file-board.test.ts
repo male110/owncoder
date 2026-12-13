@@ -1,7 +1,7 @@
 /**
  * toolRead × EvidenceStore 集成测试（真实临时工作区）。
  *
- * 锁住的语义（对齐 ZCode read.ts 的 file_unchanged 护栏）：
+ * 锁住的语义（file_unchanged 护栏）：
  * - 首次读走磁盘；同范围二次读命中缓存 → 只回一行 wasted-call 提示，
  *   不再把正文第二次灌进上下文（readSet 照常登记，先读后写不受影响）
  * - 文件追加后 size 变化 → 新鲜度事实不等 → 缓存失效走磁盘

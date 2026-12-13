@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chatCompletionStream } from "@owncoder/llm";
 import { createRuntimeLogger } from "../../runtime-logger.ts";
-import { callModelForIteration } from "./react-llm-call.ts";
+import { callModelForIteration, REQUEST_BODY_SOFT_LIMIT_BYTES } from "./react-llm-call.ts";
 import { createLoopState, createTerminationConfig } from "./termination.ts";
 import { finalizeTerminal } from "./react-finalize.ts";
 import type { ReActLoopContext } from "./react-loop-context.ts";
@@ -145,6 +145,31 @@ describe("callModelForIteration 的 llm_retry 透传", () => {
     expect(responses).toHaveLength(2);
     expect(responses.every((details) => details.status === "failed")).toBe(true);
     expect(new Set(responses.map((details) => details.requestId)).size).toBe(2);
+  });
+
+  it("超限工具结果先裁剪，并按最终 payload 重新测量后发送", async () => {
+    const onEvent = vi.fn();
+    const ctx = makeCtx(onEvent, 0);
+    (ctx as unknown as { toolsFinal: unknown[] }).toolsFinal = [];
+    ctx.messages = [{ role: "tool", content: "x".repeat(REQUEST_BODY_SOFT_LIMIT_BYTES + 1000) } as never];
+    vi.mocked(chatCompletionStream).mockResolvedValue(okResponse);
+
+    expect((await callModelForIteration(ctx, 0)).kind).toBe("ok");
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+    const sentMessages = vi.mocked(chatCompletionStream).mock.calls[0]![1];
+    expect(JSON.stringify(sentMessages)).not.toContain("x".repeat(REQUEST_BODY_SOFT_LIMIT_BYTES + 1000));
+    expect(onEvent.mock.calls.map(([event]) => event).some((event) => event.type === "error")).toBe(false);
+  });
+
+  it("工具定义本身超限时在本地阻止调用", async () => {
+    const onEvent = vi.fn();
+    const ctx = makeCtx(onEvent, 0);
+    (ctx as unknown as { toolsFinal: unknown[] }).toolsFinal = [{ type: "function", function: { name: "x", description: "d".repeat(REQUEST_BODY_SOFT_LIMIT_BYTES + 100) } }];
+    vi.mocked(chatCompletionStream).mockResolvedValue(okResponse);
+
+    expect((await callModelForIteration(ctx, 0)).kind).toBe("exit");
+    expect(chatCompletionStream).not.toHaveBeenCalled();
+    expect(onEvent.mock.calls.map(([event]) => event).some((event) => event.type === "error" && event.message.includes("超过本地安全阈值"))).toBe(true);
   });
 
   it("用户取消不上报重试，直接以 interrupted 终态退出", async () => {

@@ -294,21 +294,22 @@ export function App() {
   if (!visitedRef.current) visitedRef.current = new Set();
   if (activeSessionId && !pendingNewSession) visitedRef.current.add(activeSessionId);
 
-  // Clean up visitedRef when sessions are deleted or workspace changes
+  // Clean up visitedRef when sessions are deleted. `sessions` 只含当前项目，
+  // 跨项目切换时必须以所有项目的会话为基准，否则原项目运行中的会话面板会被
+  // 卸载，切回时重挂 ChatLog 导致已输出内容显示为空白。
   useEffect(() => {
     const visited = visitedRef.current ?? (visitedRef.current = new Set());
-    const sessionIds = new Set(sessions.map(s => s.id));
-    // Remove any visited session IDs that no longer exist
+    const sessionIds = new Set(Object.values(sessionsByProject).flat().map((s) => s.id));
     for (const id of visited) {
       if (!sessionIds.has(id)) {
         visited.delete(id);
       }
     }
-    // If no sessions exist and no active session, clear visitedRef entirely
-    if (sessions.length === 0 && !activeSessionId) {
+    const anySessions = Object.values(sessionsByProject).some((list) => list.length > 0);
+    if (!anySessions && !activeSessionId) {
       visited.clear();
     }
-  }, [sessions, activeSessionId]);
+  }, [sessionsByProject, activeSessionId]);
   
   // 常驻挂载所有「已访问且仍存在」的会话面板，非焦点面板用 display:none 隐藏
   // （见 SessionChatPanel 的 isActive 样式）。不能只挂载焦点面板：否则切换会话
@@ -317,13 +318,34 @@ export function App() {
   // 但重建的虚拟列表在量高完成前渲染为空，表现为「原来输出的内容不见了」。
   // visitedRef 已在会话删除/工作区切换时清理，pruneIdleSessions 也会回收空闲
   // runtime，因此常驻面板数量是有界的。
+  // 运行中的会话 id 列表（拼成稳定字符串，只在集合变化时触发重算）。
+  const busySessionKey = useChatStore((s) =>
+    Object.entries(s.bySession)
+      .filter(([, rt]) =>
+        rt.sending ||
+        rt.status === "running" ||
+        rt.status === "needs_confirmation" ||
+        (rt.queuedMessages?.length ?? 0) > 0 ||
+        (rt.dangerousConfirmations?.length ?? 0) > 0 ||
+        (rt.askRequests?.length ?? 0) > 0,
+      )
+      .map(([id]) => id)
+      .sort()
+      .join(","),
+  );
   const panelSessions = useMemo(() => {
-    const existing = new Set(sessions.map((s) => s.id));
+    // 其他项目运行中的会话同样保持挂载，切回时无需重挂。
+    const existing = new Set(Object.values(sessionsByProject).flat().map((s) => s.id));
     const ids = Array.from(visitedRef.current).filter((id) => existing.has(id));
+    // sessionsByProject 回填前，运行中的会话可能还不在 existing 里：必须保留，
+    // 否则面板被卸载重挂，Virtuoso 需重新量高而出现黑屏。
+    for (const id of busySessionKey ? busySessionKey.split(",") : []) {
+      if (!ids.includes(id)) ids.push(id);
+    }
     // 焦点会话即使尚未进入 visited（边界情况）也要保证挂载。
     if (activeSessionId && !ids.includes(activeSessionId)) ids.push(activeSessionId);
     return ids;
-  }, [sessions, activeSessionId]);
+  }, [sessionsByProject, activeSessionId, busySessionKey]);
 
   // When a new session is pending, show a blank canvas instead of the old
   // session's chat history / changes / plans.  The actual backend session is
@@ -374,13 +396,15 @@ export function App() {
   const handleAddProject = useCallback(() => { void onAddProject(); }, [onAddProject]);
 
   // ── Chat panel ────────────────────────────────────────────────────────────────
+  // 空白页只隐藏忙碌面板，避免切回时重建仍在输出的聊天列表。
+  const mountedPanelSessions = showBlank ? busySessionKey.split(",").filter(Boolean) : panelSessions;
   const chatPanel = (
     <>
-      {!showBlank && panelSessions.map((sid) => (
+      {mountedPanelSessions.map((sid) => (
         <SessionChatPanel
           key={sid}
           sessionId={sid}
-          isActive={sid === activeSessionId}
+          isActive={!showBlank && sid === activeSessionId}
           llmConfigured={llmConfigured}
           onRegenerate={() => void onRegenerate()}
           onOpenFile={openEditorFile}
@@ -394,6 +418,7 @@ export function App() {
         <>
           <ChangesBar
             changes={changes}
+            sending={sending}
             busy={busy || sending}
             keepAllBusy={keepAllBusy}
             onKeepAll={() => void onKeepAll()}

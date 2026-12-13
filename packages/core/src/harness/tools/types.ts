@@ -187,6 +187,8 @@ export interface ToolContext {
   subagentOrigin?: boolean;
   /** Dynamic task-list updates for the active sequential ReAct turn. */
   updateTasks?: (ops: import("../../plans.ts").TaskListOps) => Promise<import("../../plans.ts").TaskListApplyOutcome>;
+  /** 大 read_file 结果的摘录压缩存储；由 ReAct 循环注入，供 save_extract 登记。 */
+  extractStore?: import("../loop/extract-store.ts").ExtractStore;
 }
 
 export interface ReadFileResultMetadata {

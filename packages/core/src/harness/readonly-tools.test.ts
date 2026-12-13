@@ -54,7 +54,8 @@ describe("READONLY_TOOLS 由工具定义派生", () => {
       expect(READONLY_TOOLS.has(name)).toBe(true);
     }
     expect(READONLY_TOOLS.has("read_child_project_information")).toBe(true);
-    expect(READONLY_TOOLS.size).toBe(22);
+    expect(READONLY_TOOLS.has("save_extract")).toBe(true);
+    expect(READONLY_TOOLS.size).toBe(23);
   });
 });
 
@@ -100,13 +101,25 @@ describe("工具列表顺序：受控搜索优先于 run_script", () => {
     expect(names("agent")[4]).toBe("run_script");
   });
 
+  it("save_extract 紧跟 read_file 注册，且两种模式都可用", () => {
+    for (const mode of ["agent", "spec"] as const) {
+      const list = names(mode);
+      const readIndex = list.indexOf("read_file");
+      expect(readIndex).toBeGreaterThan(-1);
+      expect(list[readIndex + 1]).toBe("save_extract");
+    }
+  });
+
   it("agent 模式在搜索和脚本后提供 read_file / bash / apply_patch", () => {
-    expect(names("agent").slice(5, 8)).toEqual(["read_file", "bash", "apply_patch"]);
+    const agentNames = names("agent");
+    expect(agentNames.slice(5, 6)).toEqual(["read_file"]);
+    expect(agentNames.slice(7, 9)).toEqual(["bash", "apply_patch"]);
   });
 
   it("spec 模式写工具降级为 plan_* 变体，仍在编辑位置", () => {
     const specNames = names("spec", { allowSpecFiles: true, planBashReadonly: true });
-    expect(specNames.slice(5, 8)).toEqual(["read_file", "bash", "apply_patch"]);
+    expect(specNames.slice(5, 7)).toEqual(["read_file", "save_extract"]);
+    expect(specNames.slice(7, 9)).toEqual(["bash", "apply_patch"]);
     // plan_* 变体与 agent 原生版同名，覆盖同一槽位
     expect(specNames.filter((n) => n === "write_file").length).toBe(1);
     expect(specNames.filter((n) => n === "append_file").length).toBe(1);
@@ -115,7 +128,7 @@ describe("工具列表顺序：受控搜索优先于 run_script", () => {
   it("关闭开关时对应工具从列表消失，其余顺序不变", () => {
     const closed = names("agent", { allowBash: false, enableLsp: false, enableWebSearch: false });
     expect(closed.slice(0, 5)).toEqual(["glob", "grep", "search_semantic", "search_symbols", "run_script"]);
-    expect(closed.slice(5, 7)).toEqual(["read_file", "apply_patch"]);
+    expect(closed.slice(5, 8)).toEqual(["read_file", "save_extract", "apply_patch"]);
     expect(closed).not.toContain("bash");
     expect(closed).not.toContain("lsp_diagnostics");
     expect(closed).not.toContain("web_search");

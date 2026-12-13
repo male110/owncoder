@@ -141,6 +141,12 @@ export const SystemWorkflowConfigSchema = z.object({
       }
     }),
     mapTokens: z.number().int().min(0).default(2000),
+    /** ReAct 循环内自动上下文压缩阈值（估算 token）。消息历史总量达到该值时，
+     *  用一次 LLM 调用把旧消息压成摘要、保留最近消息。0 = 按
+     *  contextWindow × inputRatio × 0.75 自动推导。 */
+    autoCompactTokenLimit: z.number().int().min(0).default(0),
+    /** 压缩时至少原样保留的最近消息条数（工具调用与结果成对保留）。 */
+    compactKeepRecentMessages: z.number().int().min(0).default(6),
   }),
   /** 思考强度控制 */
   thinking: z.object({
@@ -431,6 +437,8 @@ export const BUILTIN_WORKFLOW: SystemWorkflowConfig = SystemWorkflowConfigSchema
       techStackRatio: 0.05,
     },
     mapTokens: 2000,
+    autoCompactTokenLimit: 0,
+    compactKeepRecentMessages: 6,
   },
   thinking: { defaultEffort: "high" },
   index: { extraIgnore: [] },

@@ -6,6 +6,8 @@ import { useSessionStore } from "../store/session-store";
 import { editMessage, removeMessage } from "../hooks/queue-controller";
 import type { TabId } from "../SettingsPanel";
 import { ChatLog } from "./ChatLog";
+import { shouldInitHistoryPage } from "./chat-log-model";
+import { isSessionBusy } from "../hooks/session-sync/session-snapshot";
 import { ErrorBanner } from "./ErrorBanner";
 import { useI18n } from "../i18n";
 
@@ -79,6 +81,7 @@ export function SessionChatPanel({
     historyHasMore,
     historyLoading,
     sending,
+    status,
     queuedMessages,
     liveEvents,
     liveStatus,
@@ -131,11 +134,18 @@ export function SessionChatPanel({
 
   // 分页从未初始化时（history 来自 sendChat 结果而非分页接口），拉一次首页
   // 把 history 与游标一起对齐，"加载更早消息"才会出现在正确的位置。
+  // 进行中的轮次（乐观用户行 + 流式输出）尚未落盘，SQLite 首页不含它；
+  // 此时若用首页覆盖 history，切回会话就会丢失本轮输入，因此等轮次结束再对齐。
   useEffect(() => {
-    if (!isActive || historyLoading) return;
-    if (history.length === 0) return;
-    if (historyBeforeSeq != null || historyHasMore) return;
-    if (pageInitSessionRef.current === sessionId) return;
+    if (!shouldInitHistoryPage(
+      { isActive, historyLength: history.length, historyBeforeSeq, historyHasMore, historyLoading, sending },
+      pageInitSessionRef.current,
+      sessionId,
+    )) return;
+    // 运行中（sending / stopping / needs_confirmation / 队列执行中）的会话跳过：
+    // 首页只含已落盘的轮，用它覆盖会把进行中的输入与流式输出抹掉。
+    // 此处不记录已初始化，轮次状态变化（sending / status）后本 effect 会重新评估。
+    if (isSessionBusy(sessionId)) return;
     pageInitSessionRef.current = sessionId;
     let cancelled = false;
     void (async () => {
@@ -147,6 +157,9 @@ export function SessionChatPanel({
         }
         const current = useChatStore.getState().bySession[sessionId];
         if (current?.historyBeforeSeq != null || current?.historyHasMore) return;
+        // 请求期间轮次又开始/结束变化时，首页可能已落后于本地状态，放弃本次对齐。
+        if (current?.sending || isSessionBusy(sessionId, current)) { pageInitSessionRef.current = null; return; }
+        if (page.turns.length === 0) return;
         useChatStore.getState().replaceHistoryPage(
           page.turns,
           page.beforeSeq,
@@ -161,7 +174,7 @@ export function SessionChatPanel({
     return () => {
       cancelled = true;
     };
-  }, [isActive, sessionId, history.length, historyBeforeSeq, historyHasMore, historyLoading]);
+  }, [isActive, sessionId, history.length, historyBeforeSeq, historyHasMore, historyLoading, sending, status]);
 
   const historyHeader = useMemo(() => {
     if (!historyHasMore && !historyLoading) return null;

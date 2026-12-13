@@ -192,6 +192,20 @@ function recordResult(
     is_error: !r.result.ok,
   };
   ctx.messages.push(toolMessage);
+  // 所有 read_file 结果都登记为候选：同一批里随后的 save_extract 据此匹配并替换为摘录；
+  // 其中超过阈值的未保存候选在模型看过一轮后被替换为无内容占位（见 ExtractStore.apply）。
+  if (
+    r.result.ok &&
+    r.call.name === "read_file" &&
+    r.result.metadata?.kind === "read_file"
+  ) {
+    ctx.extractStore?.registerCandidate(
+      r.id,
+      r.result.metadata.path,
+      r.result.output,
+      `${r.result.metadata.startLine}-${r.result.metadata.endLine}`,
+    );
+  }
 
   const historySummary = r.result === STOPPED_TOOL_RESULT
     ? r.result.output

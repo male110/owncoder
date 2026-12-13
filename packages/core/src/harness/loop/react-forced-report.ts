@@ -11,14 +11,15 @@
  */
 import { chatCompletionStream, type ChatMessage } from "@owncoder/llm";
 import type { ReActLoopContext } from "./react-loop-context.ts";
-import { FINAL_REPORT_CONTRACT_EN } from "./report-contract.ts";
 
+// 报告风格整体采用 Codex 最终消息规则：只给软性风格指引，篇幅随结果规模自适应，而非固定模板。
 const FORCED_REPORT_SYSTEM = [
   "You are writing the final report for a search task whose budget is exhausted.",
   "You receive the user request, the reports of any sub-tasks, and the assistant notes gathered so far.",
   "Do not call any tools. Do not create files.",
-  FINAL_REPORT_CONTRACT_EN.replace(/\n/g, " "),
-  "Partial findings are acceptable — label them as partial; returning no report is not.",
+  "FINAL MESSAGE STYLE: Write it like an update from a concise teammate — lead with the outcome, then only the context needed to understand it. Add structure only when it improves scanability; headers are optional, short, in **Title Case**; bullets start with '- ', one line each, 4–6 per list, never nested. Wrap commands, paths and identifiers in backticks and reference files with a start line, e.g. path/to/file.ts:42. Keep the tone concise, factual, present tense and self-contained (no 'above' or 'below').",
+  "ADAPT VERBOSITY TO THE RESULT: tiny result → 2–5 sentences or at most 3 bullets, no headers; medium → at most 6 bullets; large or multi-part → 1–2 bullets per area. Never include before/after pairs or large code blocks.",
+  "For substantial work still say what was found or changed and why; if something could not be verified or completed, state that explicitly as a remaining gap rather than hiding it. If a natural next step exists, suggest it concisely as a numbered list of options.",
 ].join(" ");
 
 /** 拼装独立请求的素材：用户输入、各子任务报告、已有助手文本。 */
@@ -54,7 +55,7 @@ function collectAssistantNotes(ctx: ReActLoopContext): string {
 
 const FORCED_REPORT_INSTRUCTION = [
   "Your search budget is exhausted. Stop searching now.",
-  "Write your final report immediately in Markdown based ONLY on the material provided in this request (user request, sub-task reports, assistant notes). Do not call any tools.",
+  "Write your final report now, presenting the work in the final message style defined above based ONLY on the material provided in this request (user request, sub-task reports, assistant notes). Do not call any tools.",
 ].join(" ");
 
 /**

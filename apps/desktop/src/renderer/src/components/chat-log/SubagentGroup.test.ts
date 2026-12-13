@@ -241,6 +241,27 @@ describe("SubagentGroupCard Planner 输入预览", () => {
     expect(findAllByClass(openTree, "subagent-report").length).toBeGreaterThanOrEqual(2);
   });
 
+  it("折叠的 Explore 卡片独立显示工具调用数，结束后保留计数", () => {
+    const firstTool: SubagentGroup["tools"][number] = {
+      id: "tool-1",
+      name: "read_file",
+      args: {},
+      status: "running",
+    };
+    const first = makeGroup({ id: "explore-1", agentType: "Explore", status: "running", tools: [firstTool] });
+    const second = makeGroup({ id: "explore-2", agentType: "Explore", status: "running", tools: [firstTool] });
+    const getStatus = (group: SubagentGroup) =>
+      findAllByClass(renderCard(group, false), "subagent-card-status")[0].props.children;
+
+    expect(getStatus(first)).toBe("运行中 · 1");
+    const running = { ...first, tools: [firstTool, { ...firstTool, id: "tool-2" }] };
+    expect(getStatus(running)).toBe("运行中 · 2");
+    expect(getStatus(second)).toBe("运行中 · 1");
+    expect(getStatus({ ...running, status: "done" })).toBe("完成 · 2");
+    expect(getStatus({ ...running, status: "error" })).toBe("失败 · 2");
+    expect(getStatus(makeGroup({ tools: [firstTool] }))).toBe("完成");
+  });
+
   it("头部 prompt 超过 200 字符默认截断并显示「...」", () => {
     const long = "p".repeat(500);
     const tree = renderCard(makeGroup({ task: long }));

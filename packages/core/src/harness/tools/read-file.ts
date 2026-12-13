@@ -41,7 +41,7 @@ export async function toolRead(
   ctx.readSet.add(rel);
   // Current-turn evidence cache: unchanged file fingerprints allow replaying a
   // bounded range without another disk read or redaction pass.
-  // 对齐 ZCode read.ts 的 file_unchanged 护栏：同一路径同一视图且文件指纹
+  // file_unchanged 护栏：同一路径同一视图且文件指纹
   // 未变 → 只回一行 wasted-call 提示，不再把同一份正文第二次灌进上下文
   // （同一轮内该 tool_result 已在消息历史里）。readSet 已在上面更新，
   // 先读后写约束不受影响。

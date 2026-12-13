@@ -23,7 +23,7 @@ async function snapshotRefs(root: string): Promise<string[]> {
   return res.out.split(/\r?\n/).filter(Boolean);
 }
 
-/** Create a real git repo (ZCode 式快照路径的前置条件). */
+/** 创建真实的 Git 仓库，以测试快照引用。 */
 async function makeGitRepo(dir: string): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
   expect((await runGit(dir, ["init", "-b", "main"])).code).toBe(0);
@@ -104,7 +104,7 @@ describe("checkpoint-git", () => {
     await expect(fs.readFile(join(testRoot, "created.txt"), "utf8")).rejects.toThrow();
   });
 
-  // ── git 工作区：ZCode 式 hidden ref 路径（零拷贝） ──
+  // ── git 工作区：隐藏引用 路径（零拷贝） ──
 
   it("git 目录：persist 引用快照 ref，load 从 git 对象 materialize", async () => {
     const sessionId = "git-session-1";

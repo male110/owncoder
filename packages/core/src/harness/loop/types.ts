@@ -525,6 +525,12 @@ export interface AgentLoopOpts {
   allowedTools?: string[];
 
   /**
+   * ReAct 循环外的大 read_file 摘录存储（save_extract）。不传时循环自建一份
+   * 仅在本次 runReActLoop 内有效；传入可跨轮次保留已压缩结果与原文。
+   */
+  extractStore?: import("./extract-store.ts").ExtractStore;
+
+  /**
    * Read-only sandbox — when true, all write/mutating tools (apply_patch,
    * write_file, bash, save_*, …) are removed.
    * Used as a fallback when a role sets `readOnly: true` but does not

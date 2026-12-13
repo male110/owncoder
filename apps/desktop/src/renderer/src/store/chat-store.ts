@@ -230,6 +230,8 @@ export function dropDeletedTurns(turns: ChatTurnDto[], deletedTurnIds: string[])
 function stampRoundTurnIds(turns: ChatTurnDto[]): ChatTurnDto[] {
   let current: string | undefined;
   return turns.map((turn) => {
+    // 每轮 user 行都重新定轮：无 turnId 的乐观 user 行开启一轮新的、
+    // 尚未落盘的轮，不得沿用上一轮的 turnId（否则会被首页整轮替换掉）。
     if (turn.role === "user") current = turn.turnId;
     if (turn.turnId || !current) return turn;
     return { ...turn, turnId: current };
@@ -312,8 +314,19 @@ export function mergeHistoryPage(
   }
   const baseNewest = newestBaseTurnId ? base.filter((t) => t.turnId === newestBaseTurnId) : [];
   const pageNewest = newestBaseTurnId ? incoming.filter((t) => t.turnId === newestBaseTurnId) : [];
+  // 页面投影的尾轮可能没有真实助手正文（interruptedReplyFor 占位、只剩 user 行、
+  // 或 final_json 为空串的 slim assistant 行），而 runtime 刚生成的回复是完整的。
+  // 此时若用页面版本整轮替换，会把最后一轮回复换没——这正是「最后一轮偶发不显示」
+  // 的直接丢失点。判定对齐 chat-log-model 的真实助手行：有非空且非 Error: 的正文。
+  const hasRealAssistant = (rows: ChatTurnDto[]): boolean =>
+    rows.some(
+      (t) => t.role === "assistant" && t.content.trim() !== "" && !t.content.startsWith("Error:"),
+    );
   const keepBaseNewest = Boolean(
-    newestBaseTurnId && pageTurns.has(newestBaseTurnId) && baseNewest.length > pageNewest.length,
+    newestBaseTurnId &&
+      pageTurns.has(newestBaseTurnId) &&
+      (baseNewest.length > pageNewest.length ||
+        (hasRealAssistant(baseNewest) && !hasRealAssistant(pageNewest))),
   );
   const out: ChatTurnDto[] = [];
   let hasOlderPages = false;
@@ -873,8 +886,12 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
       // 助理回复之后、属于同一轮次，随轮次一起移除（与 core deleteTurnPair 一致）。
       while (end < rt.history.length && rt.history[end]?.metadata?.source === "interrupt_marker") end++;
       const history = [...rt.history.slice(0, start), ...rt.history.slice(end)];
-      // 中止场景下分解结果只存在于 liveEvents（回合结束时被刻意保留），
-      // 删除该轮后若历史区不再有分解卡片，需一并清掉实时区的分解卡，否则会残留。
+      // 删除空闲状态下的最新轮时，整套实时状态都属于已结束回合。
+      const removedLatestCompletedTurn = end === rt.history.length && !rt.sending;
+      if (removedLatestCompletedTurn) {
+        return applyRuntime(s, sid, { history, deletedTurnIds, liveEvents: [], taskRun: null });
+      }
+      // 中止回合的分解结果可能只存在于实时事件；若剩余历史没有分解卡，清掉残留卡片。
       const remainingHasDecomposition = history.some((h) => h.taskDecomposition);
       const liveEvents = remainingHasDecomposition
         ? rt.liveEvents
@@ -1060,11 +1077,9 @@ export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
 
   resetTurnState: (sid) =>
     set((s) => {
-      const rt = readRuntime(s, sid);
-      // Preserve decomposition cards so they survive session resets.
-      // They'll be replaced when a new task_decomposition event fires.
-      const decompositions = rt.liveEvents.filter((e) => e.kind === "decompose");
-      return applyRuntime(s, sid, { liveEvents: decompositions, liveStatus: "", errorAlert: null, taskRun: null, llmRetry: null });
+      // 新一轮开始时必须清空实时事件（含上一轮的分解卡片）：旧分解只是历史，
+      // 留着会在新分解到达前冒充当前轮结果。历史分解由 history 出块。
+      return applyRuntime(s, sid, { liveEvents: [], liveStatus: "", errorAlert: null, taskRun: null, llmRetry: null });
     }),
 
   sealAllStreaming: (sid) =>

@@ -124,6 +124,7 @@ export function createGuardedReplaySelector(options: GuardedReplaySelectorOption
     if (!options.model) throw new Error("guarded replay selector needs a model");
     const response = await chatCompletionStream(options.model, [...messages], {
       apiKey: options.apiKey,
+      purpose: "guarded_replay_selector",
       // 上游 pi selectLabel 真实参数（extensions/harnessmm.ts:L299-L315）：
       // { maxTokens: 1, temperature: 0 }，确定性一 token 裁决。dsh 变体
       // （index.js:L766-L787）默认 maxTokens 1024 且不传 temperature，取 pi 口径。

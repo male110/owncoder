@@ -12,6 +12,7 @@
  * renderer heap growth.
  */
 import { useCallback, useEffect } from "react";
+import { deleteAttachmentDraft } from "../../store/attachment-drafts";
 import { useChatStore } from "../../store/chat-store";
 import { useSessionStore } from "../../store/session-store";
 import { getFocusSessionId, syncFocusSession } from "../../store/focus-session";
@@ -37,6 +38,7 @@ export function useSessionCrud(
           if (isCrossProject) {
             // Deleting from another project: remove from local store and delete file in backend.
             await window.owncoder.deleteChatSession(id, projectRoot);
+            deleteAttachmentDraft(projectRoot, id);
             session.setSessionsByProject((prev) => {
               const list = prev[projectRoot!]?.filter((s) => s.id !== id) ?? [];
               return { ...prev, [projectRoot!]: list };
@@ -58,6 +60,7 @@ export function useSessionCrud(
           session.setActivePlanMetaBySession(id, null);
           // 清除该会话的草稿（含 localStorage）
           useUiStore.getState().clearDraft(id);
+          deleteAttachmentDraft(ws?.root, id);
 
           // 清理状态机中的会话状态
           sessionStateMachine.cleanup(id);
