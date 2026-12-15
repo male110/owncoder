@@ -9,6 +9,10 @@ import type { ReActLoopContext } from "./react-loop-context.ts";
 vi.mock("@owncoder/llm", async (importOriginal) => ({
   ...await importOriginal<typeof import("@owncoder/llm")>(),
   chatCompletionStream: vi.fn(),
+  previewChatCompletionStreamRequest: vi.fn(async (_ref, messages, opts) => {
+    const payload = JSON.stringify({ messages, tools: opts?.tools, thinking: opts?.thinking });
+    return { payload, bytes: new TextEncoder().encode(payload).length, maxBytes: 15 * 1024 * 1024 };
+  }),
 }));
 vi.mock("./react-finalize.ts", () => ({
   applyRunEvent: vi.fn(),

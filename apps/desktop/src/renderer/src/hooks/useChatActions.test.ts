@@ -844,6 +844,27 @@ describe("spec task orchestration", () => {
     await vi.waitFor(() => expect(ipc.sendChat).toHaveBeenNthCalledWith(2, "ordinary", sid, undefined));
   });
 
+  it("自动继续发送切换会话期间剩余的待发送消息", async () => {
+    const turn = deferred<ReturnType<typeof completed>>();
+    ipc.sendChat!.mockImplementationOnce(() => turn.promise);
+    hydrateQueue(sid, [{ text: "first" }, { text: "second" }]);
+    useUiStore.getState().setDraft("", sid);
+
+    syncFocusSession(sid);
+    useUiStore.getState().setDraft("trigger", sid);
+    await actions.onSend();
+    await vi.waitFor(() => expect(ipc.sendChat).toHaveBeenCalledTimes(1));
+    expect(ipc.sendChat).toHaveBeenNthCalledWith(1, "trigger", sid, undefined);
+
+    syncFocusSession(otherSid);
+    turn.resolve(completed());
+    await vi.waitFor(() => expect(ipc.sendChat).toHaveBeenCalledTimes(3));
+    expect(ipc.sendChat).toHaveBeenNthCalledWith(2, "first", sid, undefined);
+    expect(ipc.sendChat).toHaveBeenNthCalledWith(3, "second", sid, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ipc.sendChat).toHaveBeenCalledTimes(3);
+  });
+
   it("批量任务结束后保留待发送项和新草稿", async () => {
     const initial = latest!;
     const turn = deferred<ReturnType<typeof completed>>();

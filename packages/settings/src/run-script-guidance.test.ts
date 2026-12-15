@@ -119,20 +119,21 @@ describe("task-decompose run_script guidance", () => {
 
   it("keeps code exploration guidance tool-agnostic and free of shell commands", () => {
     // 旧的命令式探索教学（rg --files、先在仓库根目录…）已删；执行指引只保留
-    // 行动原则（读一个改一个），不再绑定具体命令。
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("read one file and modify it right away");
+    // 行动原则（具备实施条件就修改），不再绑定具体命令。
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/edit as soon as the target, required rules and key dependencies are clear/);
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).not.toContain("rg --files");
     expect(BUILTIN_TASK_DECOMPOSE_PROMPT).not.toContain("先在仓库根目录");
   });
 });
 
 describe("task-decompose executionGuidance brief", () => {
-  it("guides a weaker executor with known files and methods", () => {
-    // executionGuidance 是弱模型执行者的操作简报：尽量带上已知文件/方法，尽早动手。
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("instructions telling the LLM how to complete this task");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("as much known information as possible, such as known files and methods");
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/smaller, less capable model/);
-    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/start work as early as possible/);
+  it("keeps research inside implementation and respects read-only requests", () => {
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("necessary lookup, edits and verification");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Never substitute research-only tasks");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("Only investigate a specific blocker");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toMatch(/analysis-only.*do not plan edits/);
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("never reschedule completed research");
+    expect(BUILTIN_TASK_DECOMPOSE_PROMPT).toContain("read-only scope do not bind");
   });
 
   it("keeps tasks inside the intent and forbids invented files", () => {

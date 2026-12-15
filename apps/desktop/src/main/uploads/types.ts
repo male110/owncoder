@@ -1,22 +1,10 @@
-export interface UploadFileInput {
-  name: string;
-  type: string;
-  data: Uint8Array;
-}
+import type { UploadErrorCode, UploadFileInput as SharedUploadFileInput, UploadFileResult } from "../../shared/uploads";
 
-export interface UploadResult {
-  url: string;
-  name: string;
-  size: number;
-  provider: string;
-  mimeType?: string;
-}
+export type UploadFileInput = Omit<SharedUploadFileInput, "requestId" | "provider">;
+export type UploadResult = UploadFileResult;
 
 export class UploadError extends Error {
-  constructor(
-    message: string,
-    public readonly code: "invalid_file" | "too_large" | "network" | "service" | "cancelled",
-  ) {
+  constructor(message: string, public readonly code: UploadErrorCode) {
     super(message);
     this.name = "UploadError";
   }

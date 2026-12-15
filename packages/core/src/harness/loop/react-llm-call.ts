@@ -6,7 +6,7 @@
  * 中止时保留已生成文本、失败/中止的终态封装。
  * 调用结果以显式 outcome 返回：ok 携带本轮响应与用量，exit 携带终态结果。
  */
-import { chatCompletionStream, writeEventLog, type ChatMessage, type ToolDef } from "@owncoder/llm";
+import { chatCompletionStream, previewChatCompletionStreamRequest, writeEventLog, type ChatMessage, type ToolDef } from "@owncoder/llm";
 import { withRetry } from "../model-coordinator.ts";
 import { normalizeUsage, type NormalizedUsage } from "../observability.ts";
 import { createRuntimeLogger } from "../../runtime-logger.ts";
@@ -181,8 +181,28 @@ export async function callModelForIteration(
   };
   // 发送前按真实字节兜底：语义压缩只看估算 token，拦不住工具输出 / base64 附件撑大请求体。
   const fitted = fitMessagesToRequestBody([...baseMessages, iterationHintMsg], ctx.toolsFinal);
-  const messagesForCall = fitted.messages;
-  const finalRequestBytes = requestBodyBytes(messagesForCall, ctx.toolsFinal);
+  let messagesForCall = fitted.messages;
+  let requestPreview = await previewChatCompletionStreamRequest(ctx.model, messagesForCall, {
+    tools: ctx.toolsFinal,
+    thinking: ctx.thinking,
+  });
+  if (requestPreview.bytes > REQUEST_BODY_SOFT_LIMIT_BYTES) {
+    const wireFit = fitMessagesToRequestBody(
+      messagesForCall,
+      ctx.toolsFinal,
+      REQUEST_BODY_SOFT_LIMIT_BYTES - (requestPreview.bytes - fitted.finalBytes),
+    );
+    messagesForCall = wireFit.messages;
+    fitted.messages = wireFit.messages;
+    fitted.truncatedToolOutputs += wireFit.truncatedToolOutputs;
+    fitted.droppedAttachments += wireFit.droppedAttachments;
+    messagesForCall = fitted.messages;
+    requestPreview = await previewChatCompletionStreamRequest(ctx.model, messagesForCall, {
+      tools: ctx.toolsFinal,
+      thinking: ctx.thinking,
+    });
+  }
+  const finalRequestBytes = requestPreview.bytes;
   if (fitted.truncatedToolOutputs || fitted.droppedAttachments) {
     writeEventLog({
       category: "react_loop",
@@ -192,7 +212,7 @@ export async function callModelForIteration(
   }
 
   if (finalRequestBytes > REQUEST_BODY_SOFT_LIMIT_BYTES) {
-    const msg = `ReAct 请求体为 ${finalRequestBytes} 字节，超过本地安全阈值 ${REQUEST_BODY_SOFT_LIMIT_BYTES} 字节；请求未发送。请缩小工作范围，或减少工具定义/附件数据后重试。`;
+    const msg = `ReAct 请求体为 ${finalRequestBytes} 字节，超过本地安全阈值 ${REQUEST_BODY_SOFT_LIMIT_BYTES} 字节（LLM 发送上限 ${requestPreview.maxBytes} 字节）；请求未发送。请缩小工作范围，或减少工具定义/附件数据后重试。`;
     writeEventLog({
       category: "react_loop",
       message: "请求体超过本地安全阈值，已阻止发送",

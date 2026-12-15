@@ -12,6 +12,15 @@ describe("fitMessagesToRequestBody", () => {
     expect(out.truncatedToolOutputs).toBe(0);
   });
 
+  it("按 UTF-8 JSON 序列化字节适配转义和多字节文本", () => {
+    const content = '\\\\"\n😀é'.repeat(100_000);
+    const messages: ChatMessage[] = [{ role: "system", content: "keep" }, { role: "tool", tool_call_id: "big", content }];
+    const out = fitMessagesToRequestBody(messages, undefined, 32_000);
+    expect(bytes(out.messages)).toBeLessThanOrEqual(32_000);
+    expect(out.messages[0]!.content).toBe("keep");
+    expect(out.truncatedToolOutputs).toBeGreaterThan(0);
+  });
+
   it("超大工具输出被截断到上限内且结构保留", () => {
     const messages: ChatMessage[] = [
       { role: "system", content: "sys" },

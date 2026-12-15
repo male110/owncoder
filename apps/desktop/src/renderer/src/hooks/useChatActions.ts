@@ -20,6 +20,7 @@ import {
   dequeueMessage,
   enqueueMessage,
   enqueueMessageFront,
+  hasQueuedMessages,
   isQueueRunning,
   markQueueRunning,
   setQueueRunner,
@@ -550,8 +551,17 @@ export function useChatActions(deps: {
       if (next) await sendTurn(sid, next);
     } finally {
       markQueueRunning(sid, false);
+      if (
+        hasQueuedMessages(sid)
+        && !isStopRequested(sid)
+        && !specActionsRunning.has(sid)
+        && !activeChatRuns.has(sid)
+        && !chat.isSessionSending(sid)
+      ) {
+        void runQueue(sid);
+      }
     }
-  }, [sendTurn]);
+  }, [sendTurn, chat]);
 
   const startQueue = useCallback((sid: string) => {
     if (specActionsRunning.has(sid) || activeChatRuns.has(sid)) return;

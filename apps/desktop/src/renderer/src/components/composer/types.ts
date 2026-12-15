@@ -51,6 +51,7 @@ export interface AttachmentItem {
   status: "uploading" | "error" | "success";
   result?: ChatAttachmentDto;
   error?: string;
+  errorCode?: import("../../../../shared/uploads").UploadErrorCode;
 }
 
 export interface CtxMenuState {

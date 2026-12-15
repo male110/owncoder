@@ -3,13 +3,17 @@ import { test } from "vitest";
 import { allEnhancedTools, READONLY_TOOLS } from "../enhanced-tools.ts";
 import { buildExploreSubagentPrompt, EXPLORE_SUBAGENT_ALLOWED_TOOLS } from "./explore-subagent.ts";
 
-test("Explore prompt: 角色与工具能力保留，命令搜索引导全部移除", () => {
+test("Explore prompt: 保留只读职责并聚焦当前阻塞的最小未知点", () => {
   const prompt = buildExploreSubagentPrompt();
   // 保留：角色定义、只读约束、工具能力文档、报告契约。
   for (const text of [
     "You are OwnCoder Explore",
     "READ-ONLY MODE",
-    "One principle: read less",
+    "One principle: answer only the concrete unknown",
+    "current implementation or verification",
+    "Reuse confirmed, still-valid files, symbols, rules, and findings directly",
+    "unless evidence conflicts, is stale, or leaves a specific blocker unresolved",
+    "Do not continue for report completeness",
     "read_outline` / `read_symbol`",
     "Use symbol or semantic search only when a specific unresolved question calls for it",
     "do not use `repo_map`, `graph_search`, or `project_deps` for broad context gathering",
@@ -145,7 +149,7 @@ test("Explore prompt 把 submit_report 声明为唯一成功出口", () => {
 test("Explore prompt 范围纪律：命名锚点之外即越界（子代理侧的范围限制）", () => {
   const prompt = buildExploreSubagentPrompt();
   for (const text of [
-    "Scope discipline (mandatory)",
+    "Start at the narrowest named anchor",
     "Stay inside the task's named scope",
     "out of scope unless the question cannot be answered without it",
     "Search hits outside the named scope are noise",

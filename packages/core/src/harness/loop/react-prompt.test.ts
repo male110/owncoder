@@ -25,6 +25,9 @@ describe("任务上下文：短硬执行纪律", () => {
     }));
     expect(text).toMatch(/Execution discipline \(mandatory\)/);
     expect(text).toMatch(/exact file\/range/i);
+    expect(text).toMatch(/Follow up only for a specific blocker/i);
+    expect(text).toMatch(/For requested changes, edit and verify/i);
+    expect(text).toMatch(/read-only requests, report findings without editing/i);
     expect(text).toMatch(/fresh evidence/i);
     expect(text).toMatch(/You have no dedicated search tools of your own/i);
     expect(text).toMatch(/stop dispatching explorations/i);

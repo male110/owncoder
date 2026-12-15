@@ -14,6 +14,7 @@ import type {
   WorkspaceInfo,
 } from "@owncoder/shared";
 import type { SystemWorkflowConfig, WorkflowOverlay, ModelSettingsOverlay } from "@owncoder/settings";
+import type { UploadFileInput, UploadFileResponse } from "../shared/uploads";
 
 export interface SettingsSnapshotDto {
   effective: SystemWorkflowConfig;
@@ -635,12 +636,8 @@ export interface DesktopApi {
   cancelChat: (sessionId?: string) => Promise<boolean>;
   /** Delete one complete turn (user input + its reply) from a session. */
   deleteChatTurn: (turnId: string, sessionId?: string) => Promise<boolean>;
-  uploadFile: (input: { name: string; type: string; data: Uint8Array; provider?: string }) => Promise<{
-    url: string;
-    name: string;
-    size: number;
-    provider: string;
-  }>;
+  uploadFile: (input: UploadFileInput) => Promise<UploadFileResponse>;
+  cancelUpload: (requestId: string) => void;
   sendChat: (text: string, sessionId?: string, attachments?: ChatAttachmentDto[], taskRef?: SpecTaskRefDto) => Promise<
     | {
         ok: true;
@@ -842,6 +839,7 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener("app:closeSettingsPanel", handler);
   },
   uploadFile: (input) => ipcRenderer.invoke("upload:file", input),
+  cancelUpload: (requestId) => ipcRenderer.send("upload:cancel", requestId),
   sendChat: (text, sessionId, attachments, taskRef) => ipcRenderer.invoke("chat:send", text, attachments, sessionId, taskRef),
   regenerateChat: (sessionId) => ipcRenderer.invoke("chat:regenerate", sessionId),
   onChatEvent: (handler) => {

@@ -99,6 +99,20 @@ describe("mergeHistoryPage", () => {
     expect(result.turns.map((t) => t.content)).toEqual(["q1", "a1", "q2", "[用户已中止]"]);
   });
 
+  it("首页带回新一轮时，保留本地完整的上一轮不能把它移到新一轮之后", () => {
+    const earlier = round("t1", "q1", "a1");
+    const previous = round("t2", "q2", "a2");
+    const latest = round("t3", "q3", "a3");
+    const current = [...earlier, ...previous];
+    const page = [...round("t2", "q2", ""), ...latest];
+
+    const merged = mergeHistoryPage(current, page, "latest");
+    expect(merged.turns).toEqual([...earlier, ...previous, ...latest]);
+
+    const refreshed = mergeHistoryPage(merged.turns, [...previous, ...latest], "latest");
+    expect(refreshed.turns).toEqual(merged.turns);
+  });
+
   it("页面版尾轮没有真实 assistant 行时，保留 runtime 版的真实回复", () => {
     const current: ChatTurnDto[] = [
       ...round("t1", "q1", "a1"),

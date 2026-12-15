@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { AvailableModel, Provider } from "@owncoder/settings";
 import type { ChatAttachmentDto } from "../../../../preload/index";
 import type { AttachmentItem } from "./types";
+import { UPLOAD_PROVIDER_IDS, type UploadErrorCode, type UploadFileResponse } from "../../../../shared/uploads";
 
 import { onAttachmentDraftDeleted } from "../../store/attachment-drafts";
 
@@ -29,6 +30,21 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
   const [drafts, setDrafts] = useState(() => new Map<string, AttachmentItem[]>());
   const attachments = drafts.get(draftKey) ?? EMPTY_ATTACHMENTS;
   const [preview, setPreview] = useState<{ key: string; id: string } | null>(null);
+  const requests = useRef(new Map<string, { requestId: string; cancelled: boolean }>());
+  const cancelRequest = useCallback((id: string) => {
+    const request = requests.current.get(id);
+    if (!request) return;
+    request.cancelled = true;
+    window.owncoder.cancelUpload(request.requestId);
+    requests.current.delete(id);
+  }, []);
+  useEffect(() => () => {
+    for (const request of requests.current.values()) {
+      request.cancelled = true;
+      window.owncoder.cancelUpload(request.requestId);
+    }
+    requests.current.clear();
+  }, []);
   useEffect(() => setPreview(null), [draftKey]);
   useEffect(() => onAttachmentDraftDeleted((key) => {
     setDrafts((previous) => {
@@ -87,6 +103,9 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
         retried.add(failed);
       }
       const pending: AttachmentItem = { id: failed?.id ?? crypto.randomUUID(), file, status: "uploading" };
+      cancelRequest(pending.id);
+      const request = { requestId: crypto.randomUUID(), cancelled: false };
+      requests.current.set(pending.id, request);
       setAttachments((items) => failed
         ? items.map((item) => item === failed ? pending : item)
         : [...items, pending]);
@@ -112,7 +131,13 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
         } else {
           // 非 Anthropic 协议：上传图片
           const data = new Uint8Array(await file.arrayBuffer());
-          const result = await window.owncoder.uploadFile({ name: file.name, type: file.type, data, provider: "ugcu" });
+          const response: UploadFileResponse = await window.owncoder.uploadFile({ requestId: request.requestId, name: file.name, type: file.type, data, provider: UPLOAD_PROVIDER_IDS[0] });
+          if (!response.ok) {
+            const error = new Error(response.error.message) as Error & { code?: string };
+            error.code = response.error.code;
+            throw error;
+          }
+          const result = response.result;
           attachment = {
             name: result.name || file.name,
             mimeType: file.type || "application/octet-stream",
@@ -121,20 +146,25 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
           };
         }
 
+        if (request.cancelled) return;
         setAttachments((items) =>
           items.map((item) => (item === pending ? { ...item, status: "success", result: attachment } : item)),
         );
       } catch (error) {
+        if (request.cancelled) return;
+        const structured = error as Error & { code?: string };
         setAttachments((items) =>
           items.map((item) =>
             item === pending
-              ? { ...item, status: "error", error: error instanceof Error ? error.message : "上传失败，请重试" }
+              ? { ...item, status: "error", error: error instanceof Error ? error.message : "上传失败，请重试", errorCode: structured.code as UploadErrorCode | undefined }
               : item,
           ),
         );
+      } finally {
+        if (requests.current.get(pending.id) === request) requests.current.delete(pending.id);
       }
     },
-    [availableModels, providers, retried, setAttachments],
+    [availableModels, providers, retried, setAttachments, cancelRequest],
   );
 
   const onFileSelected = useCallback(
@@ -147,10 +177,14 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
   );
 
   const removeAttachment = useCallback((item: AttachmentItem) => {
+    cancelRequest(item.id);
     setAttachments((xs) => xs.filter((x) => x !== item));
-  }, [setAttachments]);
+  }, [cancelRequest, setAttachments]);
 
-  const clearAttachments = useCallback(() => setAttachments(() => []), [setAttachments]);
+  const clearAttachments = useCallback(() => {
+    for (const item of attachments) cancelRequest(item.id);
+    setAttachments(() => []);
+  }, [attachments, cancelRequest, setAttachments]);
   const selected = preview?.key === draftKey ? attachments.find((item) => item.id === preview.id) : null;
   const previewUrl = selected ? attachmentImageSrc(selected) : null;
   const setPreviewUrl = (url: string | null) => {

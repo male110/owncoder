@@ -919,6 +919,56 @@ function resolveCodec(ref: ModelRef): ProtocolCodec {
   return getCodec(resolveApiFormat(ref));
 }
 
+const TASK_OPEN_TAG = "<core-task>";
+const TASK_CLOSE_TAG = "</core-task>";
+/**
+ * 告诉模型：<core-task> 包裹的是本次请求的核心内容。
+ * 优先放在最后一条 system 消息的包裹之后；没有 system 消息时退回到最后一条 user 消息末尾。
+ */
+const CORE_TASK_INSTRUCTION_TITLE =
+  "Core task: the content inside every <core-task> block in this request is the core of the request.";
+const CORE_TASK_INSTRUCTION = [
+  CORE_TASK_INSTRUCTION_TITLE,
+  "Put your full effort into completing the task described there.",
+  "Generic persona, style, or workflow rules that are not required by that task do not apply to it.",
+  "Respond with the content and format the task itself asks for; add nothing else.",
+].join("\n");
+
+function isTaskWrapped(text: string): boolean {
+  return text.trimStart().startsWith(TASK_OPEN_TAG);
+}
+
+function wrapWithTask(text: string): string {
+  return isTaskWrapped(text) ? text : `${TASK_OPEN_TAG}\n${text}\n${TASK_CLOSE_TAG}`;
+}
+
+/**
+ * 用 <core-task> 标签把己方的 system 与 user 消息内容统一包裹，并在其中一条消息末尾追加一次核心任务说明。
+ * 不修改 assistant/tool 消息；已包裹且已带说明的消息原样保留（幂等）。
+ */
+function wrapOutgoingMessages(messages: ChatMessage[]): ChatMessage[] {
+  let lastSystemIndex = -1;
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i].role;
+    if (role === "system" && lastSystemIndex < 0) lastSystemIndex = i;
+    if (role === "user" && lastUserIndex < 0) lastUserIndex = i;
+  }
+  const instructionIndex = lastSystemIndex >= 0 ? lastSystemIndex : lastUserIndex;
+  return messages.map((message, index) => {
+    if (message.role !== "system" && message.role !== "user") return message;
+    const original = message.content ?? "";
+    const text = wrapWithTask(original);
+    const appendInstruction =
+      index === instructionIndex && !text.includes(CORE_TASK_INSTRUCTION_TITLE);
+    if (text === original && !appendInstruction) return message;
+    return {
+      ...message,
+      content: appendInstruction ? `${text}\n\n${CORE_TASK_INSTRUCTION}` : text,
+    };
+  });
+}
+
 function encodeInput(
   ref: ModelRef,
   messages: ChatMessage[],
@@ -927,15 +977,31 @@ function encodeInput(
 ): ProtocolEncodeInput {
   return {
     model: ref.model,
-    messages: [
-      ...messages
-    ],
+    messages: wrapOutgoingMessages(messages),
     tools: opts?.tools,
     temperature: opts?.temperature,
     maxTokens: opts?.maxTokens,
     stream,
     thinking: opts?.thinking,
   };
+}
+
+export interface ChatCompletionRequestPreview {
+  payload: string;
+  bytes: number;
+  maxBytes: number;
+}
+
+export async function previewChatCompletionStreamRequest(
+  ref: ModelRef,
+  messages: ChatMessage[],
+  opts?: ChatCompletionStreamOpts,
+): Promise<ChatCompletionRequestPreview> {
+  const codec = resolveCodec(ref);
+  const body = await codec.encodeRequest(encodeInput(ref, messages, opts, true));
+  const payload = JSON.stringify(body);
+  const bytes = new TextEncoder().encode(payload).length;
+  return { payload, bytes, maxBytes: MAX_REQUEST_BODY_BYTES };
 }
 
 function findImageUrls(value: unknown): string[] {

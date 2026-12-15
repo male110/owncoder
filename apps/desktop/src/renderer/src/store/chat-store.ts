@@ -336,10 +336,16 @@ export function mergeHistoryPage(
     if (inPage(t)) {
       if (!inserted) {
         if (keepBaseNewest) {
-          // 首页可能还是 user 占位（cancelled 尚未投影完整），runtime 已有
-          // 中止助手行时保留更完整的当前轮，避免停止后当前轮蒸发。
-          out.push(...incoming.filter((row) => row.turnId !== newestBaseTurnId));
-          out.push(...baseNewest);
+          // 首页可能已有更新的轮次，较完整的本地轮只能在原位置替换一次。
+          let replaced = false;
+          for (const row of incoming) {
+            if (row.turnId !== newestBaseTurnId) {
+              out.push(row);
+            } else if (!replaced) {
+              out.push(...baseNewest);
+              replaced = true;
+            }
+          }
         } else {
           out.push(...incoming);
         }

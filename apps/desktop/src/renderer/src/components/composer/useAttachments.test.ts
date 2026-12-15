@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { useAttachments } from "./useAttachments";
 
 const slots: unknown[] = [];
+const refs: Array<{ current: unknown }> = [];
 let cursor = 0;
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
@@ -11,6 +12,11 @@ vi.mock("react", async (original) => ({
     return [slots[index], (update: unknown) => {
       slots[index] = typeof update === "function" ? update(slots[index]) : update;
     }];
+  },
+  useRef(initial: unknown) {
+    const index = cursor++;
+    if (!refs[index]) refs[index] = { current: initial };
+    return refs[index];
   },
   useCallback: (fn: unknown) => fn,
   useMemo: (fn: () => unknown) => fn(),
@@ -35,8 +41,8 @@ afterEach(() => {
 
 it("失败后原位重试，连续点击只处理一次，再失败仍可重试", async () => {
   const uploadFile = vi.fn().mockRejectedValueOnce(new Error("失败")).mockRejectedValueOnce(new Error("再次失败"))
-    .mockResolvedValue({ url: "https://example.org/a.png" });
-  vi.stubGlobal("window", { owncoder: { uploadFile } });
+    .mockResolvedValue({ ok: true, result: { url: "https://example.org/a.png", name: "a.png", size: 4, provider: "uguu" } });
+  vi.stubGlobal("window", { owncoder: { uploadFile, cancelUpload: vi.fn() } });
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
   select();
   await vi.waitFor(() => expect(render().attachments[0]?.status).toBe("error"));
@@ -53,8 +59,8 @@ it("失败后原位重试，连续点击只处理一次，再失败仍可重试"
 });
 
 it("移除后上传完成不恢复附件", async () => {
-  const uploadFile = vi.fn().mockResolvedValue({ url: "https://example.org/a.png" });
-  vi.stubGlobal("window", { owncoder: { uploadFile } });
+  const uploadFile = vi.fn().mockResolvedValue({ ok: true, result: { url: "https://example.org/a.png", name: "a.png", size: 4, provider: "uguu" } });
+  vi.stubGlobal("window", { owncoder: { uploadFile, cancelUpload: vi.fn() } });
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
   select();
   render().removeAttachment(render().attachments[0]);
@@ -64,10 +70,10 @@ it("移除后上传完成不恢复附件", async () => {
 
 
 it("上传中切换会话，发送与清理只使用当前草稿", async () => {
-  let finish!: (result: { url: string }) => void;
-  const pending = new Promise<{ url: string }>((resolve) => { finish = resolve; });
-  const uploadFile = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ url: "https://example.org/b.png" });
-  vi.stubGlobal("window", { owncoder: { uploadFile } });
+  let finish!: (result: { ok: true; result: { url: string; name: string; size: number; provider: string } }) => void;
+  const pending = new Promise<{ ok: true; result: { url: string; name: string; size: number; provider: string } }>((resolve) => { finish = resolve; });
+  const uploadFile = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ ok: true, result: { url: "https://example.org/b.png", name: "b.png", size: 4, provider: "uguu" } });
+  vi.stubGlobal("window", { owncoder: { uploadFile, cancelUpload: vi.fn() } });
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
   select();
   expect(render().uploadStatus).toBe("uploading");
@@ -76,7 +82,7 @@ it("上传中切换会话，发送与清理只使用当前草稿", async () => {
   expect(render("B").attachments).toEqual([]);
   select("B");
   await vi.waitFor(() => expect(render("B").uploadStatus).toBe("success"));
-  finish({ url: "https://example.org/a.png" });
+  finish({ ok: true, result: { url: "https://example.org/a.png", name: "a.png", size: 4, provider: "uguu" } });
   await pending;
   const b = render("B");
   expect(b.attachments.map((item) => item.result?.url)).toEqual(["https://example.org/b.png"]);
@@ -87,7 +93,7 @@ it("上传中切换会话，发送与清理只使用当前草稿", async () => {
 
 it("移除上传中的图片后，异步失败不恢复附件", async () => {
   const uploadFile = vi.fn().mockRejectedValue(new Error("失败"));
-  vi.stubGlobal("window", { owncoder: { uploadFile } });
+  vi.stubGlobal("window", { owncoder: { uploadFile, cancelUpload: vi.fn() } });
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
   select();
   const a = render();

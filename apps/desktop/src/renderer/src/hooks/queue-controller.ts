@@ -72,6 +72,10 @@ export function isQueueRunning(sid: string): boolean {
   return running.has(sid);
 }
 
+export function hasQueuedMessages(sid: string): boolean {
+  return (queues.get(sid)?.length ?? 0) > 0;
+}
+
 export function markQueueRunning(sid: string, v: boolean): void {
   if (v) running.add(sid);
   else running.delete(sid);

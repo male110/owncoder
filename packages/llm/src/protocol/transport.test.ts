@@ -31,10 +31,9 @@ describe("chatCompletion protocol dispatch", () => {
       expect(headers.get("Authorization")).toBe("Bearer sk-test");
       const body = JSON.parse(String(init?.body));
       expect(body.model).toBe("claude-sonnet-4");
-      expect(body.messages).toEqual(
-        expect.arrayContaining([{ role: "user", content: "hi" }]),
-      );
-      expect(body.messages.some((m: { role: string; content?: string }) => m.role === "user" && m.content === "hi")).toBe(true);
+      expect(body.messages).toEqual([
+        { role: "user", content: expect.stringMatching(/^<core-task>\nhi\n<\/core-task>\n\nCore task:/) },
+      ]);
       expect(body.stream).toBe(false);
       return jsonResponse({
         choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
