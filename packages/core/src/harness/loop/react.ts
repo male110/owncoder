@@ -222,6 +222,7 @@ export async function runReActLoop(args: ReActLoopArgs): Promise<ReActReturn> {
     currentStep: plan ? selectNextStep(plan) : null,
     decisionSummaries: [],
     postToolTextNudgeCount: 0,
+    textToolNudgeCount: 0,
     // 上一轮是否执行了工具调用（用于判断本轮是否为"工具执行后的纯文本响应"）
     prevIterHadToolCalls: false,
     gitSnapshotWarned: false,

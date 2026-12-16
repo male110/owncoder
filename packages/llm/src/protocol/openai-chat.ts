@@ -9,6 +9,7 @@ import type {
   StreamParser,
 } from "./types.js";
 import { normalizeApiBaseUrl } from "./url.js";
+import { attachmentText, isOpenAIImage } from "./openai-attachment.js";
 
 /** 思考字段构建结果 */
 type ThinkingFields = {
@@ -435,10 +436,10 @@ export const openaiChatCodec: ProtocolCodec = {
       const content: Array<Record<string, unknown>> = [];
       if (message.content) content.push({ type: "text", text: message.content });
       for (const attachment of message.attachments) {
-        if (attachment.mimeType.toLowerCase().startsWith("image/") && /^https?:\/\//i.test(attachment.url)) {
+        if (isOpenAIImage(attachment)) {
           content.push({ type: "image_url", image_url: { url: attachment.url } });
         } else {
-          content.push({ type: "text", text: `[文件附件] ${attachment.name} (${attachment.mimeType || "application/octet-stream"}): ${attachment.url}` });
+          content.push({ type: "text", text: attachmentText(attachment) });
         }
       }
       const { attachments: _attachments, ...rest } = message;

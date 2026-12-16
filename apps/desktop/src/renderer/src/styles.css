@@ -4513,6 +4513,17 @@ button.ghost.accent {
   to { transform: rotate(360deg); }
 }
 
+/* 上传失败：红色 X 占位标记 */
+.attachment-error-mark {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #e53935;
+  pointer-events: none;
+}
+
 /* 非图片文件标签 */
 .attachment-file-label {
   display: flex;

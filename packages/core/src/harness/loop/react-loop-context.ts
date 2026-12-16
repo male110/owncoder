@@ -118,6 +118,7 @@ export interface ReActLoopContext {
   currentStep: PlanStep | null;
   decisionSummaries: ReactDecisionSummary[];
   postToolTextNudgeCount: number;
+  textToolNudgeCount: number;
   prevIterHadToolCalls: boolean;
   gitSnapshotWarned: boolean;
   /**

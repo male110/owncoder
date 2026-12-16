@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { AvailableModel, Provider } from "@owncoder/settings";
 import type { ChatAttachmentDto } from "../../../../preload/index";
@@ -21,8 +21,7 @@ export interface AttachmentsApi {
 }
 
 /**
- * 附件上传：为图片附件生成本地预览地址；上传成功后优先使用服务器返回的 url。
- * Anthropic 协议模型不接受外链图片，转 base64 data URL 内联。
+ * 图片在本地准备，发送时才交给模型；其他文件沿用原协议策略。
  */
 const EMPTY_ATTACHMENTS: AttachmentItem[] = [];
 
@@ -30,18 +29,18 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
   const [drafts, setDrafts] = useState(() => new Map<string, AttachmentItem[]>());
   const attachments = drafts.get(draftKey) ?? EMPTY_ATTACHMENTS;
   const [preview, setPreview] = useState<{ key: string; id: string } | null>(null);
-  const requests = useRef(new Map<string, { requestId: string; cancelled: boolean }>());
+  const requests = useRef(new Map<string, { requestId: string; cancelled: boolean; local: boolean }>());
   const cancelRequest = useCallback((id: string) => {
     const request = requests.current.get(id);
     if (!request) return;
     request.cancelled = true;
-    window.owncoder.cancelUpload(request.requestId);
+    if (!request.local) window.owncoder.cancelUpload(request.requestId);
     requests.current.delete(id);
   }, []);
   useEffect(() => () => {
     for (const request of requests.current.values()) {
       request.cancelled = true;
-      window.owncoder.cancelUpload(request.requestId);
+      if (!request.local) window.owncoder.cancelUpload(request.requestId);
     }
     requests.current.clear();
   }, []);
@@ -67,24 +66,10 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
     });
   }, [draftKey]);
 
-  const objectUrls = useMemo(() => {
-    const map = new Map<File, string>();
-    for (const item of attachments) {
-      if (item.file.type.startsWith("image/")) map.set(item.file, URL.createObjectURL(item.file));
-    }
-    return map;
-  }, [attachments]);
-
-  useEffect(() => {
-    return () => {
-      for (const url of objectUrls.values()) URL.revokeObjectURL(url);
-    };
-  }, [objectUrls]);
-
+  // 仅在准备成功后显示预览。
   const attachmentImageSrc = useCallback(
-    (item: AttachmentItem) =>
-      item.status === "success" && item.result?.url ? item.result.url : objectUrls.get(item.file) ?? null,
-    [objectUrls],
+    (item: AttachmentItem) => (item.status === "success" && item.result?.url ? item.result.url : null),
+    [],
   );
 
   const uploadStatus: AttachmentsApi["uploadStatus"] = attachments.some((item) => item.status === "uploading")
@@ -104,7 +89,8 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
       }
       const pending: AttachmentItem = { id: failed?.id ?? crypto.randomUUID(), file, status: "uploading" };
       cancelRequest(pending.id);
-      const request = { requestId: crypto.randomUUID(), cancelled: false };
+      const image = file.type.startsWith("image/");
+      const request = { requestId: crypto.randomUUID(), cancelled: false, local: image };
       requests.current.set(pending.id, request);
       setAttachments((items) => failed
         ? items.map((item) => item === failed ? pending : item)
@@ -117,10 +103,19 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
 
         let attachment: ChatAttachmentDto;
 
-        if (isAnthropicProtocol) {
-          // Anthropic 协议：转 base64
-          const arrayBuffer = await file.arrayBuffer();
-          const base64 = btoa(new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), ""));
+        request.local = image || !!isAnthropicProtocol;
+        if (request.local) {
+          if (image && file.size > 128 * 1024 * 1024) throw new Error("图片不能超过 128 MiB");
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          if (request.cancelled) return;
+          if (image && !bytes.length) throw new Error("图片为空");
+          // 每块按 3 字节对齐，避免中间产生 Base64 填充或展开超长参数。
+          const chunkSize = 3 * 8192;
+          const chunks: string[] = [];
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            chunks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + chunkSize))));
+          }
+          const base64 = chunks.join("");
           const dataUrl = `data:${file.type || "application/octet-stream"};base64,${base64}`;
           attachment = {
             name: file.name,
@@ -129,7 +124,7 @@ export function useAttachments(availableModels: AvailableModel[], providers: Pro
             size: file.size,
           };
         } else {
-          // 非 Anthropic 协议：上传图片
+          // 其他文件仍交给上传服务。
           const data = new Uint8Array(await file.arrayBuffer());
           const response: UploadFileResponse = await window.owncoder.uploadFile({ requestId: request.requestId, name: file.name, type: file.type, data, provider: UPLOAD_PROVIDER_IDS[0] });
           if (!response.ok) {

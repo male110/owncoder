@@ -113,6 +113,42 @@ describe("mergeHistoryPage", () => {
     expect(refreshed.turns).toEqual(merged.turns);
   });
 
+  it("停止后首页缺少被中止轮时，中止轮留在原位置，不得排到之后完成的轮次之后", () => {
+    const earlier = round("t1", "q1", "a1");
+    // 停止后 runtime 尾部：中止回复与写给 LLM 的中断标记行都归属 t2
+    const stopped: ChatTurnDto[] = [
+      { role: "user", turnId: "t2", content: "q2" },
+      { role: "assistant", content: "部分回复\n\n[用户已中止]" },
+      { role: "user", turnId: "t2", content: "[中断]", metadata: { source: "interrupt_marker", aborted: true } },
+    ];
+    const latest = round("t3", "q3", "a3");
+    const current = [...earlier, ...stopped, ...latest];
+    // 首页在被中止轮落盘前读取：只带回 t1 与之后完成的 t3
+    const page = [...earlier, ...latest];
+
+    const merged = mergeHistoryPage(current, page, "latest");
+    expect(merged.turns.map((t) => t.content)).toEqual([
+      "q1", "a1", "q2", "部分回复\n\n[用户已中止]", "[中断]", "q3", "a3",
+    ]);
+    expect(merged.turns.every((t) => t.turnId === "t1" || t.turnId === "t2" || t.turnId === "t3")).toBe(true);
+    expect(merged.hasOlderPages).toBe(false);
+  });
+
+  it("停止后本地最新轮比页面更完整时，原位替换也不得把页面缺失的中止轮甩到末尾", () => {
+    const earlier = round("t1", "q1", "a1");
+    const stopped = round("t2", "q2", "[用户已中止]");
+    const latest: ChatTurnDto[] = [
+      { role: "user", turnId: "t3", content: "q3" },
+      { role: "assistant", turnId: "t3", content: "过程" },
+      { role: "assistant", turnId: "t3", content: "a3" },
+    ];
+    const current = [...earlier, ...stopped, ...latest];
+    const page = [...earlier, ...round("t3", "q3", "a3")];
+
+    const merged = mergeHistoryPage(current, page, "latest");
+    expect(merged.turns).toEqual([...earlier, ...stopped, ...latest]);
+  });
+
   it("页面版尾轮没有真实 assistant 行时，保留 runtime 版的真实回复", () => {
     const current: ChatTurnDto[] = [
       ...round("t1", "q1", "a1"),

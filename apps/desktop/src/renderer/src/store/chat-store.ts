@@ -331,9 +331,20 @@ export function mergeHistoryPage(
   const out: ChatTurnDto[] = [];
   let hasOlderPages = false;
   let inserted = false;
+  // 页面缺失的本地行（例如首页读取时仍在 running、尚未落盘的被中止轮）暂存，
+  // 不能直接追加到整页之后：它们在本地排在某个页面轮之前，就仍应排在它之前。
+  let held: ChatTurnDto[] = [];
+  const flushHeldBefore = (turnId: string) => {
+    if (held.length === 0) return;
+    const at = out.findIndex((row) => row.turnId === turnId);
+    if (at < 0) out.push(...held);
+    else out.splice(at, 0, ...held);
+    held = [];
+  };
   for (let i = 0; i < base.length; i++) {
     const t = base[i]!;
     if (inPage(t)) {
+      if (inserted) flushHeldBefore(t.turnId!);
       if (!inserted) {
         if (keepBaseNewest) {
           // 首页可能已有更新的轮次，较完整的本地轮只能在原位置替换一次。
@@ -357,9 +368,14 @@ export function mergeHistoryPage(
       // 页面之前的行：有 turnId 的是已加载的更早页；没有 turnId 的可能是
       // 尚未盖章的上一轮。Stop 后首页若从当前轮才重叠，丢掉这些行会让上一轮消失。
       if (t.turnId) hasOlderPages = true;
+      out.push(t);
+      continue;
     }
-    out.push(t);
+    if (inserted) held.push(t);
+    else out.push(t);
   }
+  // 本地尾部比首页更新的行（乐观行、正在执行或刚被中止的轮）仍排在页面之后。
+  out.push(...held);
   return { turns: out, hasOlderPages };
 }
 

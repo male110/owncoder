@@ -21,7 +21,12 @@ export const MAX_TOOL_LOOP_NUDGES = 1;
 /** 迭代开始时检查终止条件；首轮（i === 0）跳过。 */
 export async function handleTerminationCheck(ctx: ReActLoopContext, i: number): Promise<ReActReturn | null> {
   if (i <= 0) return null;
-  const terminationResult = checkTermination(ctx.loopState, ctx.terminationConfig);
+  // 协议引导后的纯文本不是最终答复；仍由 checkTermination 检查硬预算。
+  const awaitingTextToolCall = ctx.textToolNudgeCount > 0 && ctx.loopState.toolCallHistory.length === 0;
+  const terminationResult = checkTermination(
+    awaitingTextToolCall ? { ...ctx.loopState, lastContent: "", consecutiveTextOnlyTurns: 0 } : ctx.loopState,
+    ctx.terminationConfig,
+  );
   if (!terminationResult.shouldTerminate) return null;
   // 工具循环（同工具+参数+结果连续相同）：先提醒模型换策略并再给一次机会，而不是
   // 直接以 interrupted 终止。一轮 loop 内最多提醒 MAX_TOOL_LOOP_NUDGES 次；

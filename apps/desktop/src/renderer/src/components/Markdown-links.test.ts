@@ -45,6 +45,28 @@ describe("超链接点击", () => {
     },
   );
 
+  it("打开 Windows #L 行号引用时只传实际文件路径并定位行号", () => {
+    const href = "F:\\vibcoding\\codex-plus\\crates\\core-plus\\src\\react.rs#L288";
+    const { link, onOpenFile } = linkFor(href);
+    const preventDefault = vi.fn();
+    link.props.onClick!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenFile).toHaveBeenCalledWith("F:/vibcoding/codex-plus/crates/core-plus/src/react.rs", 288, undefined);
+  });
+
+  it.each([
+    ["src/react.rs#L288", "src/react.rs", 288],
+    ["src/react.rs#L0", "src/react.rs#L0", undefined],
+    ["src/react.rs#L1000001", "src/react.rs#L1000001", undefined],
+    ["src/a#b.rs", "src/a#b.rs", undefined],
+    ["src/a#b.rs#L288", "src/a#b.rs", 288],
+  ])("只拆分有效的末尾 #L 行号：%s", (href, path, line) => {
+    const { link, onOpenFile } = linkFor(href);
+    link.props.onClick!({ preventDefault: vi.fn() });
+    if (line === undefined) expect(onOpenFile).toHaveBeenCalledWith(path);
+    else expect(onOpenFile).toHaveBeenCalledWith(path, line, undefined);
+  });
+
   it("拆分 Windows 本地文件链接末尾的行号和列号", () => {
     const href = "E:/owncoder/packages/core/src/harness/loop/react-prompt.test.ts:32:10";
     const onOpenFile = vi.fn();

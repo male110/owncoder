@@ -23,18 +23,24 @@ vi.mock("react", async (original) => ({
   useEffect: () => {},
 }));
 
+let apiFormat = "";
 function render(key = "A") {
   cursor = 0;
-  return useAttachments([], [], key);
+  if (!apiFormat) return useAttachments([], [], key);
+  return useAttachments(
+    [{ providerId: "test" }] as Parameters<typeof useAttachments>[0],
+    [{ id: "test", apiFormat }] as Parameters<typeof useAttachments>[1], key
+  );
 }
 
-function select(key = "A") {
-  const target = { files: [new File(["test"], "a.png", { type: "image/png" })], value: "" };
+function select(key = "A", file = new File(["test"], "a.txt", { type: "text/plain" })) {
+  const target = { files: [file], value: "" };
   render(key).onFileSelected({ target, currentTarget: target } as unknown as React.ChangeEvent<HTMLInputElement>);
 }
 
 afterEach(() => {
   slots.length = 0;
+  apiFormat = "";
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -91,7 +97,42 @@ it("上传中切换会话，发送与清理只使用当前草稿", async () => {
   expect(render().attachments.map((item) => item.result?.url)).toEqual(["https://example.org/a.png"]);
 });
 
-it("移除上传中的图片后，异步失败不恢复附件", async () => {
+it.each(["openai-chat", "openai-responses", "google-gemini", "anthropic-messages"])("%s 图片准备完成才显示预览，不调用上传", async (format) => {
+  apiFormat = format;
+  const uploadFile = vi.fn();
+  vi.stubGlobal("window", { owncoder: { uploadFile } });
+  select("A", new File(["test"], "a.png", { type: "image/png" }));
+  expect(render().attachmentImageSrc(render().attachments[0])).toBeNull();
+  await vi.waitFor(() => expect(render().attachmentImageSrc(render().attachments[0])).toBe("data:image/png;base64,dGVzdA=="));
+  expect(uploadFile).not.toHaveBeenCalled();
+});
+
+it("本地读取失败后可重试，成功生成图片且不上传", async () => {
+  const uploadFile = vi.fn();
+  vi.stubGlobal("window", { owncoder: { uploadFile } });
+  const file = new File(["test"], "a.png", { type: "image/png" });
+  vi.spyOn(file, "arrayBuffer").mockRejectedValueOnce(new Error("读取失败"));
+  select("A", file);
+  expect(render().attachments[0].status).toBe("uploading");
+  await vi.waitFor(() => expect(render().attachments[0].status).toBe("error"));
+  await render().retryUpload(render().attachments[0]);
+  expect(render().attachments[0]).toMatchObject({ status: "success", result: {
+    name: "a.png", mimeType: "image/png", size: 4, url: "data:image/png;base64,dGVzdA=="
+  } });
+  expect(uploadFile).not.toHaveBeenCalled();
+});
+
+it("移除读取中的图片后不恢复附件", async () => {
+  const cancelUpload = vi.fn();
+  vi.stubGlobal("window", { owncoder: { cancelUpload } });
+  select("A", new File(["test"], "a.png", { type: "image/png" }));
+  render().removeAttachment(render().attachments[0]);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(render().attachments).toEqual([]);
+  expect(cancelUpload).not.toHaveBeenCalled();
+});
+
+it("移除上传中的文件后，异步失败不恢复附件", async () => {
   const uploadFile = vi.fn().mockRejectedValue(new Error("失败"));
   vi.stubGlobal("window", { owncoder: { uploadFile, cancelUpload: vi.fn() } });
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");

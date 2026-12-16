@@ -55,6 +55,13 @@ function splitFileLine(href: string): { href: string; line?: number; column?: nu
   const trimmed = href.trim();
   const basenameStart = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1;
   const basename = trimmed.slice(basenameStart);
+  const lineAnchor = basename.match(/^(.+)#L([1-9]\d*)$/);
+  if (lineAnchor) {
+    const line = Number(lineAnchor[2]);
+    if (Number.isSafeInteger(line) && line <= 1000000) {
+      return { href: trimmed.slice(0, basenameStart + lineAnchor[1]!.length), line };
+    }
+  }
   const separator = basename.indexOf(":");
   if (separator <= 0) return { href: trimmed };
 

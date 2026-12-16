@@ -10,7 +10,8 @@ import { writeEventLog } from "@owncoder/llm";
 import { logReasoningStep, selectNextStep } from "../agent-reasoning.ts";
 import { selectNextPendingTask, type TaskFailureKind } from "../../plans.ts";
 import { resetOutputTrackingForNewTask, updateStateAfterResponse } from "./termination.ts";
-import { shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
+import { forcedFinalReportWithStatus } from "./react-forced-report.ts";
+import { looksLikeContinuationIntent, shouldInjectPostToolTextNudge } from "./continuation-intent.ts";
 import { isExplorationComplete } from "./react-steps.ts";
 import { attributeVerificationFailure, classifyFailureReport, isolateMessagesForNextTask } from "./task-reports.ts";
 import { buildUpstreamRelay } from "./upstream-relay.ts";
@@ -29,6 +30,38 @@ import { SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
 
 /** 工具执行后纯文本 nudge 的最大注入次数（一旦消耗不回退）。 */
 const maxPostToolTextNudges = 2;
+const maxTextToolNudges = 2;
+
+function missingToolParameters(parameters: Record<string, unknown>): string[] {
+  const properties = parameters.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return [];
+  return Array.isArray(parameters.required)
+    ? parameters.required.filter((name): name is string => typeof name === "string")
+    : [];
+}
+
+function textToolInstruction(ctx: ReActLoopContext): string {
+  const available = ctx.toolsFinal.filter((tool) =>
+    !ctx.opts.allowedTools || ctx.opts.allowedTools.includes(tool.function.name));
+  const list = available.map((tool) => {
+    const required = missingToolParameters(tool.function.parameters);
+    return `- ${tool.function.name}: ${tool.function.description}; required parameters: ${required.join(", ") || "none"}`;
+  }).join("\n");
+  const example = available[0]!;
+  const args = Object.fromEntries(missingToolParameters(example.function.parameters).map((key) => [key, "<value>"]));
+  return `This task requires tool evidence, but your last response contained no executable tool call.\n` +
+    `Available tools (use only these):\n${list}\n` +
+    `To call a tool using text, output exactly: <tool_call name="${example.function.name}">${JSON.stringify(args)}</tool_call>\n` +
+    `Replace placeholder values with real arguments. Do not describe a tool call in prose.`;
+}
+
+function partialExploreReport(text: string): string {
+  const sections = /^\s*Searched\s*:?\s*\r?\n[\s\S]*?^\s*Findings\s*:?\s*\r?\n[\s\S]*?^\s*Gaps\s*:?\s*\r?\n[\s\S]+/im;
+  const valid = sections.test(text) && /no (?:tools?|search|files?)\b/i.test(text)
+    && /no verified findings/i.test(text) && !/\b(?:read|searched|found)\s+(?:the\s+)?(?:file|code|repository)\b/i.test(text);
+  return `[Explore partial result: no tools were executed; findings are unverified]\n\n` +
+    (valid ? text : `Searched\n- None (no tool calls were executed).\n\nFindings\n- No verified findings.\n\nGaps\n- The requested investigation was not performed.`);
+}
 
 export type TextBranchOutcome =
   | { kind: "continue" }
@@ -144,6 +177,51 @@ export async function handleTextResponse(
         "Do not stop after a single tool call unless the entire task is finished.",
     });
     return { kind: "continue" };
+  }
+
+  const noToolEvidence = ctx.loopState.toolCallHistory.length === 0;
+  const needsTool = noToolEvidence && !ctx.documentDelivered && !ctx.handoffRequested
+    && (ctx.opts.exploreLoop === true || (ctx.taskDriven && !!ctx.currentTask
+      && (ctx.textToolNudgeCount > 0 || looksLikeContinuationIntent(content))));
+  const allowed = ctx.toolsFinal.filter((tool) =>
+    !ctx.opts.allowedTools || ctx.opts.allowedTools.includes(tool.function.name));
+  if (needsTool && !(ctx.opts.signal ?? ctx.toolCtx.signal)?.aborted) {
+    const canNudge = allowed.length > 0 && ctx.textToolNudgeCount < maxTextToolNudges
+      && i + 1 < ctx.terminationConfig.maxIterations
+      && ctx.loopState.totalToolCalls < ctx.terminationConfig.maxTotalToolCalls;
+    if (canNudge) {
+      ctx.textToolNudgeCount++;
+      updateStateAfterResponse(ctx.loopState, {
+        content, toolCalls: [], finishReason: finishReason ?? "stop",
+        tokens: responseUsage.totalTokens,
+        cost: (responseUsage.promptTokens / 1000) * 0.002 + (responseUsage.completionTokens / 1000) * 0.01,
+      });
+      if (content.trim()) ctx.history.push({ role: "assistant", content });
+      ctx.messages.push({ role: "system", content: textToolInstruction(ctx) });
+      return { kind: "continue" };
+    }
+    // 引导无效时只尝试一次无工具总结；原始纯文本不能充当已验证调查。
+    if (ctx.opts.exploreLoop !== true) {
+      ctx.history.push({ role: "assistant", content });
+      return { kind: "return", result: finalizeTerminal(ctx, {
+        lastAssistant: content, aborted: false, blocked: true,
+        blockedReason: "No tool call was made after text-tool guidance", correctionCount: ctx.correctionCount,
+      }, "failed") };
+    }
+    ctx.lastAssistant = content;
+    const forced = await forcedFinalReportWithStatus(ctx, "no tool evidence",
+      "Return exactly three sections: Searched, Findings, Gaps. State that no tools or searches were executed and there are no verified findings. Do not invent files, searches or results.");
+    if ((ctx.opts.signal ?? ctx.toolCtx.signal)?.aborted) {
+      return { kind: "return", result: finalizeTerminal(ctx, {
+        lastAssistant: content, aborted: true, correctionCount: ctx.correctionCount,
+      }, "interrupted") };
+    }
+    const report = partialExploreReport(forced.fromModel ? forced.text : "");
+    ctx.history.push({ role: "assistant", content: report });
+    return { kind: "return", result: finalizeTerminal(ctx, {
+      lastAssistant: report, aborted: false, blocked: true,
+      blockedReason: "Explore produced no tool evidence", correctionCount: ctx.correctionCount,
+    }, "failed") };
   }
 
   // 任务驱动路径：纯文本报告即当前任务的终态判定。

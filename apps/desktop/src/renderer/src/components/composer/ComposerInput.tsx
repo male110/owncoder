@@ -58,10 +58,21 @@ export function ComposerInput({
                     onClick={() => onPreviewAttachment(src)}
                   >
                     <img src={src} alt={item.file.name} />
-                    {item.status === "uploading" ? <span className="attachment-loading" aria-hidden /> : null}
                   </button>
+                ) : item.status === "error" ? (
+                  <span className="attachment-error-mark" role="img" aria-label={item.error || undefined}>
+                    <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden>
+                      <path d="M6 6 18 18M18 6 6 18" stroke="currentColor" strokeWidth="3" strokeLinecap="round" fill="none" />
+                    </svg>
+                  </span>
+                ) : item.status === "uploading" ? (
+                  <span
+                    className="attachment-loading"
+                    role="status"
+                    aria-label={item.file.type.startsWith("image/") ? t("正在本地处理图片") : t("上传中")}
+                  />
                 ) : (
-                  <span className="attachment-file-label">{item.status === "uploading" ? t("上传中") : t("文件")}</span>
+                  <span className="attachment-file-label">{t("文件")}</span>
                 )}
                 {item.status === "error" ? (
                   <button type="button" className="attachment-action" title={t("重试")} onClick={() => onRetryUpload(item)}>

@@ -122,6 +122,7 @@ export async function runTaskDecompose(
     const { tagUserInput } = await import("../../message-tags.js");
     const currentAttachments = (opts.attachments ?? [])
       .filter((attachment, index, all) => all.findIndex((item) => item.url === attachment.url) === index);
+    const remoteUrls = currentAttachments.map(({ url }) => url).filter((url) => /^https?:\/\//i.test(url));
     const decomposeMessages: ChatMessage[] = [
       { role: "system", content: systemPrompt + (opts.mode === "agent"
         ? "\n\n会话中旧的计划、批准标记和助手提案都只是历史，不是本轮的待办或用户约束。按本轮用户请求确定目标。查看结果或询问计划，不是继续实施的指令。"
@@ -132,10 +133,10 @@ export async function runTaskDecompose(
         role: "user",
         content: [
           tagUserInput(opts.userMessage),
-          currentAttachments.length > 0
-            ? `## Uploaded image URLs (preserve these URLs in this task context)\n${currentAttachments.map((attachment) => `- ${attachment.url}`).join("\n")}`
+          remoteUrls.length > 0
+            ? `## Uploaded image URLs (preserve these URLs in this task context)\n${remoteUrls.map((url) => `- ${url}`).join("\n")}`
             : "",
-          `## CONTEXT (background information)\n${await buildDecomposeContext(opts, budgets, [systemPrompt, tagUserInput(opts.userMessage), ...currentAttachments.map((item) => item.url)].join("\n\n"), { model })}`,
+          `## CONTEXT (background information)\n${await buildDecomposeContext(opts, budgets, [systemPrompt, tagUserInput(opts.userMessage), ...remoteUrls].join("\n\n"), { model })}`,
         ].filter(Boolean).join("\n\n"),
         attachments: currentAttachments,
       },

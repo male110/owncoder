@@ -8,6 +8,8 @@
  * 编排层保留"跳过剩余调用"循环——它必须在压缩与中止检查之后运行，
  * 因此本模块返回 nextTi 与 openaiCalls 供编排层按原顺序补记。
  */
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve, relative } from "node:path";
 import type { ChatMessage, ToolCall } from "@owncoder/llm";
 import { executeTool } from "../execute.ts";
 import { classifyRecoveryError } from "../recovery.ts";
@@ -174,7 +176,36 @@ async function runOne(
   return { call, id, result };
 }
 
-function recordResult(
+export const TOOL_RESULT_MESSAGE_MAX_CHARS = 20_000;
+
+export function shrinkToolResultContent(content: string, maxChars = TOOL_RESULT_MESSAGE_MAX_CHARS): string {
+  const marker = "\n…[tool result truncated]…\n";
+  if (content.length <= maxChars) return content;
+  const available = Math.max(0, maxChars - marker.length);
+  const head = Math.ceil(available / 2);
+  const tail = available - head;
+  return `${content.slice(0, head)}${marker}${tail ? content.slice(-tail) : ""}`;
+}
+
+async function contentForToolMessage(ctx: ReActLoopContext, id: string, output: string): Promise<string> {
+  if (output.length <= TOOL_RESULT_MESSAGE_MAX_CHARS) return output;
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 100) || "tool-call";
+  const root = ctx.toolCtx.workspaceRoot;
+  const artifactDir = resolve(root, ".owncoder", "tool-outputs", "sessions", ctx.opts.sessionId);
+  const artifactPath = resolve(artifactDir, `${safeId}.txt`);
+  const relativePath = relative(root, artifactPath).replaceAll("\\", "/");
+  let note = `Original output: ${output.length} characters. Full output: ${relativePath}.`;
+  try {
+    await mkdir(artifactDir, { recursive: true });
+    await writeFile(artifactPath, output, "utf8");
+  } catch (error) {
+    note = `Original output: ${output.length} characters. Full output persistence failed: ${String(error)}.`;
+  }
+  const budget = Math.max(0, TOOL_RESULT_MESSAGE_MAX_CHARS - note.length - 20);
+  return `${shrinkToolResultContent(output, budget)}\n\n${note}`;
+}
+
+async function recordResult(
   ctx: ReActLoopContext,
   exec: ToolExecIterationState,
   r: {
@@ -182,13 +213,12 @@ function recordResult(
     id: string;
     result: Awaited<ReturnType<typeof executeTool>>;
   },
-): void {
+): Promise<void> {
   const toolMessage: ChatMessage = {
     role: "tool",
     tool_call_id: r.id,
     name: r.call.name,
-    // 工具出口已完成脱敏；模型消息直接保留完整结果。
-    content: r.result.output,
+    content: await contentForToolMessage(ctx, r.id, r.result.output),
     is_error: !r.result.ok,
   };
   ctx.messages.push(toolMessage);
@@ -534,18 +564,18 @@ export async function executeIterationTools(
       }
       if (batch.length === 1) {
         const result = await runOne(ctx, exec, i, calls, openaiCalls, batch[0]!);
-        if (result) recordResult(ctx, exec, result);
+        if (result) await recordResult(ctx, exec, result);
       } else {
         const results = await Promise.allSettled(batch.map((idx) => runOne(ctx, exec, i, calls, openaiCalls, idx)));
         const failed = results.find((result) => result.status === "rejected");
         if (failed && !signal?.aborted) throw failed.reason;
         for (const result of results) {
-          if (result.status === "fulfilled" && result.value) recordResult(ctx, exec, result.value);
+          if (result.status === "fulfilled" && result.value) await recordResult(ctx, exec, result.value);
         }
       }
     } else {
       const result = await runOne(ctx, exec, i, calls, openaiCalls, ti);
-      if (result) recordResult(ctx, exec, result);
+      if (result) await recordResult(ctx, exec, result);
       ti++;
     }
   }

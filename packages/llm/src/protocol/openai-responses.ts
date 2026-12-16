@@ -1,18 +1,19 @@
 import type { ChatChoiceMessage, ChatMessage, ChatResponse, ToolCall } from "../types.js";
 import type { ListedModel, ModelListPage, ProtocolCodec, ProtocolEncodeInput, StreamHandlers, StreamParser } from "./types.js";
 import { normalizeApiBaseUrl } from "./url.js";
+import { attachmentText, isOpenAIImage } from "./openai-attachment.js";
 
 function messageContent(message: ChatMessage): unknown {
   if (!message.attachments?.length || message.role !== "user") return message.content ?? "";
   const content: Array<Record<string, unknown>> = [];
   if (message.content) content.push({ type: "input_text", text: message.content });
   for (const attachment of message.attachments) {
-    if (attachment.mimeType.toLowerCase().startsWith("image/") && /^https?:\/\//i.test(attachment.url)) {
+    if (isOpenAIImage(attachment)) {
       content.push({ type: "input_image", image_url: attachment.url, detail: "auto" });
     } else {
       content.push({
         type: "input_text",
-        text: `[文件附件] ${attachment.name} (${attachment.mimeType || "application/octet-stream"}): ${attachment.url}`,
+        text: attachmentText(attachment),
       });
     }
   }

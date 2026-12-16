@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { executeTool } from "../execute.ts";
 import { createLoopState } from "./termination.ts";
 import { executeIterationTools, recordSkippedCall } from "./react-tool-exec.ts";
@@ -7,11 +10,12 @@ import type { TurnEvent } from "./types.ts";
 
 vi.mock("../execute.ts", () => ({ executeTool: vi.fn() }));
 
-function makeContext() {
+function makeContext(workspaceRoot = process.cwd()) {
   const events: TurnEvent[] = [];
   const ctx = {
     opts: { mode: "agent", userMessage: "Read the file", sessionId: "read-test", onEvent: (event: TurnEvent) => events.push(event) },
-    toolCtx: { workspaceRoot: process.cwd() },
+    toolCtx: { workspaceRoot },
+
     messages: [],
     history: [],
     decisionSummaries: [],
@@ -46,6 +50,31 @@ async function call(ctx: ReActLoopContext, name: string, args: Record<string, un
 }
 
 describe("ReAct 执行阶段 dispatch_agent 派发", () => {
+  it("超大输出持久化完整内容并仅向模型暴露有界首尾摘要", async () => {
+    const root = await mkdtemp(join(tmpdir(), "owncoder-tool-output-"));
+    try {
+      const { ctx } = makeContext(root);
+      const output = `HEAD-${"x".repeat(25_000)}-TAIL`;
+      vi.mocked(executeTool).mockResolvedValueOnce({ ok: true, output });
+      const result = await call(ctx, "read_file", {}, 0);
+      const message = ctx.messages.find((entry) => entry.role === "tool");
+      expect(message?.content?.length).toBeLessThanOrEqual(20_000);
+      expect(message?.content).toContain("HEAD-");
+      expect(message?.content).toContain("TAIL");
+      expect(message?.content).toContain(".owncoder/tool-outputs/sessions/read-test/call-0.txt");
+      expect(result.executedToolResults[0]?.toolResult.output).toBe(output);
+      await expect(readFile(resolve(root, ".owncoder/tool-outputs/sessions/read-test/call-0.txt"), "utf8")).resolves.toBe(output);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("普通长度输出保持原样", async () => {
+    const { ctx } = makeContext();
+    vi.mocked(executeTool).mockResolvedValueOnce({ ok: true, output: "ordinary\noutput" });
+    await call(ctx, "read_file", {}, 0);
+    expect(ctx.messages.find((entry) => entry.role === "tool")?.content).toBe("ordinary\noutput");
+  });
   beforeEach(() => vi.clearAllMocks());
 
   it('dispatch_agent agent_type="Explore" 正常派发', async () => {

@@ -20,6 +20,7 @@ export const en = {
   "图片预览": "Image preview",
   "点击预览": "Click to preview",
   "上传中": "Uploading",
+  "正在本地处理图片": "Preparing image locally",
   "上传文件": "Upload file",
   "上传图片或文件": "Upload images or files",
   "文件": "File",
