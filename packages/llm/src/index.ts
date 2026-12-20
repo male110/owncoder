@@ -1084,7 +1084,7 @@ export async function chatCompletion(
     try {
       try {
         cs.signal.throwIfAborted();
-        const res = await fetch(url, {
+        const res = await fetchLlm(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, false),
           body: payload,
@@ -1333,7 +1333,7 @@ export async function chatCompletionStream(
       let errorBody = "";
       try {
         cs.signal.throwIfAborted();
-        res = await fetch(url, {
+        res = await fetchLlm(url, {
           method: "POST",
           headers: requestHeaders(codec, apiKey, true),
           body: payload,
@@ -1691,4 +1691,16 @@ export async function chatCompletionStream(
 
   // 所有重试都失败后，应该不会到达这里
   throw new Error("Stream request failed after all retries");
+}
+
+// 由宿主注入模型专用传输，不改变其他模块的网络行为。
+type LlmFetch = (url: string, init: RequestInit) => Promise<Response>;
+let transport: LlmFetch | undefined;
+
+export function setLlmFetch(value: LlmFetch | undefined): void {
+  transport = value;
+}
+
+export function fetchLlm(url: string, init: RequestInit): Promise<Response> {
+  return transport ? transport(url, init) : fetch(url, init);
 }

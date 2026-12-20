@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCompatibilityAdapter } from "@owncoder/core";
+import { setLlmFetch } from "@owncoder/llm";
+import { createLlmFetch } from "./llm-proxy";
 import { SettingsStore } from "./settings-store";
 import { RecentStore } from "./recent-store";
 import { ensureDefaultWorkspace, migrateWorkspaceDotDir } from "./default-workspace";
@@ -134,6 +136,10 @@ const chatBufferRef: { removeSession: (sessionId: string | null) => void; flushA
 settingsStore.reload();
 const recentStore = new RecentStore(userDataDir);
 const secretsStore = new SecretsStore(userDataDir);
+setLlmFetch(createLlmFetch(
+  () => settingsStore.getEffective().llmProxy,
+  (entry) => secretsStore.readProxy(entry),
+));
 
 const session = createCompatibilityAdapter();
 

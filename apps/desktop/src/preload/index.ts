@@ -609,7 +609,7 @@ export interface DesktopApi {
   rebuildIndex: () => Promise<IndexStatus>;
   openPath: (path: string) => Promise<string>;
   getSettings: () => Promise<SettingsSnapshotDto>;
-  saveSettings: (config: SystemWorkflowConfig) => Promise<SettingsSnapshotDto>;
+  saveSettings: (config: SystemWorkflowConfig, proxyCredentials?: Record<string, import("@owncoder/settings").ProxyCredentials>) => Promise<SettingsSnapshotDto>;
   exportModelSettings: () => Promise<{ status: "success" | "cancelled"; filePath?: string; count?: number }>;
   importModelSettings: () => Promise<
     | { status: "cancelled" }
@@ -805,7 +805,7 @@ const api: DesktopApi = {
   rebuildIndex: () => ipcRenderer.invoke("index:rebuild"),
   openPath: (path) => ipcRenderer.invoke("shell:openPath", path),
   getSettings: () => ipcRenderer.invoke("settings:get"),
-  saveSettings: (config) => ipcRenderer.invoke("settings:save", config),
+  saveSettings: (config, proxyCredentials) => ipcRenderer.invoke("settings:save", config, proxyCredentials),
   exportModelSettings: () => ipcRenderer.invoke("settings:exportModels"),
   importModelSettings: () => ipcRenderer.invoke("settings:importModels"),
   restoreFactorySettings: () => ipcRenderer.invoke("settings:restoreFactory"),

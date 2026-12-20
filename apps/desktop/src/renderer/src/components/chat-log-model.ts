@@ -158,10 +158,8 @@ export function buildLogBlocks(
     rounds[rounds.length - 1]!.push(t);
   }
 
-  const lastRoundActive = sending;
-
   rounds.forEach((round, ri) => {
-    const active = ri === rounds.length - 1 && lastRoundActive;
+    const active = ri === rounds.length - 1 && sending;
     const owner = round.find((t) => t.role === "user");
     // Runtime and legacy histories may only stamp the user row.
     const withOwner = (t: ChatTurnDto): ChatTurnDto =>
@@ -186,7 +184,7 @@ export function buildLogBlocks(
       if (decomposeTurn) out.push({ kind: "decompose", turn: withOwner(decomposeTurn) });
     };
 
-    if (active || finalIdx < 0) {
+    if ((active && _liveEventCount > 0) || finalIdx < 0) {
       for (const t of round) {
         if (t.role === "user") {
           out.push({ kind: "user", turn: withOwner(t) });

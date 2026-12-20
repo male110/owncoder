@@ -1,4 +1,5 @@
-import { useCallback, useState } from "react";
+import { useCallback, useContext, useState } from "react";
+import { ModelListBlocked } from "./llm-proxy";
 import { listedModelToEntry, type ApiFormat, type Provider } from "@owncoder/settings";
 import { useI18n } from "../i18n";
 
@@ -17,6 +18,7 @@ export function NewProviderForm({
   const [fetchError, setFetchError] = useState("");
   const [showKey, setShowKey] = useState(false);
   const { t: tr } = useI18n();
+  const listBlocked = useContext(ModelListBlocked);
 
   const fetchAndAdd = useCallback(async () => {
     if (!baseUrl.trim()) return;
@@ -129,7 +131,7 @@ export function NewProviderForm({
         <button
           type="button"
           className="primary small"
-          disabled={fetching || !baseUrl.trim()}
+          disabled={listBlocked || fetching || !baseUrl.trim()}
           onClick={() => void fetchAndAdd()}
         >
           {fetching ? tr("获取中...") : tr("获取并添加")}

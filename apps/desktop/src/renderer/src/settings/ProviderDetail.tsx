@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ModelListBlocked } from "./llm-proxy";
 import {
   groupModelsBySeries,
   listedModelToEntry,
@@ -72,6 +73,7 @@ export function ProviderDetail({
   // 获取请求进行中标记：拦截同一 tick 内的重复点击，避免并发请求互相覆盖状态。
   const fetchInFlightRef = useRef(false);
   const { t: tr } = useI18n();
+  const listBlocked = useContext(ModelListBlocked);
 
   // 上一轮记录的平台 id：目录弹窗只在「切换平台」时收起。
   // 挂载首轮不清（autoOpenCatalog 初始即打开）；同平台字段编辑不影响已拉取的目录。
@@ -441,7 +443,7 @@ export function ProviderDetail({
         <button
           type="button"
           className="primary small"
-          disabled={fetching}
+          disabled={listBlocked || fetching}
           onClick={() => void fetchModels()}
         >
           {fetching ? tr("获取中...") : tr("获取所有模型")}

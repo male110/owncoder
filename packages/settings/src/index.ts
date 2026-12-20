@@ -83,7 +83,71 @@ const AvailableModelSchema = z.object({
   displayName: z.string().optional(),
 });
 
+export function isLlmProxyUrl(value: string): boolean {
+  if (!/^(?:https?|socks5):\/\/[^\s/?#@\\]+\/?$/i.test(value)) return false;
+  try {
+    const url = new URL(value.replace(/^socks5:/i, "http:"));
+    if (/^socks5:/i.test(value) && !/:\d+\/?$/.test(value)) return false;
+    return !!url.hostname && url.port !== "0" && !value.replace(/\/$/, "").endsWith(":");
+  } catch {
+    return false;
+  }
+}
+
+export const ProxyCredentialsSchema = z.object({
+  username: z.string().min(1).refine((s) => !/[\r\n\0]/.test(s) && new TextEncoder().encode(s).length <= 255),
+  password: z.string().min(1).refine((s) => !/[\r\n\0]/.test(s) && new TextEncoder().encode(s).length <= 255),
+}).strict();
+export type ProxyCredentials = z.infer<typeof ProxyCredentialsSchema>;
+
+export const ProxyEndpointSchema = z.object({
+  id: z.string().uuid(),
+  protocol: z.enum(["http", "https", "socks5"]),
+  host: z.string().min(1).refine((host) => {
+    if (/[\s/?#@\\%\x00-\x1f]/.test(host)) return false;
+    try {
+      const url = new URL(`http://${host}:1234`);
+      return !!url.hostname && url.port === "1234";
+    } catch {
+      return false;
+    }
+  }),
+  port: z.number().int().min(1).max(65535),
+  authId: z.string().uuid().optional(),
+}).strict();
+export type ProxyEndpoint = z.infer<typeof ProxyEndpointSchema>;
+
+export function proxyAddress(p: ProxyEndpoint): string {
+  return `${p.protocol}://${p.host}:${p.port}`;
+}
+
+export const LlmProxySchema = z.object({
+  enabled: z.boolean(),
+  url: z.string().trim(),
+  entries: z.array(ProxyEndpointSchema).optional(),
+  selectedId: z.string().uuid().optional(),
+}).refine(({ enabled, url, entries, selectedId }) => {
+  if (!entries) return !selectedId && ((!enabled && !url) || isLlmProxyUrl(url));
+  if (!entries.length) return !enabled && !url && !selectedId;
+  const selected = entries.find((p) => p.id === selectedId);
+  return new Set(entries.map((p) => p.id)).size === entries.length && !!selected && proxyAddress(selected) === url;
+}, { message: "代理地址或选中项无效" });
+
+// 旧配置只在编辑时转为列表，读取时不重写用户文件。
+export function proxyEntries(config?: z.infer<typeof LlmProxySchema>): ProxyEndpoint[] {
+  if (config?.entries) return config.entries;
+  if (!config?.url) return [];
+  const url = new URL(config.url);
+  const protocol = url.protocol.slice(0, -1) as ProxyEndpoint["protocol"];
+  return [{
+    id: "00000000-0000-4000-8000-000000000001", protocol,
+    host: new URL(config.url.replace(/^socks5:/i, "http:")).hostname,
+    port: Number(url.port || (protocol === "https" ? 443 : 80)),
+  }];
+}
+
 export const SystemWorkflowConfigSchema = z.object({
+  llmProxy: LlmProxySchema.optional(),
   version: z.literal(2),
   providers: z.array(ProviderSchema).default([]),
   selectedModels: z.array(AvailableModelSchema).default([]),
@@ -390,6 +454,7 @@ export function groupModelsBySeries<
  *  plus the legacy `models` field for v1 migration). Kept separate from workflow
  *  so "restore factory" can reset pipelines/prompts without wiping model config. */
 export const ModelSettingsSchema = SystemWorkflowConfigSchema.pick({
+  llmProxy: true,
   providers: true,
   selectedModels: true,
   models: true,
@@ -407,7 +472,7 @@ export const BUILTIN_MODEL_SETTINGS: ModelSettings = ModelSettingsSchema.parse({
 /** Deep-partial overlay for the workflow.json file. Excludes model settings
  *  (providers/selectedModels/legacy models), which live in models.json. */
 export const WorkflowOverlaySchema = SystemWorkflowConfigSchema
-  .omit({ providers: true, selectedModels: true, models: true })
+  .omit({ providers: true, selectedModels: true, models: true, llmProxy: true })
   .deepPartial()
   .extend({ version: z.union([z.literal(1), z.literal(2)]).optional() });
 export type WorkflowOverlay = z.infer<typeof WorkflowOverlaySchema>;
@@ -498,6 +563,7 @@ export function mergeWorkflow(
   // settings (especially provider credentials and selected models).
   const merged: SystemWorkflowConfig = {
     version: 2 as const,
+    llmProxy: modelOverlay?.llmProxy ?? builtin.llmProxy,
     providers: modelOverlay?.providers ?? builtin.providers,
     selectedModels: modelOverlay?.selectedModels ?? builtin.selectedModels,
     modes: {
@@ -578,6 +644,7 @@ export function mergeModelSettings(
   overlay?: ModelSettingsOverlay | null,
 ): ModelSettings {
   return ModelSettingsSchema.parse({
+    llmProxy: overlay?.llmProxy ?? builtin.llmProxy,
     providers: overlay?.providers ?? builtin.providers,
     selectedModels: overlay?.selectedModels ?? builtin.selectedModels,
   });
@@ -588,9 +655,9 @@ export function mergeModelSettings(
 export function splitConfigForPersistence(
   config: SystemWorkflowConfig,
 ): { model: ModelSettingsOverlay; workflow: WorkflowOverlay } {
-  const { version: _v, providers, selectedModels, models: _models, ...rest } = config;
+  const { version: _v, providers, selectedModels, llmProxy, models: _models, ...rest } = config;
   return {
-    model: { version: 2, providers, selectedModels },
+    model: { version: 2, providers, selectedModels, llmProxy },
     workflow: { version: 2, ...rest } as WorkflowOverlay,
   };
 }

@@ -9841,3 +9841,32 @@ button.ghost.model-copy-btn.copied {
 .session-stats-turns span:last-child, .session-stats-selected { color: var(--muted); font-size: 12px; }
 .session-stats-selected { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-left: 2px solid var(--accent); }
 .session-stats-error { color: var(--danger); }
+
+.proxy-row, .proxy-fields {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.proxy-row label.check {
+  flex: 1 1 190px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.form .proxy-editor {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.proxy-fields > label {
+  flex: 1 1 110px;
+  min-width: 0;
+}
+.proxy-fields > label:nth-last-child(2):not(:first-child) {
+  flex: 2 1 170px;
+}
+.proxy-editor input, .proxy-editor select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}

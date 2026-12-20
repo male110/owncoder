@@ -201,6 +201,7 @@ describe("conversation visibility", () => {
     ];
     expect(buildChatItems(buildLogBlocks(turns, true, 4)).map((item) => item.block.kind)).toEqual(["user"]);
     turns.push({ id: "a2", role: "assistant", content: "最终答复" });
+    expect(buildChatItems(buildLogBlocks(turns, true, 0)).map((item) => item.block.kind)).toEqual(["user", "process", "assistant"]);
     expect(buildChatItems(buildLogBlocks(turns, false, 0)).map((item) => item.block.kind)).toEqual(["user", "process", "assistant"]);
   });
 

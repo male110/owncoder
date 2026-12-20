@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DIRECT, ModelListBlocked, proxyFormState } from "./llm-proxy";
+import type { ProxySettings } from "./llm-proxy";
 import type { SystemWorkflowConfig } from "@owncoder/settings";
 import type { SettingsSnapshotDto } from "../../../preload/index";
 import { useI18n } from "../i18n";
@@ -8,6 +10,8 @@ import { ProviderDetail } from "./ProviderDetail";
 export function ModelTab({
   draft,
   patch,
+  savedProxy,
+  saving,
   onProviderAdded,
   onImported,
   setStatus,
@@ -15,6 +19,8 @@ export function ModelTab({
 }: {
   draft: SystemWorkflowConfig;
   patch: (fn: (d: SystemWorkflowConfig) => void) => void;
+  savedProxy?: ProxySettings;
+  saving: boolean;
   onProviderAdded: () => void;
   onImported: (snapshot: SettingsSnapshotDto) => void;
   setStatus: (status: string) => void;
@@ -31,6 +37,7 @@ export function ModelTab({
   const [transferAction, setTransferAction] = useState<"import" | "export" | null>(null);
   const providerCountRef = useRef(providers.length);
   const { t: tr } = useI18n();
+  const { pending } = proxyFormState(draft.llmProxy ?? DIRECT, savedProxy);
 
   useEffect(() => {
     if (providers.length > providerCountRef.current) onProviderAdded();
@@ -51,6 +58,7 @@ export function ModelTab({
   return (
     <div className="model-tab-layout">
       <div className="model-provider-list">
+
         <div className="model-provider-list-head">
           <div className="model-provider-list-title">
             <span>{tr("自定义平台")}</span>
@@ -129,6 +137,7 @@ export function ModelTab({
       </div>
 
       <div className="model-provider-detail">
+        <ModelListBlocked.Provider value={saving || pending}>
         {adding ? (
           <NewProviderForm
             onDone={(p) => {
@@ -155,6 +164,7 @@ export function ModelTab({
             <p className="hint">{tr("暂无平台配置，点击左侧「添加平台」开始。")}</p>
           </div>
         )}
+        </ModelListBlocked.Provider>
       </div>
     </div>
   );

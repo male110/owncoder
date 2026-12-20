@@ -2,6 +2,7 @@
  * IPC handlers: settings, secrets, LLM auth, model list, prompt translation.
  */
 import { dialog, ipcMain } from "electron";
+import { fetchLlm } from "@owncoder/llm";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, relative } from "node:path";
 import {
@@ -63,9 +64,30 @@ export function registerSettingsHandlers(ctx: IpcContext): void {
 
   ipcMain.handle("settings:get", () => settingsStore.snapshot());
 
-  ipcMain.handle("settings:save", (_e, config: SystemWorkflowConfig) => {
+  ipcMain.handle("settings:save", (_e, config: SystemWorkflowConfig,
+    credentials: Record<string, import("@owncoder/settings").ProxyCredentials> = {}) => {
     const parsed = SystemWorkflowConfigSchema.parse(config);
+    const previous = settingsStore.getEffective().llmProxy?.entries ?? [];
+    const entries = parsed.llmProxy?.entries ?? [];
+    for (const entry of entries) {
+      if (!entry.authId) continue;
+      const input = credentials[entry.authId];
+      if (input) secretsStore.saveProxy(entry, input);
+      else if (!previous.some((p) => p.id === entry.id && p.authId === entry.authId &&
+        p.protocol === entry.protocol && p.host === entry.host && p.port === entry.port)) {
+        throw new Error("更改代理地址后请重新填写认证信息");
+      }
+    }
     const effective = settingsStore.saveEffectiveAsUser(parsed);
+    for (const { authId } of previous) {
+      if (authId && !entries.some((p) => p.authId === authId)) {
+        try {
+          secretsStore.removeProxy(authId);
+        } catch {
+          console.warn("未能清理已停用的代理认证记录");
+        }
+      }
+    }
     session.setWorkflow(effective);
     return settingsStore.snapshot();
   });
@@ -276,8 +298,8 @@ export function registerSettingsHandlers(ctx: IpcContext): void {
           if (after) url.searchParams.set("after", after);
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 15_000);
-          const res = await fetch(url, { headers, signal: controller.signal });
-          clearTimeout(timeout);
+          const res = await fetchLlm(url.href, { headers, signal: controller.signal })
+            .finally(() => clearTimeout(timeout));
           if (!res.ok) {
             const body = await res.text().catch(() => "");
             throw new Error(`HTTP ${res.status}: ${body.slice(0, 300)}`);

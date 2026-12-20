@@ -3,6 +3,7 @@ import { customConfirm } from "./utils/customConfirm";
 import {
   BUILTIN_SENSITIVE_FILES,
   SECURITY_STACK_COVERAGE,
+  type ProxyCredentials,
   type SystemWorkflowConfig,
 } from "@owncoder/settings";
 
@@ -12,6 +13,7 @@ import { SecurityRedactionTest } from "./components/SecurityRedactionTest";
 import type { LocalePref, MsgId } from "../../shared/i18n/core";
 import { setLocalePref, useI18n } from "./i18n";
 import { ModelTab } from "./settings/ModelTab";
+import { ProxyTab } from "./settings/ProxyTab";
 import { MemoriesTab } from "./settings/MemoriesTab";
 import { RulesTab } from "./settings/RulesTab";
 import { SkillsTab } from "./settings/SkillsTab";
@@ -19,6 +21,7 @@ import { SkillsTab } from "./settings/SkillsTab";
 export type TabId =
   | "harness"
   | "models"
+  | "proxy"
   | "context"
   | "mcp"
   | "secrets"
@@ -30,6 +33,7 @@ export type TabId =
 const TABS: { id: TabId; label: MsgId; group?: MsgId }[] = [
   { id: "harness", label: "常规设置", group: "运转" },
   { id: "models", label: "模型", group: "运转" },
+  { id: "proxy", label: "代理设置", group: "运转" },
   { id: "context", label: "上下文", group: "运转" },
   { id: "mcp", label: "MCP", group: "运转" },
   { id: "secrets", label: "安全", group: "运转" },
@@ -65,6 +69,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialTab }: Props) {
   /** Invalidates an in-flight debounced save when a restore is requested. */
   const settingsRevisionRef = useRef(0);
   const savedApiKeyRef = useRef("");
+  const proxySecrets = useRef<Record<string, ProxyCredentials>>({});
   const latestDraftRef = useRef<SystemWorkflowConfig | null>(null);
   latestDraftRef.current = draft;
   /** 自动保存 effect 经此 ref 调用最新 persistSettings（组件体内未 memo 函数）。 */
@@ -97,6 +102,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialTab }: Props) {
   };
 
   useEffect(() => {
+    proxySecrets.current = {};
     if (!open) return;
     void (async () => {
       const s = await window.owncoder.getSettings();
@@ -155,7 +161,9 @@ export function SettingsPanel({ open, onClose, onSaved, initialTab }: Props) {
     const savingJson = JSON.stringify(savingDraft);
     try {
       if (revision !== settingsRevisionRef.current) return;
-      const s = await window.owncoder.saveSettings(savingDraft);
+      const credentials = proxySecrets.current;
+      const s = await window.owncoder.saveSettings(savingDraft, credentials);
+      if (proxySecrets.current === credentials) proxySecrets.current = {};
       if (revision !== settingsRevisionRef.current) return;
       if (llmApiKey.trim() !== savedApiKeyRef.current) {
         await window.owncoder.setLlmApiKey(llmApiKey.trim() || null);
@@ -301,6 +309,8 @@ export function SettingsPanel({ open, onClose, onSaved, initialTab }: Props) {
           </div>
           {tab === "models" && (
             <ModelTab
+              savedProxy={snap?.effective.llmProxy}
+              saving={busy}
               draft={draft}
               patch={patch}
               onProviderAdded={() => void persistSettings()}
@@ -314,6 +324,24 @@ export function SettingsPanel({ open, onClose, onSaved, initialTab }: Props) {
             />
           )}
 
+          {tab === "proxy" && (
+            <ProxyTab
+              configured={draft.llmProxy}
+              savedProxy={snap?.effective.llmProxy}
+              saving={busy}
+              onCommit={(proxy, auth) => {
+                // 凭据只暂存到保存成功，避免进入设置草稿和快照。
+                const next: Record<string, ProxyCredentials> = {};
+                for (const { authId } of proxy.entries ?? []) {
+                  if (!authId) continue;
+                  const input = auth?.id === authId ? auth.input : proxySecrets.current[authId];
+                  if (input) next[authId] = input;
+                }
+                proxySecrets.current = next;
+                patch((d) => { d.llmProxy = proxy; });
+              }}
+            />
+          )}
           {tab === "context" && (
             <div className="form">
               {/* Context Window + Input/Output Ratio (single group) */}
