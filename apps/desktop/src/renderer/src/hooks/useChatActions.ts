@@ -104,6 +104,11 @@ export function mergeIncomingHistory(current: ChatTurnDto[], incoming: ChatTurnD
 
 type SendResult = Awaited<ReturnType<Window["owncoder"]["sendChat"]>>;
 
+function replyText(parts?: readonly { type: string; text?: string }[]): string {
+  const content = parts?.filter((part) => part.type === "text").map((part) => part.text).join("");
+  return content?.trim() ? content : "";
+}
+
 const specActionsRunning = new Set<string>();
 
 // 键是会话 ID，值标识该会话当前的发送、重生成或 Spec 批次。
@@ -334,20 +339,34 @@ export function useChatActions(deps: {
     console.log(`[applyChatResult] current.length=${currentHistory.length} incoming.length=${incoming.length} merged.length=${merged.length}`);
     const latestRuntime = useChatStore.getState().bySession[sid];
     merged = dropDeletedTurns(merged, latestRuntime?.deletedTurnIds ?? []);
+    // 后续轮次可能再次返回只有结构、没有正文的历史快照。
+    const repliesById = new Map(currentHistory.flatMap((turn) =>
+      turn.role === "assistant" && turn.id && turn.content.trim() ? [[turn.id, turn.content] as const] : []));
+    merged = merged.map((turn) => {
+      if (turn.role !== "assistant" || turn.content.trim()) return turn;
+      const content = replyText(turn.parts) || (turn.id && repliesById.get(turn.id));
+      return content ? { ...turn, content } : turn;
+    });
     const user = lastUserTurn(merged);
     const round = user ? merged.slice(merged.lastIndexOf(user) + 1) : [];
-    let hasReply = round.some((turn) => turn.role === "assistant" &&
-      (turn.content.trim().length > 0 || !!turn.parts?.length));
+    const assistant = round.filter((turn) => turn.role === "assistant").at(-1);
+    let hasReply = !!assistant?.content.trim() && !assistant.content.startsWith("Error:");
     if (!hasReply && res.ok && !wasPendingDelete && optimisticUser && user &&
       user.content === optimisticUser.content && user !== previousUser) {
       const events = latestRuntime?.liveEvents ?? [];
       const final = events.filter((event) => event.kind === "structured").at(-1);
       const text = events.filter((event) => event.kind === "text").at(-1);
-      if (final?.parts.length || text?.text.trim()) {
-        merged = [...merged, {
-          role: "assistant", turnId: user.turnId, content: text?.text ?? "",
-          ...(final ? { parts: final.parts, metadata: final.metadata } : {}),
-        }];
+      const content = [res.assistantText, replyText(final?.parts), text?.text]
+        .find((value) => value?.trim() && !value.startsWith("Error:"));
+      if (content) {
+        if (assistant && !assistant.content.trim()) {
+          merged[merged.lastIndexOf(assistant)] = { ...assistant, content };
+        } else {
+          merged.push({
+            role: "assistant", turnId: user.turnId, content,
+            ...(final ? { parts: final.parts, metadata: final.metadata } : {}),
+          });
+        }
         hasReply = true;
       }
     }

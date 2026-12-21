@@ -536,6 +536,43 @@ describe("新会话输入到发送载荷", () => {
     expect(done.history.at(-2)).toMatchObject({ role: "user", turnId: "turn-2", content: "第二轮" });
   });
 
+  it("不切换会话连续发送，结构化正文和发送结果都能接管空历史行", async () => {
+    const { buildLogBlocks } = await import("../components/chat-log-model");
+    const sid = "current-reply";
+    syncFocusSession(sid);
+    useChatStore.setState({ bySession: {} });
+    useChatStore.getState().setHistory([], sid);
+    const history: ReturnType<typeof useChatStore.getState>["history"] = [];
+    ipc.getChatHistoryPage = vi.fn(async () => ({ turns: [], beforeSeq: 1, hasMore: false }));
+    for (const n of [1, 2, 3]) {
+      if (n === 3) {
+        syncFocusSession("other");
+        syncFocusSession(sid);
+      }
+      const before = useChatStore.getState().bySession[sid]!.history;
+      const turnId = `turn-${n}`;
+      ipc.sendChat = vi.fn(async () => {
+        history.push({ role: "user", turnId, content: `问题${n}` }, {
+          role: "assistant", id: `a${n}`, turnId, content: "",
+          parts: n === 1 ? [{ type: "text", text: "答" }, { type: "text", text: "案1" }] : [{ type: "thinking", text: "思考" }],
+        });
+        useChatStore.getState().setLiveEvents([
+          { kind: "text", id: `live-${n}`, text: n === 3 ? "答案3" : "部分输出", streaming: false },
+        ], sid);
+        return { ok: true as const, history: [...history], assistantText: n === 2 ? "答案2" : "", sessionId: sid, sessionTitle: null };
+      });
+      input().change(`问题${n}`);
+      await actions.onSend();
+      await vi.runAllTimersAsync();
+      const done = useChatStore.getState().bySession[sid]!;
+      expect(done.sending).toBe(false);
+      expect(done.history).not.toBe(before);
+      expect(done.history.filter(t => t.role === "assistant").map(t => t.content)).toEqual(["答案1", "答案2", "答案3"].slice(0, n));
+      expect(done.liveEvents).toEqual([]);
+      expect(buildLogBlocks(done.history, done.sending, done.liveEvents.length).filter(b => b.kind === "assistant")).toHaveLength(n);
+    }
+  });
+
   it("发送后首页缺最后一轮真实 assistant 行时，runtime 回复不被页面占位替换", async () => {
     const sid = "last-turn-guard-session";
     syncFocusSession(sid);
