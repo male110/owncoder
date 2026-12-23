@@ -1,6 +1,6 @@
 {
   "name": "@owncoder/desktop",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "private": true,
   "description": "OwnCoder desktop shell",
   "main": "./out/main/index.js",
@@ -111,7 +111,6 @@
     ],
     "extraResources": [
       { "from": "scripts/owncoder-ssh", "to": "scripts/owncoder-ssh" },
-      { "from": "server-dist", "to": "server-dist", "filter": ["*.tar.gz"] },
       {
         "from": "node_modules/npm",
         "to": "lsp-npm"
@@ -164,6 +163,9 @@
       "appPackageUrl": "https://zy-1310897501.cos.ap-nanjing.myqcloud.com/owncoder/0.2.11/%40owncoderdesktop-0.2.11-x64.nsis.7z"
     },
     "mac": {
+      "extraResources": [
+        { "from": "server-dist", "to": "server-dist", "filter": ["*.tar.gz"] }
+      ],
       "target": [
         {
           "target": "dmg",
@@ -177,6 +179,9 @@
       "hardenedRuntime": true
     },
     "linux": {
+      "extraResources": [
+        { "from": "server-dist", "to": "server-dist", "filter": ["*.tar.gz"] }
+      ],
       "target": [
         {
           "target": "deb",

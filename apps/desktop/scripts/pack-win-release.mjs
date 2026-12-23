@@ -40,7 +40,6 @@ function run(command, args) {
 
 patchNodePty();
 run("pnpm", ["build"]);
-run("node", ["scripts/check-server.mjs"]);
 run("pnpm", ["exec", "electron-builder", "--win", "nsis"]);
 patchNodePty();
 run("pnpm", ["exec", "electron-builder", "--win", "nsis-web", `-c.nsisWeb.appPackageUrl=${appPackageUrl}`]);

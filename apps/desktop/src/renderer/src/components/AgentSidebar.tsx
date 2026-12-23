@@ -3,12 +3,15 @@ import type { ChatSessionMetaDto, ProjectDto } from "../../../preload/index";
 import type { WorkspaceInfo } from "@owncoder/shared";
 import type { SessionStatus } from "../store/chat-store";
 import { ProjectFileTree } from "./ProjectFileTree";
+import { RemoteWorkspaceButton } from "./RemoteWorkspace";
 import { MarqueeText } from "./MarqueeText";
 import { isDefaultSessionTitle } from "../utils/sessionTitle";
 import { t } from "../../../shared/i18n/core";
 import { useI18n } from "../i18n";
 
 const SESSION_PAGE_SIZE = 5;
+// 暂不随客户端分发 Linux 服务端，隐藏新连接入口，但保留已有连接的断开操作。
+const SHOW_SSH_WORKSPACE = false;
 
 type ProjectViewMode = "sessions" | "files";
 
@@ -239,6 +242,7 @@ export function AgentSidebar({
                 <path d="M12 10v6" /><path d="M9 13h6" />
               </svg>
             </button>
+            {(SHOW_SSH_WORKSPACE || window.owncoder?.sshHost) && <RemoteWorkspaceButton collapsed />}
           </nav>
           <div className="nav-footer">
             <button type="button" className="nav-item" onClick={onOpenSettings} title={t("设置")}>
@@ -267,6 +271,7 @@ export function AgentSidebar({
               </svg>
               <span className="nav-item-label">{t("添加项目")}</span>
             </button>
+            {(SHOW_SSH_WORKSPACE || window.owncoder?.sshHost) && <RemoteWorkspaceButton collapsed={false} />}
           </nav>
 
           <div className="side-list-box">
