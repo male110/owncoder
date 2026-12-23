@@ -1,4 +1,6 @@
 import { app, BrowserWindow, ipcMain, Menu, Notification } from "electron";
+import { serving, serveWorkspace, workspaceIpc, pushRemote } from "./workspace-ipc";
+import { registerSshClient } from "./ssh-client";
 import { existsSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,6 +31,7 @@ import {
  * UtilityProcess 没有 electron app 模块，不能自行解析）。
  */
 function resolveEmbeddingModelDir(): string {
+  if (serving) return join(__dirname, "embedding-model");
   return app.isPackaged
     ? join(process.resourcesPath, "embedding-model")
     : join(app.getAppPath(), "assets", "embedding-model");
@@ -119,23 +122,26 @@ for (const stream of [process.stdout, process.stderr]) {
 // to present Chromium's GPU-composited surface. Force software rendering and
 // disable DirectComposition before Electron is ready so content is painted via
 // the compatible window-composition path.
-app.disableHardwareAcceleration();
-app.commandLine.appendSwitch("disable-direct-composition");
-// Raise V8 old-space before app.ready. Default ~2GB is too small for the
+if (!serving) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("disable-direct-composition");
+  // Raise V8 old-space before app.ready. Default ~2GB is too small for the
 // main-process workspace index + embedding path during `electron-vite dev`.
-app.commandLine.appendSwitch("js-flags", "--max-old-space-size=8192");
+  app.commandLine.appendSwitch("js-flags", "--max-old-space-size=8192");
+}
 
 // ── Singletons ────────────────────────────────────────────────────────────────
 
-const userDataDir = app.getPath("userData");
-const settingsStore = new SettingsStore(userDataDir);
+const userDataDir = serving ? resolve("data") : app.getPath("userData");
+const configDir = serving ? resolve("config") : userDataDir;
+const settingsStore = new SettingsStore(configDir);
 const chatBufferRef: { removeSession: (sessionId: string | null) => void; flushAll: () => void } = {
   removeSession() {},
   flushAll() {},
 };
 settingsStore.reload();
 const recentStore = new RecentStore(userDataDir);
-const secretsStore = new SecretsStore(userDataDir);
+const secretsStore = new SecretsStore(configDir);
 setLlmFetch(createLlmFetch(
   () => settingsStore.getEffective().llmProxy,
   (entry) => secretsStore.readProxy(entry),
@@ -247,6 +253,7 @@ function rejectPendingAskRequests(): void {
  * confirmation flow itself.
  */
 function notifyConfirmationNeeded(title: string, body: string): void {
+  if (serving) return;
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
   // Only notify when OwnCoder is not the foreground window.
@@ -294,7 +301,8 @@ function requestAskUser(
   sessionId?: string,
 ): Promise<string> {
   const win = mainWindow;
-  if (!win || win.isDestroyed()) return Promise.resolve("");
+  if (!serving && (!win || win.isDestroyed())) return Promise.resolve("");
+  const send = (payload: unknown) => serving ? pushRemote("ask:request", payload) : win!.webContents.send("ask:request", payload);
   if (!rendererReady || req.signal?.aborted) return Promise.resolve("");
 
   const requestId = `ask_${Date.now().toString(36)}_${(++askUserSeq).toString(36)}`;
@@ -304,13 +312,13 @@ function requestAskUser(
     req.signal?.addEventListener("abort", expire, { once: true });
     pendingAskRequests.set(requestId, { resolve, timer, cleanup: () => {
       req.signal?.removeEventListener("abort", expire);
-      if ((req.afterTurn || req.signal?.aborted) && !win.isDestroyed()) {
-        try { win.webContents.send("ask:request", { requestId, sessionId: sessionId ?? null, dismissed: true }); }
+      if ((req.afterTurn || req.signal?.aborted) && (serving || !win?.isDestroyed())) {
+        try { send({ requestId, sessionId: sessionId ?? null, dismissed: true }); }
         catch { /* 渲染器已关闭。 */ }
       }
     } });
     try {
-      win.webContents.send("ask:request", {
+      send({
         requestId,
         question: req.question,
         options: req.options,
@@ -329,7 +337,7 @@ function requestAskUser(
 
 function requestDangerousConfirmation(command: string, sessionId?: string, signal?: AbortSignal): Promise<boolean> {
   const win = mainWindow;
-  if (!win || win.isDestroyed()) return Promise.resolve(false);
+  if (!serving && (!win || win.isDestroyed())) return Promise.resolve(false);
   // Fail closed while the frame cannot receive the prompt (reload in flight or
   // a load that failed outright) - same policy as close and timeout.
   if (!rendererReady || signal?.aborted) return Promise.resolve(false);
@@ -345,7 +353,9 @@ function requestDangerousConfirmation(command: string, sessionId?: string, signa
     });
     signal?.addEventListener("abort", rejectConfirmation, { once: true });
     try {
-      win.webContents.send("security:dangerousCommandRequest", { requestId, command, sessionId: sessionId ?? null });
+      const payload = { requestId, command, sessionId: sessionId ?? null };
+      if (serving) pushRemote("security:dangerousCommandRequest", payload);
+      else win!.webContents.send("security:dangerousCommandRequest", payload);
       const preview = command.length > 80 ? `${command.slice(0, 80)}…` : command;
       notifyConfirmationNeeded(mt("OwnCoder 需要确认命令"), preview || mt("有待执行命令需要你确认"));
     } catch {
@@ -446,11 +456,8 @@ function scheduleRendererReload(win: BrowserWindow | null): void {
 
 // ── Window ────────────────────────────────────────────────────────────────────
 
-function createWindow(): void {
-  rendererReady = false;
-  rendererMainFrameBroken = false;
-  loadRetries = 0;
-  mainWindow = new BrowserWindow({
+function buildWindow(host?: string): BrowserWindow {
+  const win = new BrowserWindow({
     width: 1360,
     height: 900,
     minWidth: 960,
@@ -466,6 +473,7 @@ function createWindow(): void {
       height: 36,
     },
     webPreferences: {
+      ...(host ? { partition: `ssh-${crypto.randomUUID()}`, additionalArguments: [`--owncoder-host=${host}`] } : {}),
       preload: preloadScriptPath(),
       contextIsolation: true,
       nodeIntegration: false,
@@ -473,7 +481,15 @@ function createWindow(): void {
     },
   });
 
-  registerExternalLinks(mainWindow.webContents);
+  registerExternalLinks(win.webContents);
+  return win;
+}
+
+function createWindow(): void {
+  rendererReady = false;
+  rendererMainFrameBroken = false;
+  loadRetries = 0;
+  mainWindow = buildWindow();
   mainWindow.once("ready-to-show", () => mainWindow?.show());
 
   // Renderer failures used to leave only BrowserWindow's dark background visible.
@@ -587,14 +603,14 @@ function createWindow(): void {
 
 // ── App bootstrap ─────────────────────────────────────────────────────────────
 
-app.whenReady().then(async () => {
-  Menu.setApplicationMenu(null);
+async function startWorkspace() {
+  if (!serving) Menu.setApplicationMenu(null);
 
   // The renderer owns presentation; the main process remains the security boundary.
   // Responses are request-id based and fail closed on timeout, close, or reload.
   session.setDangerousBashConfirmer(requestDangerousConfirmation);
   session.setAskUserHandler((req, sessionId) => requestAskUser(req, sessionId));
-  session.setRenderPageHandler((url, opts) => renderPage(url, opts));
+  if (!serving) session.setRenderPageHandler((url, opts) => renderPage(url, opts));
 
   // Build the shared context bag and register all IPC domains.
   const ipcCtx: IpcContext = {
@@ -611,21 +627,26 @@ app.whenReady().then(async () => {
   };
   registerAllHandlers(ipcCtx);
 
-  ipcMain.on("security:dangerousCommandResponse", (event, requestId: unknown, allowed: unknown) => {
-    if (event.sender !== mainWindow?.webContents) return;
+  workspaceIpc.on("security:dangerousCommandResponse", (event, requestId: unknown, allowed: unknown) => {
+    if (!serving && event.sender !== mainWindow?.webContents) return;
     if (typeof requestId !== "string" || typeof allowed !== "boolean") return;
     settleDangerousConfirmation(requestId, allowed);
   });
 
-  ipcMain.on("ask:response", (event, requestId: unknown, answer: unknown) => {
-    if (event.sender !== mainWindow?.webContents) return;
+  workspaceIpc.on("ask:response", (event, requestId: unknown, answer: unknown) => {
+    if (!serving && event.sender !== mainWindow?.webContents) return;
     if (typeof requestId !== "string" || typeof answer !== "string") return;
     settleAskUser(requestId, answer);
   });
 
+  if (!serving) registerWindowHandlers();
+  return restoreWorkspace();
+}
+
+function registerWindowHandlers() {
   // Settings-panel open/close sync (fire-and-forget; no response needed).
-  ipcMain.on("app:settingsPanelState", (_e, open: boolean) => {
-    settingsPanelOpen = open;
+  ipcMain.on("app:settingsPanelState", (event, open: boolean) => {
+    if (event.sender === mainWindow?.webContents) settingsPanelOpen = open;
   });
 
   // App version for the titlebar display; read from package.json at runtime
@@ -633,14 +654,15 @@ app.whenReady().then(async () => {
   ipcMain.handle("app:version", () => app.getVersion());
 
   // Keep native frameless chrome (overlay + window background) in sync with UI theme.
-  ipcMain.handle("app:setChromeTheme", (_e, theme: unknown) => {
-    if (!mainWindow || (theme !== "dark" && theme !== "light")) return;
+  ipcMain.handle("app:setChromeTheme", (event, theme: unknown) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || (theme !== "dark" && theme !== "light")) return;
     const isLight = theme === "light";
     const background = isLight ? "#f4f2ee" : "#0c0d0f";
     const symbol = isLight ? "#6f6b64" : "#848b96";
-    mainWindow.setBackgroundColor(background);
+    win.setBackgroundColor(background);
     try {
-      mainWindow.setTitleBarOverlay({
+      win.setTitleBarOverlay({
         color: background,
         symbolColor: symbol,
         height: 36,
@@ -653,14 +675,16 @@ app.whenReady().then(async () => {
   // Re-focus and raise the main window. Used after a native confirm() dialog
   // steals focus, so subsequent interaction with the renderer works again.
   ipcMain.on("app:focusWindow", (event) => {
-    if (event.sender !== mainWindow?.webContents) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || !win.isVisible()) return;
+    if (win.isMinimized()) win.restore();
+    win.focus();
   });
 
-  // Restore last workspace (or fall back to default).
-  const userData = app.getPath("userData");
+}
+
+async function restoreWorkspace() {
+  const userData = userDataDir;
   const builtIn = ensureDefaultWorkspace(userData);
   // Keep recent-store path map in sync after OwnCodeProject → OwnCoderProject rename.
   recentStore.setBuiltinRoot(builtIn.root);
@@ -686,13 +710,40 @@ app.whenReady().then(async () => {
     return historyVectorReady;
   };
   // Kick off shortly after first paint, not during openWorkspace.
-  setTimeout(() => { void ensureHistoryVector(); }, 15_000);
+  if (!serving || embeddingModelAvailable()) setTimeout(() => { void ensureHistoryVector(); }, 15_000);
   session.setIndexDirtySink((batch) => indexHost.invalidate(batch));
 
   const recent = recentStore.load().lastWorkspace;
   const restoreRoot = recent && existsSync(recent.root) ? recent.root : builtIn.root;
-  const opened = await openWorkspaceRoot(restoreRoot);
+  return openWorkspaceRoot(restoreRoot);
+}
 
+export async function startServer(version: string) {
+  await startWorkspace();
+  rendererReady = true;
+  const stop = () => {
+    if (!rendererReady) return;
+    rendererReady = false;
+    rejectPendingDangerousConfirmations();
+    rejectPendingAskRequests();
+    session.cancelAllTurns();
+    disposeAllPty();
+    indexHost.stop();
+    setTimeout(() => process.exit(1), 5000).unref();
+    void session.drainPersists().then(() => process.exit(0), () => {
+      console.error("[SSH] Failed to flush session history");
+      process.exit(1);
+    });
+  };
+  process.once("SIGHUP", stop);
+  process.once("SIGTERM", stop);
+  serveWorkspace(version, stop);
+}
+
+async function startDesktop() {
+  const opened = await startWorkspace();
+  registerSshClient(() => mainWindow, buildWindow, win => process.env.ELECTRON_RENDERER_URL
+    ? win.loadURL(process.env.ELECTRON_RENDERER_URL) : win.loadFile(rendererIndexPath()));
   createWindow();
 
   // 更新检查：仅打包版开启。启动后延迟 8 秒（不干扰首屏）首次检查，
@@ -719,10 +770,11 @@ app.whenReady().then(async () => {
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
-});
+}
 
+if (!serving) void app.whenReady().then(startDesktop);
 let quitting = false;
-app.on("before-quit", async (event) => {
+if (!serving) app.on("before-quit", async (event) => {
   if (quitting) return;
   quitting = true;
   event.preventDefault();
@@ -735,6 +787,6 @@ app.on("before-quit", async (event) => {
   app.exit();
 });
 
-app.on("window-all-closed", () => {
+if (!serving) app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });

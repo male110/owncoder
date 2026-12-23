@@ -15,6 +15,7 @@
  * render-process-gone) and injected here as `isRendererReady`.
  */
 import type { BrowserWindow } from "electron";
+import { serving, pushRemote } from "./workspace-ipc";
 
 export interface RendererSink {
   getWindow: () => BrowserWindow | null;
@@ -24,6 +25,10 @@ export interface RendererSink {
 
 /** Send a push-style IPC message; silently drop it when the frame cannot receive it. */
 export function sendToRenderer(sink: RendererSink, channel: string, payload: unknown): void {
+  if (serving) {
+    if (sink.isRendererReady()) pushRemote(channel, payload);
+    return;
+  }
   const win = sink.getWindow();
   if (!win || win.isDestroyed() || win.webContents.isDestroyed() || win.webContents.isCrashed()) return;
   if (!sink.isRendererReady()) return;

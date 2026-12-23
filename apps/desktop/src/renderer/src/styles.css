@@ -1963,6 +1963,34 @@ button.ghost.accent {
   position: relative;
 }
 
+.ssh-dialog {
+  width: min(450px, 92vw);
+  padding: 0;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.ssh-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.ssh-dialog[open] { display: flex; flex-direction: column; }
+.ssh-dialog.connected { width: 94vw; height: 90vh; }
+.ssh-dialog header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.ssh-dialog header span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ssh-dialog form, .ssh-dialog label { display: grid; gap: 8px; }
+.ssh-dialog form { padding: 18px; gap: 16px; }
+.ssh-dialog input { width: 100%; padding: 8px; }
+.ssh-workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: min(26vw, 300px) minmax(0, 1fr); }
+.ssh-workspace > p { margin: auto; }
+.ssh-browser { overflow: auto; padding: 10px; border-right: 1px solid var(--border); overflow-wrap: anywhere; }
+.ssh-browser button { display: block; width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-browser button[aria-current=true] { background: var(--border); }
+
 .editor-pane {
   flex: 1;
   min-height: 0;

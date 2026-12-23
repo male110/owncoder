@@ -1,4 +1,4 @@
-import { ipcMain } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import { UPLOAD_PROVIDER_IDS, type UploadFileInput, type UploadFileResponse } from "../../shared/uploads";
 import { uguuProvider } from "./uguu";
 import { UploadError, type UploadFileInput as ProviderFileInput } from "./types";

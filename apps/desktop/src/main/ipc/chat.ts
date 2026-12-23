@@ -4,7 +4,7 @@
  * Streaming events are broadcast as `{ sessionId, ev }` so the renderer can route
  * them to the correct per-session store even when multiple sessions run concurrently.
  */
-import { ipcMain } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import { classifyError, serializeError } from "@owncoder/shared";
 import {
   getSessionEventStats,

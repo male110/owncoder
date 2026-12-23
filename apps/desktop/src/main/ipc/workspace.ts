@@ -1,12 +1,15 @@
 /**
  * IPC handlers: workspace / project / file operations.
  */
-import { dialog, ipcMain, shell } from "electron";
+import { dialog, shell } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
+import { homedir } from "node:os";
 import { promises as fs } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { indexHost } from "../index-host";
 import { disposePtysForWorkspace } from "../pty";
 import { searchWorkspaceFiles } from "../workspace-search";
+import { remoteFile } from "../remote";
 import type { IpcContext } from "./types";
 
 const LIST_DIR_IGNORE = new Set([
@@ -28,7 +31,22 @@ export type WorkspaceDirEntryDto = {
 };
 
 export function registerWorkspaceHandlers(ctx: IpcContext): void {
+  ipcMain.handle("workspace:remoteFile", (event, request) => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error("Invalid SSH caller");
+    return remoteFile(request);
+  });
   const { session, recentStore, openWorkspaceRoot, switchWorkspaceRoot, resolveWorkspacePath } = ctx;
+
+  ipcMain.handle("workspace:directories", async (_e, path: string) => {
+    if (typeof path !== "string" || path.length > 4096 || (path && !path.startsWith("/"))) throw new Error("Invalid directory");
+    const root = await fs.realpath(path || homedir());
+    const directories: string[] = [];
+    for await (const entry of await fs.opendir(root)) {
+      if (entry.isDirectory()) directories.push(entry.name);
+      if (directories.length >= 2000) break;
+    }
+    return { root, parent: dirname(root), directories: directories.sort() };
+  });
 
   ipcMain.handle("workspace:openDialog", async () => {
     const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });

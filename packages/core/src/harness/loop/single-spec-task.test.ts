@@ -9,6 +9,7 @@ import { runAgentLoop } from "../loop.ts";
 import { flushGuardedReplayStatusJournal } from "../decision-replay-store.ts";
 import * as reactLoop from "./react.ts";
 import { SPEC_TASK_OUTCOME_TOOL, SPEC_TASK_REPORT_REQUIRED } from "./single-spec-task.ts";
+import { RESPONSE_LENGTH_EN } from "./report-contract.ts";
 import type { AgentLoopOpts } from "./types.ts";
 
 const { verify, dispatch, snapshot } = vi.hoisted(() => ({ verify: vi.fn(), dispatch: vi.fn(), snapshot: vi.fn() }));
@@ -78,6 +79,7 @@ describe("single Spec task execution", () => {
     expect(model).toHaveBeenCalledTimes(1);
     expect(dispatch).not.toHaveBeenCalled();
     const [, messages, callOptions] = model.mock.calls[0]!;
+    expect(messages[0]?.content).toContain(RESPONSE_LENGTH_EN);
     expect(messages.some((message) => message.content?.includes("only the selected Spec task"))).toBe(true);
     expect(messages.at(-1)?.content).toContain(SPEC_TASK_OUTCOME_TOOL);
     const names = callOptions?.tools?.map((t) => t.function.name);
@@ -87,6 +89,15 @@ describe("single Spec task execution", () => {
     for (const name of ["add_tasks", "submit_plan"]) {
       expect(names).not.toContain(name);
     }
+  });
+
+  it("系统提示词被 systemPromptOverride 覆盖时不追加回复长度约束", async () => {
+    model.mockResolvedValueOnce(respond("", [submission()]));
+    await runAgentLoop(options({ systemPromptOverride: "custom subagent prompt" }));
+    expect(model).toHaveBeenCalledTimes(1);
+    const [, messages] = model.mock.calls[0]!;
+    expect(messages[0]?.content).toContain("custom subagent prompt");
+    expect(messages[0]?.content).not.toContain(RESPONSE_LENGTH_EN);
   });
 
   it.each([

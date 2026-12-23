@@ -28,7 +28,11 @@ type ChildMessage =
   | { type: "error"; message: string }
   | { type: "log"; message: string };
 
-const port = process.parentPort;
+const port = process.parentPort ?? (process.send && {
+  postMessage: (message: ChildMessage) => process.send!(message),
+  on: (_event: "message", listener: (event: { data: unknown }) => void) => process.on("message", listener),
+});
+if (process.send) process.once("disconnect", () => process.exit(0));
 if (!port) {
   console.error("[index-worker] missing parentPort; this file must run under utilityProcess.fork");
   process.exit(1);

@@ -1,0 +1,68 @@
+#!/bin/sh
+# Executed via ssh sh -c; never interpolate user-controlled host names here.
+set -eu
+umask 077
+fail() { printf 'OWNCODER_ERROR:%s\n' "$1" >&2; exit 1; }
+[ "$(uname -s)" = Linux ] || fail platform
+case $(uname -m) in
+  x86_64) arch=x64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) fail platform ;;
+esac
+for tool in tar gzip flock sha256sum mktemp getconf; do
+  command -v "$tool" >/dev/null || fail tools
+done
+libc=$(getconf GNU_LIBC_VERSION) || fail libc
+case "$libc" in glibc\ 2.*) [ "${libc##*.}" -ge 28 ] || fail libc ;; *) fail libc ;; esac
+case ${HOME:-} in /*) ;; *) fail storage ;; esac
+base="$HOME/.owncoder-server"
+mkdir -p "$base" || fail storage
+cd "$base" || fail storage
+chmod 700 . || fail storage
+mkdir -p bin logs || fail storage
+version=$2
+case "$version" in ''|*[!0-9A-Za-z.+-]*|.*) fail version ;; esac
+dir="bin/$version"
+ready() {
+  [ -x "$dir/node" ] && [ -f "$dir/server.js" ] && [ -f "$dir/index-worker.js" ] &&
+  [ -d "$dir/node_modules" ] && [ -f "$dir/.ready" ] && [ "$(cat "$dir/.ready")" = "$version-linux-$arch" ]
+}
+case $1 in
+  probe)
+    state=missing
+    if ready; then state=ready; fi
+    printf 'OWNCODER_SERVER:%s:%s\n' "$arch" "$state"
+    ;;
+  install)
+    [ "$3" = "$arch" ] || fail platform
+    exec 9>workspace.lock
+    flock -n 9 || fail busy
+    # All staging directories are private to the installer holding this lock.
+    for stale in bin/.stage.*; do [ ! -d "$stale" ] || rm -rf -- "$stale"; done
+    tmp=$(mktemp -d bin/.stage.XXXXXXXX) || fail storage
+    trap 'rm -rf -- "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cat > "$tmp/archive" || fail storage
+    printf '%s  %s\n' "$4" "$tmp/archive" | sha256sum -c - >/dev/null || fail checksum
+    mkdir "$tmp/root"
+    tar -xzf "$tmp/archive" --no-same-owner -C "$tmp/root" || fail extract
+    (cd "$tmp/root" && ./node -e 'const pkg=require("./package.json"); if(pkg.version!==process.argv[1] || process.arch!==process.argv[2]) process.exit(1); require("node-pty");require("onnxruntime-node");const db=require("better-sqlite3") (":memory:");require("sqlite-vec").load(db);db.close()' "$version" "$arch" && ./node --check server.js && ./node --check index-worker.js) || fail runtime
+    printf '%s\n' "$version-linux-$arch" > "$tmp/root/.ready"
+    if ! ready; then
+      if [ -e "$dir" ]; then mv "$dir" "$tmp/invalid" || fail storage; fi
+      mv "$tmp/root" "$dir" || fail storage
+    fi
+    ;;
+  start)
+    ready || fail version
+    # Preserve the absolute paths recorded by the legacy SSH Electron backend.
+    legacy="${XDG_CONFIG_HOME:-$HOME/.config}/@owncoder/desktop"
+    if [ -f "$legacy/owncoder/recent.json" ] && [ ! -e data ] && [ ! -e config ]; then
+      ln -s "$legacy" data || fail storage
+    fi
+    if [ -L data ] && [ ! -e config ]; then ln -s data config || fail storage; fi
+    # flock -o keeps the lock out of Agent subprocesses.
+    exec flock -n -E 75 -o workspace.lock "$dir/node" "$dir/server.js"
+    ;;
+  *) fail operation ;;
+esac

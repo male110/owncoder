@@ -513,6 +513,14 @@ export type TurnStatsResponseDto = { ok: true; stats: TurnEventStatsDto } | { ok
 export type SessionStatsResponseDto = { ok: true; stats: SessionEventStatsDto } | { ok: false; error: string };
 
 export interface DesktopApi {
+  sshHost: string | null;
+  connectSsh: (host: string) => Promise<void>;
+  onSshProgress: (handler: (step: string) => void) => () => void;
+  disconnectSsh: () => Promise<void>;
+  listSshDirectories: (path: string) => Promise<{ root: string; parent: string; directories: string[] }>;
+  listRemoteDir: (target: import("../shared/remote").RemoteTarget, path: string) => Promise<import("../shared/remote").RemoteEntry[]>;
+  readRemoteFile: (target: import("../shared/remote").RemoteTarget, path: string) => Promise<string>;
+  writeRemoteFile: (target: import("../shared/remote").RemoteTarget, path: string, original: string, content: string) => Promise<void>;
   openWorkspaceDialog: () => Promise<WorkspaceInfo | null>;
   openWorkspacePath: (root: string) => Promise<WorkspaceInfo | null>;
   /** 轻量级切换工作区，不清理会话（用于已加载项目之间的快速切换） */
@@ -729,6 +737,18 @@ export interface DesktopApi {
 }
 
 const api: DesktopApi = {
+  sshHost: process.argv.find(arg => arg.startsWith("--owncoder-host="))?.slice("--owncoder-host=".length) ?? null,
+  connectSsh: host => ipcRenderer.invoke("ssh:connect", host),
+  onSshProgress: handler => {
+    const listener = (_event: Electron.IpcRendererEvent, step: string) => handler(step);
+    ipcRenderer.on("ssh:progress", listener);
+    return () => { ipcRenderer.off("ssh:progress", listener); };
+  },
+  disconnectSsh: () => ipcRenderer.invoke("ssh:disconnect"),
+  listSshDirectories: path => ipcRenderer.invoke("workspace:directories", path),
+  listRemoteDir: (target, path) => ipcRenderer.invoke("workspace:remoteFile", { ...target, path, op: "list" }),
+  readRemoteFile: (target, path) => ipcRenderer.invoke("workspace:remoteFile", { ...target, path, op: "read" }),
+  writeRemoteFile: (target, path, original, content) => ipcRenderer.invoke("workspace:remoteFile", { ...target, path, original, content, op: "write" }),
   openWorkspaceDialog: () => ipcRenderer.invoke("workspace:openDialog"),
   openWorkspacePath: (root) => ipcRenderer.invoke("workspace:openPath", root),
   switchWorkspacePath: (root) => ipcRenderer.invoke("workspace:switchPath", root),

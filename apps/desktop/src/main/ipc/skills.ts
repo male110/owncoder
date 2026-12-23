@@ -6,7 +6,7 @@
  * the `use_skill` tool. These handlers expose just enough for the settings
  * page: list / read raw / write / delete / toggle enabled.
  */
-import { ipcMain } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import type { IpcContext } from "./types";
 
 export interface SkillWriteInputDto {

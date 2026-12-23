@@ -124,6 +124,8 @@ type TaskDocumentSnapshot = {
 
 // 使用 discriminated union 确保类型安全
 type EditorPaneProps = {
+  remote?: import("../../../shared/remote").RemoteTarget;
+  onSavingChange?: (saving: boolean) => void;
   path: string;
   /** 单文件模式关闭回调；多 tab 模式下页签已有关闭，可不传。 */
   onClose?: () => void;
@@ -161,6 +163,8 @@ type EditorPaneProps = {
 );
 
 export function EditorPane({
+  remote,
+  onSavingChange,
   path,
   content,
   originalContent,
@@ -189,9 +193,9 @@ export function EditorPane({
   const { t } = useI18n();
   const theme = useUiStore((s) => s.theme);
   const monacoTheme = theme === "light" ? "vs" : "vs-dark";
-  const isMarkdown = useMemo(() => isMarkdownPath(path), [path]);
+  const isMarkdown = useMemo(() => !remote && isMarkdownPath(path), [path, remote]);
   const dirty = value !== original;
-  const isSpecTasks = isTasksDocumentPath(path);
+  const isSpecTasks = !remote && isTasksDocumentPath(path);
   const taskSessionId = isSpecTasks ? sessionId : undefined;
   const taskScope = taskSessionId ? JSON.stringify([path, taskSessionId]) : null;
   const matchingPlan = activePlanMeta?.path === path ? activePlanMeta : null;
@@ -227,7 +231,8 @@ export function EditorPane({
   const diffSnapshotRef = useRef<{ before: string; after: string } | null>(null);
   if (diffMode) diffSnapshotRef.current = { before: originalContent, after: content };
   const diffSnapshot = diffSnapshotRef.current;
-  const sourceVisible = active && !diffMode && !(isMarkdown && mdViewMode === "preview");
+  const sourceVisible = active && !diffMode && !(isMarkdown && mdViewMode === "preview")
+    && (!remote || (!loading && normalLoadedRef.current === sourceScope));
   const sourceVisibleRef = useRef(sourceVisible);
   sourceVisibleRef.current = sourceVisible;
   const diffVisible = active && Boolean(diffMode);
@@ -254,7 +259,8 @@ export function EditorPane({
     setError("");
     if (content === undefined) setLoading(true);
     try {
-      const text = content ?? await window.owncoder.readWorkspaceFile(path);
+      const text = remote ? await window.owncoder.readRemoteFile(remote, path)
+        : content ?? await window.owncoder.readWorkspaceFile(path);
       if (!isCurrent()) return;
       normalLoadedRef.current = sourceScope;
       setValue(text);
@@ -262,14 +268,14 @@ export function EditorPane({
       if (isSpecTasks) setTaskRefresh((revision) => revision + 1);
     } catch (e) {
       if (isCurrent()) {
-        normalLoadedRef.current = null;
+        if (!remote) normalLoadedRef.current = null;
         setError(e instanceof Error ? e.message : String(e));
         if (isSpecTasks) setTaskRefresh((revision) => revision + 1);
       }
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [path, content, diffMode, sourceScope, isSpecTasks]);
+  }, [path, content, diffMode, sourceScope, isSpecTasks, remote]);
 
   useEffect(() => {
     if (diffMode || normalLoadedRef.current !== sourceScope) void load();
@@ -330,10 +336,13 @@ export function EditorPane({
     taskProgress, taskRevision, taskScope, taskSessionId]);
 
   const save = useCallback(async () => {
+    if (remote && (!dirty || saving || loading || !sourceVisible)) return;
+    onSavingChange?.(true);
     setSaving(true);
     setError("");
     try {
-      await window.owncoder.writeWorkspaceFile(path, value);
+      if (remote) await window.owncoder.writeRemoteFile(remote, path, original, value);
+      else await window.owncoder.writeWorkspaceFile(path, value);
       setOriginal(value);
       if (isSpecTasks) setTaskRefresh((revision) => revision + 1);
       onSaved?.();
@@ -341,8 +350,9 @@ export function EditorPane({
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
+      onSavingChange?.(false);
     }
-  }, [path, value, onSaved, isSpecTasks]);
+  }, [path, value, onSaved, isSpecTasks, remote, dirty, saving, loading, original, sourceVisible, onSavingChange]);
 
   useEffect(() => {
     saveRef.current = save;
@@ -402,8 +412,10 @@ export function EditorPane({
       <button
         type="button"
         className="ghost tiny editor-icon-btn"
-        onClick={() => void load()}
-        disabled={loading}
+        onClick={() => {
+          if (!remote || !dirty || window.confirm(t("放弃未保存的远程修改？"))) void load();
+        }}
+        disabled={loading || saving}
         title={t("重新加载")}
         aria-label={t("重新加载")}
       >

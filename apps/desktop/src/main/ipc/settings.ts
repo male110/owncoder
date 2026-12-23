@@ -1,7 +1,8 @@
 /**
  * IPC handlers: settings, secrets, LLM auth, model list, prompt translation.
  */
-import { dialog, ipcMain } from "electron";
+import { dialog } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import { fetchLlm } from "@owncoder/llm";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, relative } from "node:path";

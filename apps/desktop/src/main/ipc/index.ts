@@ -12,12 +12,13 @@ import { registerIndexHandlers } from "./index-ipc";
 import { registerUpdateHandlers } from "./updates";
 import { registerUploadHandlers } from "../uploads";
 import { initLocaleIpc } from "../i18n";
+import { serving } from "../workspace-ipc";
 import type { IpcContext } from "./types";
 
 export { type IpcContext };
 
 export function registerAllHandlers(ctx: IpcContext): void {
-  initLocaleIpc();
+  if (!serving) initLocaleIpc();
   registerWorkspaceHandlers(ctx);
   registerSessionHandlers(ctx);
   registerChatHandlers(ctx);
@@ -25,6 +26,6 @@ export function registerAllHandlers(ctx: IpcContext): void {
   registerSkillsHandlers(ctx);
   registerTerminalHandlers(ctx);
   registerIndexHandlers(ctx);
-  registerUpdateHandlers(ctx);
+  if (!serving) registerUpdateHandlers(ctx);
   registerUploadHandlers();
 }

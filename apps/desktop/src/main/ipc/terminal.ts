@@ -1,7 +1,7 @@
 /**
  * IPC handlers: terminal log, interactive PTY.
  */
-import { ipcMain } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import { acceptTerminalCompletion, completeTerminal, createPty, getTerminalContext, killPty, resizePty, writePty } from "../pty";
 import type { TerminalCompletionAcceptRequest, TerminalCompletionRequest } from "../../shared/terminal-completion";
 import type { IpcContext } from "./types";

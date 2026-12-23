@@ -14,6 +14,18 @@ export const FINAL_REPORT_CONTRACT_EN =
   "Format the reply as Markdown. " +
   "Reply in the language specified by the system, or use the user's language if none is specified. Never claim that something passed unless it was verified.";
 
+/**
+ * 回复长度约束（主循环专用）。
+ * 代码中没有“写作任务”的分类信号，例外只能靠条件句表达；
+ * Explore 子代理自带报告契约，不拼入此段。
+ */
+export const RESPONSE_LENGTH_EN =
+  "## Response length\n" +
+  "Keep replies short unless the task is a writing task (articles, documentation, copywriting, long-form content). " +
+  "For all other tasks: lead with the conclusion, then only what the user needs to act; " +
+  "omit restating the question, background, and step-by-step narration. " +
+  "For writing tasks: deliver the full content the task requires; this length limit does not apply.";
+
 /** 中文报告契约；与唯一英文契约语义等价，修改时需人工同步。 */
 export const FINAL_REPORT_ORDER_ZH =
   "报告是给人看的，要让人一眼看懂，看明白。用简洁明了的文字告诉用户结果。" +

@@ -1,7 +1,8 @@
 /**
  * IPC handlers: symbol index and repo-map.
  */
-import { ipcMain, shell } from "electron";
+import { shell } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import type { IpcContext } from "./types";
 import { mt } from "../i18n";
 

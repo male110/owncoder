@@ -2,6 +2,7 @@ node_modules/
 dist/
 out/
 release/
+apps/desktop/server-dist/
 *.log
 .DS_Store
 .env

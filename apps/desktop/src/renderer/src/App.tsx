@@ -39,7 +39,6 @@ import { RenderErrorBoundary } from "./components/RenderErrorBoundary";
 import { DangerousCommandBar } from "./components/DangerousCommandBar";
 import { AskUserCard } from "./components/AskUserCard";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { SessionStatsModal } from "./components/SessionStatsModal";
 import { useI18n } from "./i18n";
 
 const SettingsPanel = lazy(async () => {
@@ -82,7 +81,6 @@ export function App() {
     setSidebarCollapsed, setSettingsOpen, setSettingsTab, setSearchOpen, setModeMenuOpen,
     setDraft, openSettings,
   } = useUiStore();
-  const [sessionStatsOpen, setSessionStatsOpen] = useState(false);
 
   // ── Layout refs ─────────────────────────────────────────────────────────────
 
@@ -500,8 +498,6 @@ export function App() {
             : null
         }
         gitDirty={gitStatus?.dirty}
-        sessionId={activeSessionId}
-        onOpenSessionStats={() => setSessionStatsOpen(true)}
       />
       <UpdateBanner />
       <div
@@ -701,7 +697,6 @@ export function App() {
           onOpenSettings={() => { setSettingsTab("models"); setSettingsOpen(true); }}
         />
 
-        {sessionStatsOpen && activeSessionId ? <SessionStatsModal sessionId={activeSessionId} onClose={() => setSessionStatsOpen(false)} /> : null}
 
         {settingsOpen ? (
           <RenderErrorBoundary

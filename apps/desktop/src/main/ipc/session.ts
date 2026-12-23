@@ -6,7 +6,7 @@
  * keeps multi-session concurrent execution working: switching the front-end
  * focus never aborts a background session's in-flight turn.
  */
-import { ipcMain } from "electron";
+import { workspaceIpc as ipcMain } from "../workspace-ipc";
 import { listSessionMetas, type SpecTaskRef } from "@owncoder/core";
 import type { AgentMode } from "@owncoder/shared";
 import type { IpcContext } from "./types";

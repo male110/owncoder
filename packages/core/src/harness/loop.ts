@@ -23,6 +23,7 @@ import {
   isSpecDesignReview, isSpecRequirementsReview,
   readSpecDesignSnapshot, readSpecRequirementsSnapshot,
 } from "./loop/spec-design-intent.ts";
+import { RESPONSE_LENGTH_EN } from "./loop/report-contract.ts";
 
 // ── Language directive: single source of truth for reply-language instruction ──
 // All LLM calls within one task (main agent loop AND pre-loop stages such as
@@ -297,7 +298,9 @@ export async function runAgentLoop(opts: AgentLoopOpts): Promise<AgentLoopResult
         name === "bash" || ["read_file", "glob", "grep", "read_child_project_information", "semantic_diff"].includes(name)),
     )
     : undefined;
-  const systemPrompt = [opts.systemPromptOverride ?? basePrompt, opts.specReviewGuidance, chiselPlanGuidance].filter(Boolean).join("\n\n");
+  const responseLength = opts.systemPromptOverride ? undefined : RESPONSE_LENGTH_EN;
+  const systemPrompt = [opts.systemPromptOverride ?? basePrompt, opts.specReviewGuidance, chiselPlanGuidance, responseLength]
+    .filter(Boolean).join("\n\n");
 
   // Wrap system prompt with semantic tag to clearly mark it as core instructions
   const { tagSystemInstructions, tagUserInput } = await import("./message-tags.js");

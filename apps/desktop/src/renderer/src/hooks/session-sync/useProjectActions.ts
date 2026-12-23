@@ -153,7 +153,10 @@ export function useProjectActions(
   ); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onAddProject = useCallback(async () => {
-    const ws = await window.owncoder.openWorkspaceDialog();
+    const api = window.owncoder;
+    const remotePath = api.sshHost ? await (await import("../../components/SshDirectoryPicker")).pickSshDirectory() : null;
+    if (api.sshHost && !remotePath) return;
+    const ws = remotePath ? await api.openWorkspacePath(remotePath) : await api.openWorkspaceDialog();
     if (!ws) return;
     if (pendingNewSessionRef.current) {
       // 与选择已有项目保持一致，覆盖草稿原先选择的项目归属。
